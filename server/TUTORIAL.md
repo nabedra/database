@@ -60,8 +60,8 @@ four persistent local OS worker threads and sets a 64,000-byte partition target.
 `--partition-size` is an equivalent spelling. Units are mandatory and
 case-insensitive: `B`, `KB`, `MB`, `KiB`, `MiB`. Whitespace is optional, and the
 quantity must be a positive integer. `64kb`, `'64 Kb'` and `64KiB` are valid.
-SI units use 1000 and IEC units use 1024. The default and hard maximum are
-64 MiB, or 67,108,864 bytes; `64MiB` and `67108864B` are accepted. See the
+SI units use 1000 and IEC units use 1024. The default is 128 MiB
+and the maximum 160 MiB. See the
 [server guide](docs/reference.md#configuration) for worker dispatch details.
 
 The server does not load the repository `.env` automatically. That file uses
@@ -91,102 +91,94 @@ orm/python/.venv/bin/python
 Paste the following Python blocks into this same session, in order:
 
 ```python
-import uuid
-from nabedra import Database, col
+from nabedra import Column, Database, Model
 
-db = Database(url="http://127.0.0.1:8000", mode="olap")
-table_name = "tutorial_tasks_" + uuid.uuid4().hex
-tasks = db.create_table(
-    table_name,
-    {"id": str, "title": str, "priority": int, "done": bool},
-    key="id",
-)
+class Task(Model, table="tutorial_tasks", key="id"):
+    id: Column[str]
+    title: Column[str]
+    priority: Column[int]
+    done: Column[bool]
+
+db = Database("http://127.0.0.1:8000", mode="olap")
+tasks = db.create_table(Task)
 print(tasks.name)
-print(tasks.schema)
+print(tasks.describe().columns)
 ```
 
 `Database(url=...)` validates the connection settings without contacting the server.
 It reads `NABEDRA_TOKEN` when `token=` is omitted. The `mode` option records
 a workload preference. The server at the URL determines the engine.
-`create_table(...)` sends a request and returns a table handle. Each run uses a
-fresh table name, so it can coexist with an earlier run.
+`create_table(...)` sends a request and returns the table. The fresh prefix of
+step 2 has no table yet, so the name is free.
 
-Schemas accept exactly `str`, `int`, `float`, and `bool`. Every column is
-required and nonnullable. Integers must fit signed int64 and floats must be
-finite. Values must match their declared types exactly; `1` cannot fill a
-`float` column and `True` cannot fill an `int` column. The primary key must be a
-unique `str` or `int` column.
+Each annotation is a column. `Column[str | None]` would accept empty values. The key
+must be a unique `str` or `int` column. The
+[reference](../orm/python/docs/reference.md#models-and-tables) has all the types.
 
 ## 4 Insert and retrieve tasks
 
 ```python
 inserted = tasks.insert_many([
-    {"id": "t1", "title": "Read the guide", "priority": 1, "done": True},
-    {"id": "t2", "title": "Build a demo", "priority": 3, "done": False},
-    {"id": "t3", "title": "Write tests", "priority": 2, "done": False},
+    Task(id="t1", title="Read the guide", priority=1, done=True),
+    Task(id="t2", title="Build a demo", priority=3, done=False),
+    Task(id="t3", title="Write tests", priority=2, done=False),
 ])
 assert inserted == 3
 
 print(tasks.get("t2"))
-# {'id': 't2', 'title': 'Build a demo', 'priority': 3, 'done': False}
+# Task(id='t2', title='Build a demo', priority=3, done=False)
 
 assert tasks.get("missing") is None
 ```
 
 `insert_many` is one atomic operation. A duplicate key anywhere in the batch,
 including a key already stored in the table, rejects the entire batch. To add
-one row, use `tasks.insert(full_row)`.
+one row, use `tasks.insert(Task(...))`.
 
 ## 5 Filter and query the table
 
 ```python
-open_tasks = tasks.where(done=False)
-urgent = open_tasks.where(col("priority") >= 2)
-query = urgent.select("id", "title").order_by("priority", desc=True).limit(10)
+open_tasks = tasks.where(~Task.done)
+urgent = open_tasks.where(Task.priority >= 2)
+query = urgent.order_by(Task.priority.desc()).limit(10).select(Task.id, Task.title)
 
-assert query.collect() == [
-    {"id": "t2", "title": "Build a demo"},
-    {"id": "t3", "title": "Write tests"},
-]
+assert [row.title for row in query] == ["Build a demo", "Write tests"]
 assert query.count() == 2
 print(query.explain())
 ```
 
 Builders such as `where`, `select`, `order_by`, and `limit` return new queries
 without making requests. They leave `open_tasks` and `urgent` unchanged.
-`collect`, `count`, and `explain` each send a request. Explain reads metadata
-without scanning rows; collect and count each read a fresh committed snapshot.
+Going through the rows, `count`, and `explain` each send a request. Explain reads metadata
+without scanning rows; the others each read a fresh committed snapshot.
 Separate calls may therefore observe different data if another client writes.
 
-The server filters, orders, limits, then projects columns. You can sort by
-`priority` without including it in the returned columns. Default ordering is
-primary-key ascending; explicit sort ties also use primary-key ascending.
-Count respects an explicit limit, so `urgent.limit(1).count()` returns `1`.
+The steps run in the order you write them. `select` comes last here, because a step
+sees only the columns that the step before it left. Count respects a limit, so
+`urgent.limit(1).count()` returns `1`.
 
 Combine comparisons with `&`, `|`, and `~`, with parentheses around comparisons:
 
 ```python
-matches = tasks.where((col("priority") >= 2) & (col("done") == False))
+matches = tasks.where((Task.priority >= 3) | (Task.title == "Write tests"))
 assert matches.count() == 2
 ```
 
-Python `and`, `or`, and `not` cannot combine these query expressions.
+Python's `and`, `or`, and `not` can't combine them, and the error says what to write.
 
 ## 6 Update replace and delete rows
 
 ```python
 updated = tasks.update("t2", {"done": True})
 assert updated is True
-assert tasks.get("t2")["title"] == "Build a demo"
+assert tasks.get("t2").title == "Build a demo"
 
-tasks.upsert({
-    "id": "t3", "title": "Write integration tests", "priority": 3, "done": False,
-})
+tasks.upsert(Task(id="t3", title="Write integration tests", priority=3, done=False))
 
 deleted = tasks.delete("t1")
 assert deleted is True
 assert tasks.get("t1") is None
-assert tasks.query().count() == 2
+assert tasks.count() == 2
 ```
 
 `update` changes only the supplied columns and returns `False` for a missing
@@ -216,15 +208,14 @@ Do not rerun the prefix generation command, since that would select a different
 database. Back in your existing Python session:
 
 ```python
-reopened = db.table(table_name)
-assert reopened.id == tasks.id
-assert reopened.query().count() == 2
-assert reopened.get("t2")["done"] is True
+reopened = db.table(Task)
+assert reopened.count() == 2
+assert reopened.get("t2").done is True
 print([table.name for table in db.tables()])
 ```
 
-A new application process can also reopen the table by its printed name with
-`db.table("<printed-table-name>")`; it does not recreate the schema.
+A new program can also open the table without the class, with
+`db.table("tutorial_tasks")`.
 
 On restart, the server follows `catalog.json` in S3. New tables start with an
 empty `files: []` manifest and no Parquet file. Writes create immutable files at
@@ -247,12 +238,12 @@ For example, trying to insert the same key again raises `ConflictError`:
 from nabedra import ConflictError
 
 try:
-    reopened.insert({"id": "t2", "title": "Duplicate", "priority": 1, "done": False})
+    reopened.insert(Task(id="t2", title="Duplicate", priority=1, done=False))
 except ConflictError as error:
     print(error.code, error.request_id, error.outcome)
 ```
 
-Invalid schema values raise `ValidationError`; rejected authentication raises
+A mistake in a query raises `QueryError` at your line; invalid values raise `ValidationError`; rejected authentication raises
 `AuthenticationError`; missing tables raise `NotFoundError`. Error objects
 carry a code, request ID, HTTP status, and outcome when available.
 
@@ -273,19 +264,14 @@ and count semantics. Partitioning does not multiply any of these limits:
 | --- | --- |
 | Schema | 128 columns |
 | One insert batch | 10,000 rows |
-| One collected result | 10,000 rows |
-| Encoded JSON request or response including envelope | 8 MiB each |
-| One table | 100,000 rows and 64 MiB of decoded row payload |
-| One new closed Parquet file including metadata | 64 MiB = 67,108,864 bytes |
+| Encoded JSON request, or one part of a result | 8 MiB each |
+| One closed Parquet file including metadata | 160 MiB |
 
 A singleton can exceed the configured soft file target but never the hard cap;
 an impossible file fails the whole mutation. Byte limits may be reached before
-row limits. Oversized results return HTTP 413 `limit_exceeded`. Use a smaller
-limit or projection to reduce the response, or a selective filter to reduce
-the number of matching rows. Count returns a scalar and can count more than 10,000 matching rows.
-Use [OLAP query streaming](../orm/python/docs/streaming.md) to read larger
-results in batches in primary-key order. The query API has no pagination,
-SQL, joins, indexes, or schema migrations.
+row limits. An answer has any number of rows and comes in parts:
+`for task in tasks` reads one part at a time. There is no SQL and there are no
+secondary indexes.
 
 ## 9 Finish the tutorial
 
@@ -298,11 +284,11 @@ reopened.drop()
 ```
 
 Drop retains the Parquet snapshots in S3. Nabedra 0.3.0 does not collect unused S3 objects.
-After a drop, existing handles raise `NotFoundError`. Recreating the same name
-produces a new table ID, so obtain a new handle before using it.
+After a drop, the table raises `NotFoundError` until it is created again.
 
 For a remote deployment, configure [native HTTPS](docs/reference.md#configuration)
 and connect with an `https://` URL. The client verifies certificates and
 hostnames; a private CA can be supplied with `Database(url=..., ca_file="/path/to/ca.pem")`.
+[Streaming](../orm/python/docs/streaming.md) gives an answer in batches of one size, for training.
 The [Python API guide](../orm/python/docs/reference.md) covers the full method contracts, and the
 [server guide](docs/reference.md) covers deployment and operation settings.

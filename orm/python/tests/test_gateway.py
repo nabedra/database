@@ -2,6 +2,7 @@
 import asyncio
 import base64
 import json
+from pathlib import Path
 import threading
 import unittest
 from unittest.mock import patch
@@ -66,7 +67,7 @@ class GatewayTests(unittest.TestCase):
         calls = []
         g = self.gateway(lambda r: calls.append(r) or response(r))
         g.middleware(storage)
-        bad = [b'{', BODY.replace(b'1e0', b'null'), BODY.replace(b'1e0', b'9223372036854775808'),
+        bad = [b'{', BODY.replace(b'1e0', b'1e999'), BODY.replace(b'1e0', b'9223372036854775808'),
                BODY.replace(b'"row"',b'"unknown"'), BODY.replace(b'"n":1e0',b'"n":1,"n":2'),
                BODY.replace(TID.encode(), b'invalid'), b'['*100 + b']'*100]
         for body in bad:
@@ -144,6 +145,58 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(send_read('table.describe_id', {}), 400)
         self.assertEqual(len(forwarded), 6)
 
+    def test_plans_and_columns_pass_and_other_shapes_do_not(self):
+        contract = Path(__file__).resolve().parents[2] / 'contract' / 'olap' / 'plan-vectors.json'
+        plans = [case['plan'] for case in json.loads(contract.read_text(encoding='utf-8'))['queries']]
+        forwarded = []
+        gateway = self.gateway(lambda request: forwarded.append(json.loads(request.content)) or response(request))
+        gateway.middleware(storage)
+
+        def send(name, value):
+            return self.call(gateway, json.dumps({'request_id': RID, 'operation': name, 'payload': value}).encode()).status
+
+        good = [('query.collect', {'plan': plan}) for plan in plans] + [
+            ('query.collect', {'plan': plans[0], 'format': 'arrow'}), ('query.collect', {'next': 'p2'}),
+            ('query.save', {'plan': plans[0], 'name': 'sales', 'mode': 'merge', 'job': None}),
+            ('files.describe', {'files': 's3://raw/*.csv', 'format': 'csv'}),
+            ('table.load', {'table_id': TID, 'files': 's3://raw/*.csv', 'format': 'csv', 'bad_rows': 'skip'}),
+            ('table.export', {'table_id': TID, 'path': 's3://lake/orders'}),
+            ('table.create', {'name': 't', 'columns': [['id', 'text'], ['price', 'decimal(12,2)?']], 'key': 'id', 'format': 'parquet'}),
+            ('table.insert_many', {'table_id': TID, 'columns': ['id', 'tags'], 'values': [['a', 'b'], [None, ['x', {'y': 1}]]]}),
+            ('table.add_column', {'table_id': TID, 'column': ['note', 'text?']})]
+        for name, value in good:
+            with self.subTest(name=name, value=str(value)[:200]):
+                self.assertEqual(send(name, value), 200)
+                self.assertEqual(forwarded[-1]['payload'], value)
+        source = {'table': TID}
+        for name, value in (
+                ('query.collect', {'plan': {'version': 1, 'from': source, 'steps': []}}),
+                ('query.collect', {'plan': {'version': 2, 'from': {'table': 'orders'}, 'steps': []}}),
+                ('query.collect', {'plan': {'version': 2, 'from': source, 'steps': [{'do': 'drop'}]}}),
+                ('query.collect', {'plan': {'version': 2, 'from': source, 'steps': [{'do': 'union', 'with': {'from': source}}]}}),
+                ('query.collect', {'plan': {'version': 2, 'from': source, 'steps': []}, 'format': 'csv'}),
+                ('query.collect', {'next': 'p2', 'plan': plans[0]}), ('query.count', {'next': 'p2'}),
+                ('query.save', {'plan': plans[0], 'name': '../x', 'mode': 'merge', 'job': None}),
+                ('table.insert_many', {'table_id': TID, 'columns': ['id', 'n'], 'values': [['a'], [1, 2]]}),
+                ('table.insert_many', {'table_id': TID, 'columns': ['id', 'id'], 'values': [['a'], ['b']]})):
+            with self.subTest(name=name, value=str(value)[:200]):
+                self.assertEqual(send(name, value), 400)
+        self.assertEqual(len(forwarded), len(good))
+
+    def test_arrow_passes_only_when_it_was_asked_for(self):
+        arrow = 'application/vnd.apache.arrow.stream'
+        gateway = self.gateway(lambda request: httpx.Response(200, content=b'arrow bytes', headers={
+            'content-type': arrow, 'x-nabedra-next': 'p2', 'x-nabedra-secret': 'no'}))
+        gateway.middleware(storage)
+        plan = {'version': 2, 'from': {'table': TID}, 'steps': []}
+        for name, payload, status in (('query.collect', {'plan': plan, 'format': 'arrow'}, 200), ('query.collect', {'next': 'p1'}, 200),
+                                      ('query.collect', {'plan': plan}, 503), ('query.count', {'plan': plan}, 503)):
+            answer = self.call(gateway, json.dumps({'request_id': RID, 'operation': name, 'payload': payload}).encode())
+            self.assertEqual(answer.status, status)
+            if status == 200:
+                self.assertEqual((answer.body, dict(answer.headers)),
+                                 (b'arrow bytes', {'content-type': arrow, 'cache-control': 'no-store', 'x-nabedra-next': 'p2'}))
+
 class AsyncGatewayTests(unittest.IsolatedAsyncioTestCase):
     async def test_GW03_rejection_never_reparses_outside_capacity(self):
         entered, release = asyncio.Event(), asyncio.Event()
@@ -176,7 +229,7 @@ class AsyncGatewayTests(unittest.IsolatedAsyncioTestCase):
             from nabedra.gateway import wire
             with patch('nabedra.gateway.wire.loads', wraps=wire.loads) as decode:
                 result = await g.handle_async(method='POST', path='/v1/operations', headers=HEADERS,
-                                              body=BODY.replace(b'1e0', b'null'))
+                                              body=BODY.replace(b'1e0', b'9223372036854775808'))
                 self.assertEqual(result.status, 400)
                 self.assertEqual(json.loads(result.body)['request_id'], RID)
                 self.assertEqual(decode.call_count, 1)

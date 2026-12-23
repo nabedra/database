@@ -10,6 +10,10 @@ mod decision;
 mod decision_index;
 mod history;
 mod listing;
+#[cfg(feature = "olap")]
+mod loaded;
+mod unused;
+pub(crate) use unused::{KEPT_MS, Unused};
 mod publication;
 mod range_index;
 mod table_control;
@@ -24,11 +28,13 @@ pub use range_index::*;
     unused_imports,
     reason = "Internal join storage API awaits its runtime caller"
 )]
-pub(crate) use table_control::join_pins;
 pub use table_control::*;
 pub mod http;
 mod manifest;
 pub use http::HttpStore;
+#[cfg(feature = "olap")]
+#[cfg_attr(not(feature = "s3"), path = "storage/no_outside.rs")]
+pub(crate) mod outside;
 #[cfg(feature = "s3")]
 pub mod s3;
 pub use manifest::*;
@@ -45,9 +51,9 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use uuid::Uuid;
 
 mod common;
-pub(crate) use common::pin_ended;
 use common::safe_path;
 pub use common::{Namespace, StorageError};
+pub(crate) use common::{is_pin_ended, pin_ended};
 
 /// A jittered pause before CAS round `retry + 1` of a mutation (OLAP-9):
 /// uniform in `[0, min(200 ms, 25 ms * 2^(retry - 1))]`.
@@ -119,12 +125,6 @@ impl ObjectKey {
     pub fn table_head(table: Uuid) -> Self {
         Self(format!("table-control/heads/{table}.json"))
     }
-    pub(super) fn join_pin_intent(attempt: Uuid) -> Self {
-        Self(format!(
-            "{}{attempt}.json",
-            listing::JOIN_PIN_INTENTS_PREFIX
-        ))
-    }
     pub fn table_request(request: Uuid) -> Self {
         Self(format!("table-control/requests/{request}.json"))
     }
@@ -154,6 +154,13 @@ impl ObjectKey {
     pub fn range_index_page(table: Uuid, hash: &[u8; 32]) -> Self {
         Self(format!(
             "tables/{table}/index/{}",
+            decision_index::hex(hash)
+        ))
+    }
+    /// A list of the files that were loaded into a table, named by the SHA-256 of its bytes.
+    pub fn loaded_files(table: Uuid, hash: &[u8; 32]) -> Self {
+        Self(format!(
+            "tables/{table}/loaded/{}",
             decision_index::hex(hash)
         ))
     }
@@ -228,7 +235,6 @@ impl ObjectKey {
             ("table-control/requests/", Self::table_request),
             ("table-control/creates/", Self::table_create),
             (listing::NAMESPACE_PINS_PREFIX, Self::namespace_pin),
-            (listing::JOIN_PIN_INTENTS_PREFIX, Self::join_pin_intent),
             (listing::NAMESPACE_CURSORS_PREFIX, Self::namespace_cursor),
         ] {
             if let Some(id) = path
@@ -293,6 +299,7 @@ impl ObjectKey {
         let key = match kind {
             "index" => Self::range_index_page(table, &hash),
             "index-keys" => Self::range_index_key(table, &hash),
+            "loaded" => Self::loaded_files(table, &hash),
             _ => return Err(StorageError::InvalidPath),
         };
         (key.as_str() == path)
@@ -385,6 +392,26 @@ impl From<StorageError> for ObjectAccessError {
 /// Storage additionally enforces immutable snapshots and namespace validation.
 pub trait ObjectStore: Send + Sync {
     fn get(&self, key: &str) -> impl Future<Output = Result<Download, StorageError>> + Send;
+    /// The same with only these bytes of the object. One that can't ask for them reads those before
+    /// and drops them.
+    fn get_range(
+        &self,
+        key: &str,
+        range: std::ops::Range<u64>,
+    ) -> impl Future<Output = Result<Download, StorageError>> + Send {
+        async move {
+            let Download { mut body, etag } = self.get(key).await?;
+            let mut before = (&mut body).take(range.start);
+            let dropped = tokio::io::copy(&mut before, &mut tokio::io::sink())
+                .await
+                .map_err(|_| StorageError::Unavailable)?;
+            if dropped != range.start {
+                return Err(StorageError::Unavailable);
+            }
+            let body = Box::pin(body.take(range.end - range.start));
+            Ok(Download { body, etag })
+        }
+    }
     /// Establish GET permission by opening the object and dropping its body.
     /// Backends can report an explicit denial when they know the response status.
     fn authorize_get(
@@ -425,16 +452,6 @@ pub trait ObjectStore: Send + Sync {
         async { Err(StorageError::Unavailable) }
     }
 
-    /// Adapters with separately deployed maintenance allowlists can check
-    /// join-intent discovery and exact-version lookup before admission.
-    fn preflight_join_cleanup(
-        &self,
-        _prefix: &str,
-        _fresh_key: &str,
-    ) -> impl Future<Output = Result<(), StorageError>> + Send {
-        async { Ok(()) }
-    }
-
     /// Idempotent removal of the exact key/version, without making a delete marker.
     fn delete_version(
         &self,
@@ -460,62 +477,59 @@ pub trait ObjectStore: Send + Sync {
     }
 }
 
+/// What is taken of a download at once.
+const READ_BYTES: usize = 64 << 10;
+
+/// The bytes of a download, up to a limit.
+pub(crate) async fn collect(
+    mut download: Download,
+    max_bytes: usize,
+) -> Result<Object, StorageError> {
+    let mut bytes = Vec::new();
+    // Keep the scratch buffer out of the future embedded in each caller.
+    let mut chunk = vec![0_u8; READ_BYTES.min(max_bytes.saturating_add(1))];
+    loop {
+        // Probe at most one byte beyond the remaining budget to detect excess
+        // without buffering an unbounded body, including when max_bytes is zero.
+        let capacity = chunk
+            .len()
+            .min(max_bytes.saturating_sub(bytes.len()).saturating_add(1));
+        let read = download
+            .body
+            .read(&mut chunk[..capacity])
+            .await
+            .map_err(|_| StorageError::Unavailable)?;
+        if read == 0 {
+            break;
+        }
+        if read > max_bytes.saturating_sub(bytes.len()) {
+            return Err(StorageError::LimitExceeded);
+        }
+        bytes.extend_from_slice(&chunk[..read]);
+    }
+    Ok(Object {
+        bytes,
+        etag: download.etag,
+    })
+}
+
 pub struct Storage<B> {
-    backend: B,
+    /// Shared with the handles that follow the pins of a query.
+    backend: std::sync::Arc<B>,
     namespace: Namespace,
     index_cache: decision_index::PageCache,
     name_stage_witnesses: table_control::NameStageWitnesses,
-    lease: Option<std::sync::Arc<table_control::PinLease>>,
-}
-
-struct CheckedReads<'a, B, F> {
-    backend: &'a B,
-    check: F,
-}
-
-impl<B, F, Fut> ObjectStore for CheckedReads<'_, B, F>
-where
-    B: ObjectStore,
-    F: Fn() -> Fut + Send + Sync,
-    Fut: Future<Output = Result<(), StorageError>> + Send,
-{
-    async fn get(&self, key: &str) -> Result<Download, StorageError> {
-        (self.check)().await?;
-        self.backend.get(key).await
-    }
-
-    async fn authorize_get(&self, key: &str) -> Result<(), ObjectAccessError> {
-        (self.check)().await.map_err(ObjectAccessError::Storage)?;
-        self.backend.authorize_get(key).await
-    }
-
-    async fn preflight_join_cleanup(
-        &self,
-        prefix: &str,
-        fresh_key: &str,
-    ) -> Result<(), StorageError> {
-        (self.check)().await?;
-        self.backend.preflight_join_cleanup(prefix, fresh_key).await
-    }
-
-    async fn put(
-        &self,
-        _key: &str,
-        _bytes: Vec<u8>,
-        _condition: WriteCondition<'_>,
-    ) -> Result<String, StorageError> {
-        Err(StorageError::Unavailable)
-    }
+    leases: table_control::PinLeases,
 }
 
 impl<B: ObjectStore> Storage<B> {
     pub fn new(backend: B, namespace: Namespace) -> Self {
         Self {
-            backend,
+            backend: std::sync::Arc::new(backend),
             namespace,
             index_cache: Default::default(),
             name_stage_witnesses: Default::default(),
-            lease: None,
+            leases: Default::default(),
         }
     }
     #[cfg(any(test, feature = "s3"))]
@@ -526,64 +540,34 @@ impl<B: ObjectStore> Storage<B> {
         &self.backend
     }
 
-    pub(crate) fn checked_reads<'a, F, Fut>(&'a self, check: F) -> Storage<impl ObjectStore + 'a>
-    where
-        F: Fn() -> Fut + Send + Sync + 'a,
-        Fut: Future<Output = Result<(), StorageError>> + Send,
-    {
-        let mut checked = Storage::new(
-            CheckedReads {
-                backend: &self.backend,
-                check,
-            },
-            self.namespace.clone(),
-        );
-        checked.lease = self.lease.clone();
-        checked
+    /// Exactly these bytes of an object.
+    pub async fn read_range(
+        &self,
+        key: &ObjectKey,
+        range: std::ops::Range<u64>,
+    ) -> Result<Vec<u8>, StorageError> {
+        ObjectKey::parse_relative(key.as_str())?;
+        self.check_lease(key).await?;
+        let path = format!("{}{}", self.namespace.as_str(), key.0);
+        let size =
+            usize::try_from(range.end - range.start).map_err(|_| StorageError::LimitExceeded)?;
+        let read = async { collect(self.backend.get_range(&path, range).await?, size).await };
+        let bytes = read
+            .await
+            .map_err(|error| self.lease_error(key, error))?
+            .bytes;
+        if bytes.len() != size {
+            return Err(StorageError::Unavailable);
+        }
+        Ok(bytes)
     }
 
     pub async fn read(&self, key: &ObjectKey, max_bytes: usize) -> Result<Object, StorageError> {
         ObjectKey::parse_relative(key.as_str())?;
         self.check_lease(key).await?;
-        self.read_unchecked(key, max_bytes)
-            .await
-            .map_err(|error| self.lease_error(key, error))
-    }
-    async fn read_unchecked(
-        &self,
-        key: &ObjectKey,
-        max_bytes: usize,
-    ) -> Result<Object, StorageError> {
-        let mut download = self
-            .backend
-            .get(&format!("{}{}", self.namespace.as_str(), key.0))
-            .await?;
-        let mut bytes = Vec::new();
-        // Keep the scratch buffer out of the future embedded in each caller.
-        let mut chunk = vec![0_u8; 8192.min(max_bytes.saturating_add(1))];
-        loop {
-            // Probe at most one byte beyond the remaining budget to detect excess
-            // without buffering an unbounded body, including when max_bytes is zero.
-            let capacity = chunk
-                .len()
-                .min(max_bytes.saturating_sub(bytes.len()).saturating_add(1));
-            let read = download
-                .body
-                .read(&mut chunk[..capacity])
-                .await
-                .map_err(|_| StorageError::Unavailable)?;
-            if read == 0 {
-                break;
-            }
-            if read > max_bytes.saturating_sub(bytes.len()) {
-                return Err(StorageError::LimitExceeded);
-            }
-            bytes.extend_from_slice(&chunk[..read]);
-        }
-        Ok(Object {
-            bytes,
-            etag: download.etag,
-        })
+        let path = format!("{}{}", self.namespace.as_str(), key.0);
+        let read = async { collect(self.backend.get(&path).await?, max_bytes).await };
+        read.await.map_err(|error| self.lease_error(key, error))
     }
     pub async fn put(
         &self,
@@ -615,7 +599,7 @@ impl<B: ObjectStore> Storage<B> {
                 format_version: u32,
             }
             if decision::object::<Version>(&object.bytes, MAX_CATALOG_BYTES)
-                .is_ok_and(|version| matches!(version.format_version, 7 | TABLE_NAMESPACE_FORMAT))
+                .is_ok_and(|version| (7..=TABLE_NAMESPACE_FORMAT).contains(&version.format_version))
             {
                 Err(StorageError::UnsupportedCatalog)
             } else {

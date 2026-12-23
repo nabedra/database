@@ -5,7 +5,7 @@ use super::namespace_snapshot::generation_deadline;
 use super::*;
 use crate::protocol::{ErrorCode, ErrorResponse, Outcome, ProtocolError};
 
-pub const TABLE_NAMESPACE_FORMAT: u32 = 8;
+pub const TABLE_NAMESPACE_FORMAT: u32 = 9;
 const MAX_CREATE_BYTES: usize = 2 * super::super::MAX_DECISION_BYTES + MAX_CATALOG_BYTES;
 const CAS_ATTEMPTS: usize = 8;
 #[cfg(not(test))]
@@ -172,10 +172,20 @@ impl CreateIntent {
         let decision = &self.decision;
         let request = parse_request(decision.request_body.as_bytes())
             .map_err(|_| StorageError::InvalidCatalog)?;
-        let Operation::Create(payload) = request.operation else {
-            return Err(StorageError::InvalidCatalog);
+        let asked = match &request.operation {
+            Operation::Create(payload) => {
+                descriptor.name == payload.name
+                    && descriptor.schema == payload.schema
+                    && descriptor.format == payload.format
+                    && descriptor.key == payload.key
+                    && descriptor.nullable_columns == payload.nullable_columns
+                    && self.snapshot.index.is_empty()
+            }
+            Operation::Save(payload) => descriptor.name == payload.name,
+            _ => false,
         };
-        if decision.version != Decision::TABLE_FORMAT
+        if !asked
+            || decision.version != Decision::TABLE_FORMAT
             || decision.response_status != 200
             || decision.id.is_nil()
             || decision.base_revision != 0
@@ -183,13 +193,7 @@ impl CreateIntent {
             || decision.request_id != binding.request_id
             || descriptor.id != binding.table_id
             || name != descriptor.name
-            || descriptor.name != payload.name
             || binding.admission.is_some() && binding.create_name() != Some(name)
-            || descriptor.schema != payload.schema
-            || descriptor.format != payload.format
-            || descriptor.key != payload.key
-            || descriptor.nullable_columns != payload.nullable_columns
-            || !self.snapshot.index.is_empty()
             || !binding.matches_body(decision.request_body.as_bytes())
         {
             return Err(StorageError::InvalidCatalog);
@@ -358,10 +362,11 @@ impl<B: ObjectStore> Storage<B> {
     ) -> Result<(), StorageError> {
         let invalid = StorageError::InvalidCatalog;
         let request = parse_request(decision.request_body.as_bytes()).map_err(|_| invalid)?;
-        let Operation::Create(create) = request.operation else {
-            return Err(invalid);
+        let name = match &request.operation {
+            Operation::Create(create) => &create.name,
+            Operation::Save(save) => &save.name,
+            _ => return Err(invalid),
         };
-        let name = &create.name;
         let table = head.table_id();
         if decision.response_status != 200
             || name != &head.snapshot().descriptor.name
@@ -838,7 +843,9 @@ impl<B: ObjectStore> Storage<B> {
                     .map_err(referenced)?;
                 let existing: CreateIntent = object(&stored.bytes, MAX_CREATE_BYTES)?;
                 existing.validate(binding, name)?;
-                if existing.snapshot != intent.snapshot {
+                // The rows of a save are other files each time. Those of the first intent are all there.
+                let save = !intent.snapshot.index.is_empty() || !existing.snapshot.index.is_empty();
+                if existing.snapshot != intent.snapshot && !save {
                     return Err(StorageError::Conflict);
                 }
                 Ok(existing)
@@ -1079,6 +1086,9 @@ impl<B: ObjectStore> Storage<B> {
                 deadline,
             )
             .await?;
+        self.put_index_pages_scoped(Some(table), pages, deadline)
+            .await?;
+        let root = self.index_job(decision, table, root, deadline).await?;
         let head = TableHead {
             format_version: TABLE_HEAD_FORMAT,
             epoch: ns.root.epoch,
@@ -1091,8 +1101,6 @@ impl<B: ObjectStore> Storage<B> {
             decision_index: hex(&root),
             pins: BTreeSet::new(),
         };
-        self.put_index_pages_scoped(Some(table), pages, deadline)
-            .await?;
         self.write_immutable(
             &ObjectKey::table_decision(table, decision.id),
             decision.encode()?,

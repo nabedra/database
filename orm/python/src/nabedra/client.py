@@ -1,7 +1,7 @@
 """Private synchronous HTTP transport and public Database creation/discovery."""
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterator
 from http.client import HTTPException, IncompleteRead
 import json
 import math
@@ -9,7 +9,7 @@ import os
 import random
 import re
 import ssl
-from typing import TYPE_CHECKING, Any, Literal, Never, TypeVar, overload
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast, overload
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener, getproxies
@@ -18,30 +18,28 @@ import time
 from dataclasses import dataclass, field
 
 from ._http_pool import ConnectionPool
-from ._models import _dataclass_schema
 from .errors import (
-    AuthenticationError, ConflictError, JoinUnsupportedError, LimitExceededError, NabedraError,
-    NotFoundError, OverloadedError, ProtocolError, StorageError, TransportError,
+    AuthenticationError, ConflictError, LimitExceededError, NabedraError,
+    NotFoundError, OverloadedError, ProtocolError, QueryError, StorageError, TransportError,
     UnknownOutcomeError, ValidationError,
 )
-from .validation import (
-    _validate_nullable_columns, schema_to_wire, validate_format,
-    validate_identifier, validate_schema,
-)
+from ._where import on_user_line
+from .validation import validate_identifier
 
 if TYPE_CHECKING:
-    from _typeshed import DataclassInstance
-
-    from .table import Table
+    from .models import Model, Row
+    from .query import Query
+    from .table import BadRows, Described, FileFormat, Table
 
 _MAX_BODY = 8 * 1024 * 1024
+_ARROW = 'application/vnd.apache.arrow.stream'
 _MUTATIONS = frozenset({
     'table.create', 'table.drop', 'table.add_column', 'table.drop_column', 'table.insert', 'table.insert_many',
-    'table.update', 'table.upsert', 'table.delete',
+    'table.update', 'table.upsert', 'table.delete', 'table.load', 'query.save',
 })
 _READS = frozenset({
     'table.describe', 'table.describe_id', 'table.list', 'table.list_page', 'table.get',
-    'query.collect', 'query.count', 'query.explain',
+    'query.collect', 'query.count', 'query.explain', 'files.describe', 'table.export',
 })
 _TABLE_PAGE_SIZE = 100
 _MAX_TABLE_PAGE_SIZE = 1000
@@ -57,7 +55,7 @@ _ERROR_TYPES = {
     'storage_unavailable': StorageError,
 }
 _T = TypeVar('_T')
-_Model = TypeVar('_Model', bound='DataclassInstance')
+_S = TypeVar('_S')
 _MAX_READ_RETRIES = 10
 _RETRY_BASE = 0.1
 _RETRY_CAP = 2.0
@@ -236,7 +234,8 @@ class _Transport:
             raise LimitExceededError('Encoded request exceeds 8 MiB')
         request = Request(self._url, data=body, method='POST', headers={
             **self._database_headers,
-            'Content-Type': 'application/json', 'Accept': 'application/json',
+            'Content-Type': 'application/json',
+            'Accept': f'application/json, {_ARROW}' if operation == 'query.collect' else 'application/json',
             'Authorization': 'Bearer ' + self._require_token(),
         })
         mutation = operation in _MUTATIONS
@@ -276,11 +275,15 @@ class _Transport:
                 raise failure('Invalid response Content-Length') from None
             if expected_length != len(raw):
                 raise failure('Incomplete response body', network=True)
-        if content_type != 'application/json':
+        arrow = status == 200 and content_type == _ARROW and operation == 'query.collect'
+        if not arrow and content_type != 'application/json':
             raise failure('Response is not application/json')
         try:
-            envelope = json.loads(raw.decode('utf-8'), object_pairs_hook=_unique_object,
-                                  parse_constant=_invalid_constant, parse_float=_finite_float)
+            envelope = {'request_id': request_id, 'data': (raw, response.headers.get('X-Nabedra-Next'))} if arrow else \
+                       json.loads(raw.decode('utf-8'), object_pairs_hook=_unique_object,
+                                  parse_constant=_invalid_constant,
+                                  # A result can have millions of numbers, which its decoder checks by column.
+                                  parse_float=None if operation == 'query.collect' else _finite_float)
         except (ValueError, UnicodeError, RecursionError):
             raise failure('Malformed response JSON') from None
         if not isinstance(envelope, dict):
@@ -293,8 +296,8 @@ class _Transport:
                 return data
             try:
                 return decode(data)
-            except (ValidationError, LimitExceededError, ProtocolError):
-                raise failure('Invalid operation result') from None
+            except (ValidationError, LimitExceededError, ProtocolError) as error:
+                raise failure(str(error)) from None
         if type(status) is not int or not 400 <= status <= 599:
             raise failure('Invalid response status')
         if set(envelope) != {'request_id', 'error'}:
@@ -314,8 +317,7 @@ class _Transport:
                             request_id=request_id, status_code=status)
 
     def _receipt_exchange(self, method: str, suffix: str, body: bytes | None,
-                          request_id: str, *, mutation: bool, timeout: float | None = None,
-                          join: bool = False) -> tuple[int, dict]:
+                          request_id: str, *, mutation: bool, timeout: float | None = None) -> tuple[int, dict]:
         request = Request(self._url.removesuffix('/v1/operations') + suffix,
                           data=body, method=method, headers={
                               **self._database_headers,
@@ -342,15 +344,10 @@ class _Transport:
             raise failure('Response lost during HTTP I/O', network=True) from None
         except HTTPException:
             raise failure('Malformed HTTP response') from None
-        if len(raw) > _MAX_BODY or (not join and content_type != 'application/json'):
-            raise failure('Invalid join response body' if join else 'Invalid receipt response body')
+        if len(raw) > _MAX_BODY or content_type != 'application/json':
+            raise failure('Invalid receipt response body')
         if length is not None and (not length.isascii() or not length.isdecimal() or int(length) != len(raw)):
             raise failure('Incomplete receipt response body', network=True)
-        if content_type != 'application/json':
-            if join and status == 404:
-                raise JoinUnsupportedError('The endpoint does not support native joins',
-                                           request_id=request_id, status_code=status)
-            raise failure('Invalid join response body')
         try:
             value = json.loads(raw.decode('utf-8'), object_pairs_hook=_unique_object,
                                parse_constant=_invalid_constant, parse_float=_finite_float)
@@ -371,27 +368,8 @@ class _Transport:
                 or _ERROR_STATUS.get(error['code'], 500) != status
                 or error['code'] == 'outcome_unknown' and error['outcome'] != 'unknown'):
             raise failure('Invalid receipt error details')
-        if join and error['code'] == 'unsupported_operation' and error['outcome'] == 'not_applied':
-            raise JoinUnsupportedError(error['message'], request_id=request_id, status_code=status)
         raise _server_error(error['code'], error['message'], error['outcome'], read=not mutation,
                             request_id=request_id, status_code=status)
-
-    def join(self, payload: dict, decode: Callable[[object], _T]) -> _T:
-        request_id = str(uuid.uuid4())
-        try:
-            body = json.dumps({**payload, 'version': 1, 'request_id': request_id},
-                              ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode('utf-8')
-        except (ValueError, TypeError, UnicodeError, RecursionError):
-            raise ValidationError('Join request must encode as finite UTF-8 JSON') from None
-        if len(body) > 32 * 1024:
-            raise LimitExceededError('Encoded join request exceeds 32 KiB')
-        status, value = self._receipt_exchange('POST', '/v1/joins', body, request_id, mutation=False, join=True)
-        if status != 200 or set(value) != {'request_id', 'data'} or value['request_id'] != request_id:
-            raise ProtocolError('Invalid join success envelope', request_id=request_id, status_code=status)
-        try:
-            return decode(value['data'])
-        except (ValidationError, LimitExceededError, ProtocolError):
-            raise ProtocolError('Invalid join result', request_id=request_id, status_code=status) from None
 
     def submit(self, operation: str, payload: dict, *, request_id: str | None = None) -> RequestReceipt:
         if not isinstance(operation, str) or operation not in _READS | _MUTATIONS:
@@ -477,7 +455,7 @@ class RequestReceipt:
     run_id: str
     state: str
     result: object
-    error: dict | None
+    error: dict[str, object] | None
     _transport: _Transport = field(repr=False, compare=False)
 
     @property
@@ -543,14 +521,15 @@ class Database:
             token = os.environ.get('NABEDRA_TOKEN')
         self._transport = _Transport(url, token, timeout=timeout, ca_file=ca_file, database=database,
                                      read_retries=read_retries)
-        self._mode = mode
+        self._mode: Literal['olap', 'oltp'] = mode
+        self._tables: dict[str, Described] = {}
 
     @property
     def mode(self) -> Literal['olap', 'oltp']:
         """Requested workload preference. The server selects the engine."""
         return self._mode
 
-    def submit(self, operation: str, payload: dict, *, request_id: str | None = None) -> RequestReceipt:
+    def submit(self, operation: str, payload: dict[str, object], *, request_id: str | None = None) -> RequestReceipt:
         """Accept one operation and return its stable queue identity."""
         return self._transport.submit(operation, payload, request_id=request_id)
 
@@ -558,88 +537,162 @@ class Database:
         """Reconnect to an accepted request using the same database credentials."""
         return self._transport.receipt(run_id, request_id)
 
-    @overload
-    def create_table(self, name: str, schema: Mapping[str, type], key: str, *,
-                     format: Literal['parquet'] = 'parquet',
-                     nullable_columns: Iterable[str] = ()) -> Table[Never]: ...
+    # Tables
 
     @overload
-    def create_table(self, name: str, schema: type[_Model], key: str, *,
-                     format: Literal['parquet'] = 'parquet',
-                     nullable_columns: Iterable[str] = ()) -> Table[_Model]: ...
+    def table(self, model: type[_S], /) -> Table[_S]: ...
+    @overload
+    def table(self, model: str, /) -> Table[Row]: ...
+    def table(self, model: object, /) -> object:
+        """The table of a model, to ask questions or to change it. Nothing is sent yet.
 
-    def create_table(self, name: str, schema: Mapping[str, type] | type, key: str, *,
-                     format: Literal['parquet'] = 'parquet',
-                     nullable_columns: Iterable[str] = ()) -> Table[Any]:
-        from .table import _table_from_descriptor
+        With the name of a table instead, the server is asked for its columns at once.
+        """
+        from .models import Model, Row
+        from .table import Table, model_scope
 
-        name = validate_identifier(name)
-        key = validate_identifier(key)
-        model = schema if isinstance(schema, type) else None
-        if isinstance(schema, type):
-            schema, inferred_nullable = _dataclass_schema(schema)
+        if isinstance(model, str):
+            described = self._describe(validate_identifier(model), fresh=True)[0]
+            return self._start(Table, described, described.scope, Row)
+        if not isinstance(model, type) or not issubclass(model, Model):
+            raise QueryError("table() takes a model or the name of a table. Write db.table(Order).")
+        if model.__table__ is None:
+            raise QueryError(f"{model.__name__} is the shape of an answer, not a table. Write "
+                             f'class {model.__name__}(Model, table="...", key="...").')
+        return self._start(Table, model, model_scope(model), model)
+
+    def _start(self, kind: type[Any], source: object, scope: object, shape: type[object]) -> Any:
+        made = kind.__new__(kind)
+        made._db, made._source, made._steps, made._scope, made._shape = self, source, (), scope, shape
+        return made
+
+    def create_table(self, model: type[_S], /) -> Table[_S]:
+        """Create the table of a model."""
+        from .models import Model
+        from .table import described, wire_columns
+
+        table = self.table(model)
+        assert issubclass(model, Model)
+        name = validate_identifier(model.__table__)
+        if model.__key__ is None:
+            raise QueryError(f'{model.__name__} needs a key: the column that identifies a row. Write '
+                             f'class {model.__name__}(Model, table="{name}", key="...").')
+        columns = wire_columns(model)
+        for column, kind in columns:
+            validate_identifier(column)
+            if self._mode == 'oltp' and kind.removesuffix('?') not in ('text', 'int', 'float', 'bool'):
+                raise QueryError(f'"{column}" is {kind.removesuffix("?")}, which needs an OLAP table. An OLTP one has str, '
+                                 f'int, float and bool. Write {column}: Column[str], or open Database(url, mode="olap").')
+        made = model.__columns__[model.__key__]
+        assert made._type is not None
+        if made._says or made._type.kind not in ('text', 'int'):
+            raise QueryError(f'The key "{model.__key__}" is {made._type.wire}{"?" if made._says else ""}. '
+                             f'Write {model.__key__}: Column[str] or Column[int].')
+
+        def created(data: object) -> Described:
+            found = described(data)
+            if found.name != name or found.key != model.__key__ or data['columns'] != columns:  # type: ignore[index]
+                raise ProtocolError('The server created another table than the one asked for')
+            return found
+
+        self._tables[name] = cast('Described', self._send('table.create', {
+            'name': name, 'columns': columns, 'key': model.__key__, 'format': 'parquet'}, created))
+        return table
+
+    @overload
+    def read(self, path: str, model: type[_S], /, *, format: FileFormat | None = None,
+             bad_rows: Literal['stop', 'skip'] = 'stop') -> Query[_S]: ...
+    @overload
+    def read(self, path: str, model: type[object] | None = None, /, *, format: FileFormat | None = None,
+             bad_rows: BadRows = 'stop') -> Query[Row]: ...
+    def read(self, path: str, model: type[object] | None = None, /, *, format: str | None = None,
+             bad_rows: str = 'stop') -> object:
+        """Ask questions to files in a bucket, by pattern: db.read("s3://raw/orders/*.parquet", Order).
+
+        Without a model the server looks at the files and says which columns they have. A bad row stops the
+        query, or bad_rows="skip" leaves it out, or bad_rows="keep" has its text in the column bad_row.
+        """
+        from ._plan import VALUE, Scope, Slot
+        from ._types import TEXT
+        from .models import Model, Row
+        from .query import Query
+        from .table import bad_rows_option, file_format, model_scope, read_types
+
+        if self._mode == 'oltp':
+            raise QueryError('read() needs an OLAP database. Write Database(url, mode="olap").')
+        kind, bad = file_format(path, format), bad_rows_option(bad_rows)
+        if model is None:
+            def columns_of(data: object) -> Scope:
+                if type(data) is not dict or data.keys() != {'columns'}:
+                    raise ProtocolError('The server sent files without their columns')
+                return Scope(read_types(data['columns']), {})
+
+            scope = cast(Scope, self._send('files.describe', {'files': path, 'format': kind}, columns_of))
+        elif isinstance(model, type) and issubclass(model, Model):
+            scope = model_scope(model, empty=bad == 'keep')
         else:
-            inferred_nullable = frozenset()
-        schema = validate_schema(schema, key=key)
-        format = validate_format(format)
-        nullable = _validate_nullable_columns(nullable_columns, schema, key)
-        if model is not None and nullable - inferred_nullable:
-            names = ", ".join(sorted(nullable - inferred_nullable))
-            raise ValidationError(f"Nullable dataclass columns require a type annotation including None: {names}")
-        nullable |= _validate_nullable_columns(inferred_nullable, schema, key)
-        payload = {'name': name, 'schema': schema_to_wire(schema), 'key': key, 'format': format}
-        if nullable:
-            payload['nullable_columns'] = sorted(nullable)
+            raise QueryError('read() takes a model after the path. Write db.read("s3://bucket/orders/*.parquet", Order).')
+        source = {'files': path, 'format': kind, 'columns': {
+            slot.name: slot.type.wire + ('?' if slot.empty is not None else '') for slot in scope.slots}, 'bad_rows': bad}
+        if bad == 'keep':
+            if 'bad_row' in scope.named:
+                raise QueryError('bad_rows="keep" adds a column "bad_row", and these files already have one. '
+                                 'Write bad_rows="skip".')
+            scope = Scope((*scope.slots, Slot('bad_row', TEXT, VALUE)), scope.typed)
+        return self._start(Query, source, scope, Row if model is None or bad == 'keep' else model)
 
-        def descriptor_result(data: object) -> Table[Any]:
-            table = _table_from_descriptor(self._transport, data)
-            if (table.name != name or table.schema != schema
-                    or table.key != key or table.format != format or table.nullable_columns != nullable):
-                raise ProtocolError('Created descriptor does not match submitted metadata')
-            return table if model is None else table._with_model(model)
+    # What tables and queries use
 
-        return self._transport.request('table.create', payload, decode=descriptor_result)
+    def _describe(self, name: str, *, fresh: bool = False) -> tuple[Described, bool]:
+        """A table as the server knows it, and whether that was already known here."""
+        from .table import described
 
-    @overload
-    def table(self, name: str, *, model: None = None) -> Table[Never]: ...
+        known = None if fresh else self._tables.get(name)
+        if known is not None:
+            return known, True
 
-    @overload
-    def table(self, name: str, *, model: type[_Model]) -> Table[_Model]: ...
-
-    def table(self, name: str, *, model: type[Any] | None = None) -> Table[Any]:
-        from .table import _table_from_descriptor
-
-        name = validate_identifier(name)
-
-        def descriptor_result(data: object) -> Table[Never]:
-            table = _table_from_descriptor(self._transport, data)
-            if table.name != name:
+        def named(data: object) -> Described:
+            found = described(data)
+            if found.name != name:
                 raise ProtocolError('Described table name does not match requested name')
-            return table
+            return found
 
-        table = self._transport.request('table.describe', {'name': name}, decode=descriptor_result)
-        return table if model is None else table._with_model(model)
+        found = self._tables[name] = cast('Described', self._send('table.describe', {'name': name}, named))
+        return found, False
 
-    @overload
-    def table_by_id(self, table_id: str, *, model: None = None) -> Table[Never]: ...
+    def _forget(self) -> None:
+        self._tables = {}
 
-    @overload
-    def table_by_id(self, table_id: str, *, model: type[_Model]) -> Table[_Model]: ...
+    def _resolve(self, source: object) -> tuple[dict[str, object], list[object], bool]:
+        """The "from" of a plan, the step that fits a table to its model, and whether the table was already known."""
+        from .table import Described, matched
 
-    def table_by_id(self, table_id: str, *, model: type[Any] | None = None) -> Table[Any]:
-        """Read the current descriptor of an exact OLAP table generation."""
-        from .table import _table_from_descriptor
+        if isinstance(source, dict):
+            return source, [], False
+        if isinstance(source, Described):
+            return {'table': source.id}, [], False
+        model = cast('type[Model]', source)
+        table, known = self._describe(cast(str, model.__table__))
+        return {'table': table.id}, matched(model, table), known
+
+    def _send(self, operation: str, payload: dict[str, object], decode: object) -> object:
+        return self._transport.request(operation, payload, decode=decode)  # type: ignore[arg-type]
+
+    def table_by_id(self, table_id: str) -> Table[Row]:
+        """An exact table by its identity, also when its name is used again."""
+        from .models import Row
+        from .table import Table, described
 
         table_id = _table_uuid(table_id)
 
-        def descriptor_result(data: object) -> Table[Never]:
-            table = _table_from_descriptor(self._transport, data)
-            if table.id != table_id:
+        def identified(data: object) -> Described:
+            found = described(data)
+            if found.id != table_id:
                 raise ProtocolError('Described table ID does not match requested ID')
-            return table
+            return found
 
-        table = self._transport.request('table.describe_id', {'table_id': table_id}, decode=descriptor_result)
-        return table if model is None else table._with_model(model)
+        found = cast('Described', self._send('table.describe_id', {'table_id': table_id}, identified))
+        return cast('Table[Row]', self._start(Table, found, found.scope, Row))
 
     def table_memberships(self, *, page_size: int = _TABLE_PAGE_SIZE) -> Iterator[TableMembership]:
         """Yield sorted OLAP names and IDs from one snapshot, a page at a time."""
@@ -688,7 +741,7 @@ class Database:
 
         return self._transport.request('table.list_page', payload, decode=decode)
 
-    def tables(self) -> list[Table[Never]]:
+    def tables(self) -> list[Table[Row]]:
         """Load live descriptors for captured memberships, sorted by name."""
         try:
             page = self._membership_page(_TABLE_PAGE_SIZE)
@@ -708,21 +761,20 @@ class Database:
             tables.append(table)
         return tables
 
-    def _legacy_tables(self) -> list[Table[Never]]:
-        from .table import _table_from_descriptor
+    def _legacy_tables(self) -> list[Table[Row]]:
+        from .models import Row
+        from .table import Table, described
 
-        def list_result(data: object) -> list[Table[Never]]:
+        def list_result(data: object) -> list[Table[Row]]:
             if type(data) is not list:
                 raise ProtocolError('Expected a table descriptor list')
-            tables = [_table_from_descriptor(self._transport, item) for item in data]
-            names = [table.name for table in tables]
-            ids = [table.id.lower() for table in tables]
-            if (names != sorted(names) or len(set(names)) != len(names)
-                    or len(set(ids)) != len(ids)):
+            found = [described(item) for item in data]
+            names = [table.name for table in found]
+            if names != sorted(names) or len(set(names)) != len(names) or len({table.id for table in found}) != len(found):
                 raise ProtocolError('Table list must have sorted unique names and unique IDs')
-            return tables
+            return [self._start(Table, table, table.scope, Row) for table in found]
 
-        return self._transport.request('table.list', {}, decode=list_result)
+        return cast('list[Table[Row]]', self._send('table.list', {}, list_result))
 
     def close(self) -> None:
         """Close idle pooled connections. The database stays usable and reconnects as needed."""
@@ -731,9 +783,13 @@ class Database:
     def __enter__(self) -> Database:
         return self
 
-    def __exit__(self, *_exc) -> None:
+    def __exit__(self, *_exc: object) -> None:
         self.close()
 
+
+if not TYPE_CHECKING:
+    for _name in ('table', 'create_table', 'read'):
+        setattr(Database, _name, on_user_line(getattr(Database, _name)))
 
 # Convenience alias within the nabedra package.
 DB = Database

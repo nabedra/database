@@ -12,9 +12,9 @@ use arrow_ipc::reader::StreamReader;
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::SchemaRef;
 
-use super::key::{Encoder, Keys};
+use super::key::{By, Encoder, Keys};
 use super::memory::{Disk, Held, Space};
-use super::rows::{batch, batch_bytes, split};
+use super::rows::{Rows, batch, batch_bytes, split};
 use super::{BATCH, BATCH_BYTES, PIECE_BYTES};
 use crate::{Error, Result};
 
@@ -237,6 +237,108 @@ impl Spool {
         };
         Ok((run, self.held))
     }
+}
+
+/// Keeps rows until they are read, in memory while it is granted and then on disk.
+pub struct Keeper {
+    spool: Spool,
+    rows: u64,
+}
+
+impl Keeper {
+    pub fn new(schema: &SchemaRef, space: &Space) -> Self {
+        Self {
+            spool: Spool::new(schema, space),
+            rows: 0,
+        }
+    }
+
+    pub fn push(&mut self, batch: RecordBatch) -> Result<()> {
+        self.rows += batch.num_rows() as u64;
+        self.spool.push(batch)
+    }
+
+    /// Whether none of it had to go to disk so far.
+    pub fn in_memory(&self) -> bool {
+        self.spool.writer.is_none()
+    }
+
+    pub fn finish(self) -> Result<Kept> {
+        let (rows, schema) = (self.rows, Arc::clone(&self.spool.schema));
+        let (run, held) = self.spool.finish()?;
+        Ok(Kept {
+            schema,
+            rows,
+            run,
+            held: Arc::new(held),
+        })
+    }
+}
+
+/// Rows that can be read any number of times. The last clone gives back their memory or their file.
+#[derive(Clone)]
+pub struct Kept {
+    schema: SchemaRef,
+    rows: u64,
+    run: Run,
+    held: Arc<Held>,
+}
+
+impl Kept {
+    pub fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    /// How many there are.
+    pub fn count(&self) -> u64 {
+        self.rows
+    }
+
+    /// Bytes of the values.
+    pub fn bytes(&self) -> usize {
+        self.run.size
+    }
+
+    /// The batches, when all of them are in memory.
+    pub fn batches(&self) -> Option<&[RecordBatch]> {
+        match &self.run.stored {
+            Stored::Memory(batches) => Some(batches),
+            Stored::Disk(_) => None,
+        }
+    }
+
+    pub fn read(&self) -> Result<Rows> {
+        let held = Arc::clone(&self.held);
+        let batches = self.run.read()?.inspect(move |_| {
+            let _until_the_end = &held;
+        });
+        Ok(Rows::new(Arc::clone(&self.schema), batches))
+    }
+}
+
+/// One sorted stream of parts that `sort` left in this order.
+pub fn merge(parts: Vec<Kept>, schema: &SchemaRef, by: &[By], space: &Space) -> Result<Rows> {
+    let kinds: Vec<_> = schema
+        .fields()
+        .iter()
+        .map(|f| f.data_type().clone())
+        .collect();
+    let by = by.to_vec();
+    let orders: Orders = Box::new(move || {
+        let kind = |column: usize| &kinds[column];
+        let all = (0..kinds.len()).map(By::asc);
+        let ties = Encoder::new(kind, all)?.exact();
+        Ok((Encoder::new(kind, by.iter().copied())?, Some(ties)))
+    });
+    let (same, space) = (Arc::clone(schema), space.clone());
+    Ok(Rows::later(Arc::clone(schema), move || {
+        let (runs, held): (Vec<_>, Vec<_>) =
+            parts.into_iter().map(|part| (part.run, part.held)).unzip();
+        let merge = Merge::new(&same, runs, &orders, &space)?;
+        Ok(merge.inspect(move |_| {
+            let _until_the_end = &held;
+        }))
+    }))
 }
 
 /// Rows picked from several arrays, gathered at once.

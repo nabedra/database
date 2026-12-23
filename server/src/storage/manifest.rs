@@ -3,7 +3,7 @@ use super::{ObjectKey, StorageError};
 use crate::{
     partition_size::MAX_PARTITION_BYTES,
     protocol::{
-        ColumnType, Key, MAX_CATALOG_BYTES, MAX_DECODED_PAYLOAD_BYTES, MAX_TABLE_ROWS, Schema,
+        Key, KeyType, MAX_CATALOG_BYTES, MAX_DECODED_PAYLOAD_BYTES, MAX_TABLE_ROWS, Schema,
         TableDescriptor, TableFormat,
     },
 };
@@ -25,7 +25,7 @@ pub struct Catalog {
 #[serde(deny_unknown_fields)]
 pub struct CatalogEntry {
     pub id: Uuid,
-    #[serde(deserialize_with = "unique_map")]
+    #[serde(with = "stored_schema")]
     pub schema: Schema,
     pub key: String,
     pub format: TableFormat,
@@ -39,12 +39,15 @@ impl CatalogEntry {
             TableData::Partitioned { .. } => Err(StorageError::InvalidCatalog),
         }
     }
+    fn key_type(&self) -> Result<KeyType, StorageError> {
+        self.schema
+            .get(&self.key)
+            .and_then(crate::protocol::ColumnType::key_type)
+            .ok_or(StorageError::InvalidCatalog)
+    }
     /// Metadata-only routing. Legacy entries have no partition manifest.
     pub fn route(&self, key: &Key) -> Result<Option<&PartitionFile>, StorageError> {
-        let ty = *self
-            .schema
-            .get(&self.key)
-            .ok_or(StorageError::InvalidCatalog)?;
+        let ty = self.key_type()?;
         key.validate(ty).map_err(|_| StorageError::InvalidCatalog)?;
         match &self.data {
             TableData::Legacy { .. } => Ok(None),
@@ -157,6 +160,47 @@ impl Catalog {
         )
         .map_err(|_| StorageError::LimitExceeded)?;
         Ok(output.0)
+    }
+}
+
+/// The columns of a table in this catalog, which only `export` still reads. Its types keep the names
+/// that it was written with.
+mod stored_schema {
+    use super::{BTreeMap, Schema, unique_map};
+    use crate::protocol::ColumnType;
+    use serde::{Deserializer, Serializer, de::Error as _, ser::Error as _};
+
+    const NAMES: [(&str, ColumnType); 4] = [
+        ("utf8", ColumnType::Utf8),
+        ("int64", ColumnType::Int64),
+        ("float64", ColumnType::Float64),
+        ("bool", ColumnType::Bool),
+    ];
+
+    pub fn serialize<S: Serializer>(schema: &Schema, serializer: S) -> Result<S::Ok, S::Error> {
+        let columns = schema
+            .iter()
+            .map(|(name, ty)| {
+                let known = NAMES.iter().find(|(_, known)| known == ty);
+                known
+                    .map(|(stored, _)| (name, *stored))
+                    .ok_or_else(|| S::Error::custom("unknown column type"))
+            })
+            .collect::<Result<BTreeMap<_, _>, _>>()?;
+        serializer.collect_map(columns)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Schema, D::Error> {
+        let columns: BTreeMap<String, String> = unique_map(deserializer)?;
+        columns
+            .into_iter()
+            .map(|(name, stored)| {
+                let known = NAMES.iter().find(|(known, _)| *known == stored);
+                known
+                    .map(|(_, ty)| (name, ty.clone()))
+                    .ok_or_else(|| D::Error::custom("unknown column type"))
+            })
+            .collect()
     }
 }
 
@@ -281,15 +325,11 @@ pub struct RangeIndexHead {
     layout: RangeIndexLayout,
     pub root: ObjectHash,
     pub(super) totals: StoredRangeIndexTotals,
-    pub key_type: ColumnType,
+    pub key_type: KeyType,
 }
 
 impl RangeIndexHead {
-    pub(super) fn new(
-        root: ObjectHash,
-        totals: StoredRangeIndexTotals,
-        key_type: ColumnType,
-    ) -> Self {
+    pub(super) fn new(root: ObjectHash, totals: StoredRangeIndexTotals, key_type: KeyType) -> Self {
         Self {
             layout: RangeIndexLayout::RangeIndexV2,
             root,
@@ -304,11 +344,8 @@ impl RangeIndexHead {
 
     /// Check head metadata against the authoritative schema. Opening the index
     /// additionally verifies the referenced root and its summary.
-    pub fn validate(&self, schema_key_type: ColumnType) -> Result<(), StorageError> {
-        if self.key_type != schema_key_type
-            || !matches!(self.key_type, ColumnType::Int64 | ColumnType::Utf8)
-            || !self.totals.is_valid()
-        {
+    pub fn validate(&self, schema_key_type: KeyType) -> Result<(), StorageError> {
+        if self.key_type != schema_key_type || !self.totals.is_valid() {
             return Err(StorageError::InvalidCatalog);
         }
         Ok(())
@@ -401,10 +438,7 @@ fn compare(a: &Key, b: &Key) -> Result<Ordering, StorageError> {
     }
 }
 impl KeyRange {
-    pub fn validate(&self, ty: ColumnType) -> Result<(), StorageError> {
-        if !matches!(ty, ColumnType::Int64 | ColumnType::Utf8) {
-            return Err(StorageError::InvalidCatalog);
-        }
+    pub fn validate(&self, ty: KeyType) -> Result<(), StorageError> {
         for bound in [&self.lower, &self.upper].into_iter().flatten() {
             bound
                 .validate(ty)
@@ -418,7 +452,7 @@ impl KeyRange {
         Ok(())
     }
     /// Inclusive lower bound and exclusive upper bound, with schema type checks.
-    pub fn contains(&self, key: &Key, ty: ColumnType) -> Result<bool, StorageError> {
+    pub fn contains(&self, key: &Key, ty: KeyType) -> Result<bool, StorageError> {
         self.validate(ty)?;
         key.validate(ty).map_err(|_| StorageError::InvalidCatalog)?;
         if let Some(lower) = &self.lower
@@ -441,7 +475,7 @@ impl CatalogEntry {
             self.snapshot_key().map_err(|_| invalid)?;
             return Ok(());
         };
-        let ty = *self.schema.get(&self.key).ok_or(invalid)?;
+        let ty = self.key_type()?;
         let mut objects = BTreeSet::new();
         let mut rows = 0u64;
         let mut payload = 0u64;
@@ -488,7 +522,7 @@ struct WireCatalog<T> {
 #[serde(deny_unknown_fields)]
 struct LegacyEntry {
     id: Uuid,
-    #[serde(deserialize_with = "unique_map")]
+    #[serde(with = "stored_schema")]
     schema: Schema,
     key: String,
     format: TableFormat,

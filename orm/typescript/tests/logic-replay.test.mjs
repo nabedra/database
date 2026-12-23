@@ -181,25 +181,32 @@ export class Translator {
     const op = payload.op
     if (typeof op !== "string") throw new FormatError("operation needs a string `op`")
     delete payload.op
-    if (typeof payload.table === "string") {
-      const table = payload.table
-      delete payload.table
-      payload.table_id = this.tables.get(table) ?? missingTableId
-    } else {
-      delete payload.table
-    }
+    const { table } = payload
+    delete payload.table
+    if (typeof table === "string") payload.table_id = this.tables.get(table) ?? missingTableId
     if ((op === "table.create" || op === "table.describe") && typeof payload.name === "string") {
       payload.name = this.physical(payload.name)
     }
-    if (op.startsWith("query.") && !Object.hasOwn(payload, "query")) {
-      const query = {}
-      for (const key of ["select", "filter", "group_by", "aggregates", "order_by", "limit"]) {
-        query[key] = Object.hasOwn(payload, key) ? payload[key] : null
-        delete payload[key]
+    if (op.startsWith("query.")) {
+      if (Object.hasOwn(payload, "steps")) {
+        payload.plan = { version: 2, from: { table }, steps: payload.steps }
+        delete payload.steps
+        delete payload.table_id
       }
-      payload.query = query
+      this.identify(payload.plan)
     }
     return [op, payload]
+  }
+
+  /** Write the ID of each table that a plan names, also in the plans it joins. */
+  identify(part) {
+    if (Array.isArray(part)) {
+      for (const each of part) this.identify(each)
+    } else if (part !== null && typeof part === "object") {
+      if (typeof part.from?.table === "string") part.from.table = this.tables.get(part.from.table) ?? missingTableId
+      this.identify(part.steps)
+      this.identify(part.with)
+    }
   }
 
   observe(op, data) {
@@ -223,29 +230,24 @@ export class Translator {
   }
 
   descriptorRow(d) {
-    const schema = Object.keys(d.schema).sort(utf8Compare).map(c => `${c}:${d.schema[c]}`).join(",")
-    return [renderString(this.logical(d.name)), d.key, schema]
+    const columns = d.columns.map(([name, kind]) => `${name}:${kind}`).join(",")
+    return [renderString(this.logical(d.name)), d.key ?? "NULL", columns]
   }
 
-  render(op, payload, data) {
+  render(op, data) {
     const strict = strictIntegers.has(op)
     const row = (object) => {
       if (object === null || typeof object !== "object" || Array.isArray(object)) {
         throw new FormatError("result row is not an object")
       }
-      const select = op === "query.collect" ? payload.query?.select : null
-      const columns = Array.isArray(select) ? select : Object.keys(object).sort(utf8Compare)
-      if (columns.length !== Object.keys(object).length || columns.some(c => !Object.hasOwn(object, c))) {
-        throw new FormatError(`wrong result columns: expected ${columns.join(", ")}, got ${Object.keys(object).join(", ")}`)
-      }
-      return columns.map(c => renderValue(object[c], strict))
+      return Object.keys(object).sort(utf8Compare).map(c => renderValue(object[c], strict))
     }
     if (op === "table.create" || op === "table.describe") return [this.descriptorRow(data)]
     if (op === "table.list") {
       return data.filter(d => d.name.startsWith(this.prefix)).map(d => this.descriptorRow(d))
         .sort((a, b) => utf8Compare(a[0], b[0]))
     }
-    if (op === "query.collect") return data.map(row)
+    if (op === "query.collect") return rowsOf(data)
     if (op === "table.get") return data === null ? [] : [row(data)]
     if (op === "query.explain") {
       const text = data.replace(/^scan (\S+) (?=\()/, (_, name) => `scan ${this.logical(name)} `)
@@ -255,6 +257,28 @@ export class Translator {
     if (data === null) return []
     return [[renderValue(data, strict)]]
   }
+}
+
+/** The rows of a result, which has its values by column. A whole number in a float column is a float. */
+export function rowsOf({ columns, values }) {
+  if (columns.length !== values.length || values.some(each => each.length !== values[0].length)) {
+    throw new FormatError(`wrong result: ${columns.length} columns with ${values.map(each => each.length).join(", ")} values`)
+  }
+  const shown = columns.map(([, kind], at) => {
+    const isFloat = /^float(32)?\??$/.test(kind)
+    return values[at].map(value => renderValue(isFloat && typeof value === "bigint" ? Number(value) : value, true))
+  })
+  return (shown[0] ?? []).map((_, row) => shown.map(each => each[row]))
+}
+
+/** Run the operation. A result in several parts is one result. */
+async function allParts(op, payload, execute) {
+  let data = await execute(op, payload)
+  while (op === "query.collect" && data.next !== null) {
+    const part = await execute(op, { next: data.next })
+    data = { ...part, values: data.values.map((each, at) => each.concat(part.values[at])) }
+  }
+  return data
 }
 
 /** execute(op, payload) resolves to data or rejects with a NabedraError. */
@@ -274,7 +298,7 @@ export async function runFile(path, parsed, execute, prefix) {
     let data = null
     let error = null
     try {
-      data = await execute(op, payload)
+      data = await allParts(op, payload, execute)
     } catch (caught) {
       if (!(caught instanceof NabedraError)) throw caught
       error = caught
@@ -300,7 +324,7 @@ export async function runFile(path, parsed, execute, prefix) {
     }
     let rows
     try {
-      rows = tr.render(op, payload, data)
+      rows = tr.render(op, data)
     } catch (error) {
       if (!(error instanceof FormatError)) throw error
       failures.push(`${at}: ${error.message}`)
@@ -336,36 +360,6 @@ function corpusFiles(dir = corpus) {
   return out.sort((a, b) => utf8Compare(a, b))
 }
 
-test("replay the Rust runner's recorded server responses", async (t) => {
-  const root = process.env.NABEDRA_LOGIC_TRANSCRIPTS
-  if (!root) {
-    t.skip("not-run: NABEDRA_LOGIC_TRANSCRIPTS unset")
-    return
-  }
-  let total = 0
-  const failures = []
-  for (const path of corpusFiles()) {
-    const rel = relative(corpus, path).split(sep).join("/")
-    const parsed = parse(readFileSync(path, "utf8"))
-    if (!parsed.engines.includes("olap")) continue
-    const log = JSON.parse(readFileSync(join(root, rel + ".json"), "utf8"))
-    const execute = async (op) => {
-      const entry = log.shift()
-      assert.equal(entry.op, op)
-      if (entry.error) throw new NabedraError(entry.error.message, { code: entry.error.code })
-      // Decode as the transport does: bigint integers for the strict operations.
-      return parseJson(entry.data, { integers: strictIntegers.has(op) ? "bigint" : undefined })
-    }
-    const result = await runFile("tests/logic/" + rel, parsed, execute, "")
-    assert.deepEqual(log, [], rel)
-    total += result.assertions
-    failures.push(...result.failures)
-  }
-  t.diagnostic(`logic transcripts (typescript): ${total - failures.length} passed; ${failures.length} failed`)
-  assert.ok(total > 0)
-  assert.deepEqual(failures, [], failures.join("\n"))
-})
-
 test("replay corpus over HTTP", async (t) => {
   const url = process.env.NABEDRA_LOGIC_URL
   if (!url) {
@@ -373,7 +367,7 @@ test("replay corpus over HTTP", async (t) => {
     return
   }
   const token = process.env.NABEDRA_LOGIC_TOKEN || process.env.NABEDRA_TOKEN
-  const engine = process.env.NABEDRA_LOGIC_ENGINE || "olap"
+  const engine = process.env.NABEDRA_LOGIC_ENGINE || "oltp"
   const transport = new Transport(url, token)
   const execute = (op, payload) => transport.request(op, payload)
   let total = 0

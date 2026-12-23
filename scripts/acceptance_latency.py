@@ -4,8 +4,6 @@
 Import and --help are inert. Live execution requires the installed local ORM
 and a built server. Measurements include client, server, network and AWS work.
 """
-from __future__ import annotations
-
 import argparse
 import json
 from pathlib import Path
@@ -62,7 +60,14 @@ def run_dataset(number, name, initial, config, binary=None):
         record['allocated_prefix'] = namespace.prefix
         c.label = 'server_setup'
         from server_process import ServerProcess
-        from nabedra import Database
+        from nabedra import Column, Database, Model
+
+        class LatencyRow(Model, table='latency_rows', key='id'):
+            id: Column[int]
+            text: Column[str]
+            number: Column[int]
+            value: Column[float]
+            flag: Column[bool]
 
         server = ServerProcess(config, namespace, binary=binary)
         process_started = time.monotonic()
@@ -70,18 +75,16 @@ def run_dataset(number, name, initial, config, binary=None):
         record['process_durations_seconds']['startup'] = time.monotonic() - process_started
         c.label = 'client_setup'
         db = Database(url=server.api_url, token=server.private_token)
-        schema = {'id': int, 'text': str, 'number': int, 'value': float, 'flag': bool}
-        table = c.table(db, 'latency_rows', schema, 'id')
-        c.fixture(table).update(schema={'id': 'int', 'text': 'str', 'number': 'int',
-                                        'value': 'float', 'flag': 'bool'}, key='id',
+        table = c.table(db, LatencyRow)
+        c.fixture(table).update(columns=table.describe().columns, key='id',
                                 expected_final_row_count=initial + 11,
                                 expected_id_range_inclusive=[0, initial + 10],
                                 row_recipe='acceptance_latency.row(index)')
-        expected = [row(i) for i in range(initial + 11)]
+        expected = [LatencyRow(**row(i)) for i in range(initial + 11)]
         seed = expected[:initial]
         single = expected[initial]
         batch = expected[initial + 1:]
-        query = table.query().order_by('id')
+        query = table.order_by(LatencyRow.id)
         c.equal('seed_insert_many', lambda: table.insert_many(seed), initial)
         c.equal('seed_exact_rows', query.collect, seed)
         c.count(table, initial)

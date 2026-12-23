@@ -1,10 +1,6 @@
 //! OLAP stream leases and deterministic batch replay. Only workers own lookahead.
 mod distributed;
-#[cfg(any(test, feature = "olap-join-preview"))]
-pub(in crate::node) use distributed::recover_join_intents;
 pub(in crate::node) use distributed::start_pin_reaper;
-#[cfg(any(test, feature = "olap-join-preview"))]
-pub(in crate::node) mod join_retry;
 #[cfg(test)]
 mod sim_tests;
 mod state;
@@ -12,9 +8,7 @@ mod state;
 mod tests;
 pub(crate) mod wire;
 
-#[cfg(any(test, feature = "olap-join-preview"))]
-pub(crate) use distributed::remote_join;
-pub(super) use distributed::{PATH, handler};
+pub(super) use distributed::{PATH, answer as answer_on_worker, handler};
 pub(crate) use distributed::{release, remote, renew};
 pub(super) use state::Registry;
 
@@ -28,18 +22,19 @@ use self::{
     },
 };
 use super::{
-    queue_runtime::now_ms,
+    queue_runtime::{now_ms, pin_at_one_moment, plan_tables},
     queue_transport::{encode_exact, encoded_len},
     runtime::DataGrant,
 };
 use crate::{
+    api::response::{EncodedResponse, encode_success},
     engine::{
-        Engine,
-        stream::{Cursor, PinnedScan, ScanReader},
+        Engine, ExecuteResult, KeptFiles,
+        plan::{self, Asked, Others, Part, Parts, PinnedPlan, Place, Reader, Store},
     },
-    protocol::{ErrorCode, MAX_CATALOG_BYTES, ProtocolError, Query},
+    protocol::{ErrorCode, MAX_CATALOG_BYTES, Operation, PlanText, ProtocolError},
     storage::{
-        CatalogFence, LoadedTableNamespace, ObjectStore, Storage, StorageError,
+        CatalogFence, LoadedTableNamespace, ObjectStore, ReaderPin, Storage, StorageError,
         context::RequestContext,
     },
     worker_pool::WorkerPool,
@@ -97,6 +92,26 @@ impl<B: ObjectStore> Source<B> {
         match self {
             Self::Local(engine) => engine.storage(),
             Self::Worker { storage, .. } => storage,
+        }
+    }
+}
+impl<B: ObjectStore + 'static> Store<B> for Source<B> {
+    fn storage(&self) -> &Storage<B> {
+        Source::storage(self)
+    }
+    fn following(&self, pins: &[ReaderPin]) -> Self {
+        match self {
+            Self::Local(engine) => Self::Local(Store::following(engine, pins)),
+            Self::Worker { storage, database } => Self::Worker {
+                storage: Store::following(storage, pins),
+                database: database.clone(),
+            },
+        }
+    }
+    fn kept(&self) -> Option<&Arc<KeptFiles>> {
+        match self {
+            Self::Local(engine) => engine.kept(),
+            Self::Worker { .. } => None,
         }
     }
 }
@@ -176,6 +191,26 @@ impl Local {
         run_id: Uuid,
         request: Request,
     ) -> Result<Reply, Error> {
+        self.start(engine, run_id)?;
+        call_fenced(self.driver(engine, run_id), request, None)
+            .await
+            .map(|(reply, _)| reply)
+    }
+
+    fn driver<B: ObjectStore>(&self, engine: &Engine<B>, run: Uuid) -> LocalDriver<B> {
+        LocalDriver {
+            registry: self.registry.clone(),
+            changes: self.changes.clone(),
+            engine: engine.clone(),
+            run,
+        }
+    }
+
+    fn start<B: ObjectStore + 'static>(
+        &self,
+        engine: &Engine<B>,
+        run_id: Uuid,
+    ) -> Result<(), Error> {
         self.registry.set_run(run_id, false)?;
         if !self.registry.reaper_started.swap(true, Ordering::AcqRel) {
             let registry = Arc::downgrade(&self.registry);
@@ -214,15 +249,23 @@ impl Local {
                 }
             });
         }
-        let driver = LocalDriver {
-            registry: self.registry.clone(),
-            changes: self.changes.clone(),
-            engine: engine.clone(),
-            run: run_id,
-        };
-        call_fenced(driver, request, None)
-            .await
-            .map(|(reply, _)| reply)
+        Ok(())
+    }
+}
+impl Local {
+    pub(crate) async fn answer<B: ObjectStore + 'static>(
+        &self,
+        engine: &Engine<B>,
+        run: Uuid,
+        id: Uuid,
+        operation: Operation,
+        pins: &[ReaderPin],
+    ) -> Result<EncodedResponse, ProtocolError> {
+        self.start(engine, run).map_err(|error| match error {
+            Error::Protocol(error) => error,
+            Error::Stream(_) => wire::unavailable(),
+        })?;
+        answer(&self.driver(engine, run), None, id, operation, pins, None).await
     }
 }
 impl Drop for Local {
@@ -364,8 +407,6 @@ async fn call_fenced<D: Driver>(
             }),
             None,
         )),
-        #[cfg(any(test, feature = "olap-join-preview"))]
-        Request::CollectJoin { .. } => Err(wire::invalid().into()),
         Request::Open(open) => open_stream(driver, authority, scope, context, open, now).await,
         Request::OpenSnapshot(open) => open_snapshot(driver, authority, scope, context, open).await,
         Request::Batch {
@@ -479,7 +520,7 @@ fn check_commit(
 struct ReadFence {
     expires_at: u64,
     dependency: Option<Dependency>,
-    renewable: Option<(Uuid, Uuid)>,
+    renewable: Vec<(Uuid, Uuid)>,
 }
 
 impl ReadFence {
@@ -491,11 +532,12 @@ impl ReadFence {
                 version: entry.version,
                 handle: entry.handle_id(),
             }),
-            renewable: entry.scan.as_ref().and_then(|scan| {
-                let pin = scan.durable_pin()?;
-                pin.renewable()
-                    .then_some((pin.snapshot().descriptor.id, pin.pin_id()))
-            }),
+            renewable: entry
+                .pins()
+                .iter()
+                .filter(|pin| pin.renewable())
+                .map(|pin| (pin.snapshot().descriptor.id, pin.pin_id()))
+                .collect(),
         }
     }
 
@@ -518,7 +560,7 @@ impl ReadFence {
         source: &Source<D::Store>,
         authority: Authority,
     ) -> Result<(), Error> {
-        if let Some((table, pin)) = self.renewable {
+        for &(table, pin) in &self.renewable {
             source
                 .storage()
                 .current_renewable_stream_pin(table, pin, driver.protection_owner(authority)?)
@@ -526,23 +568,6 @@ impl ReadFence {
                 .map_err(pin_read_error)?;
         }
         Ok(())
-    }
-
-    fn checked_storage<'a, D: Driver>(
-        &'a self,
-        driver: &'a D,
-        source: &'a Source<D::Store>,
-        authority: Authority,
-    ) -> Storage<impl ObjectStore + 'a> {
-        // A single scan step can open several index pages and shards.
-        source.storage().checked_reads(move || async move {
-            self.verify(driver, authority)
-                .await
-                .map_err(|_| StorageError::Unavailable)?;
-            self.verify_protection(driver, source, authority)
-                .await
-                .map_err(|_| StorageError::Unavailable)
-        })
     }
 }
 
@@ -605,23 +630,15 @@ async fn check_namespace<D: Driver>(
     Ok(fence)
 }
 
+/// Pins the tables of a plan at one moment and checks it. The pins are released when it is refused.
 async fn capture<D: Driver>(
     driver: &D,
     authority: Authority,
     context: Option<RequestContext>,
-    table_id: Uuid,
-    query: Query,
-) -> Result<
-    (
-        Arc<PinnedScan>,
-        ReadFence,
-        Source<D::Store>,
-        crate::scheduling::MemoryCharge,
-    ),
-    Error,
-> {
+    plan: PlanText,
+) -> Result<(Arc<PinnedPlan>, u64, bool), Error> {
     let source = driver.source(context).await?;
-    let charge = driver
+    let _working = driver
         .pool()
         .scheduler()
         .charge_memory(0, FENCE_READ_BYTES)?;
@@ -632,67 +649,33 @@ async fn capture<D: Driver>(
         .checked_add(stream_lifetime_ms())
         .ok_or_else(wire::unavailable)?;
     let storage = source.storage();
-    let pin = storage
-        .pin_table_stream(table_id, fence, nabedra_rt::ids::uuid_v4(), expires_at)
-        .await
-        .map_err(|error| match error {
-            StorageError::NotFound => wire::fail(ErrorCode::NotFound, "table not found"),
-            StorageError::Conflict => wire::conflict(),
-            _ => wire::unavailable(),
-        })?;
-    let pin_id = pin.pin_id();
-    let expires_at = pin.expires_at().ok_or_else(wire::unavailable)?;
-    let scan = match PinnedScan::from_reader_pin(pin, query) {
-        Ok(scan) => scan,
+    let pins = pin_at_one_moment(storage, &plan_tables(plan.plan()), |table| {
+        storage.pin_table_stream(table, fence, nabedra_rt::ids::uuid_v4(), expires_at)
+    })
+    .await?;
+    let pinned = PinnedPlan { plan, pins };
+    let soon = async {
+        let soon = pinned.check(storage, driver.pool()).await?;
+        check_authority(driver, authority).await?;
+        Ok::<_, Error>(soon)
+    }
+    .await;
+    match soon {
+        Ok(soon) => Ok((Arc::new(pinned), expires_at, soon)),
         Err(error) => {
-            let _ = storage.release_reader_pin(table_id, pin_id).await;
-            return Err(error.into());
+            release_unused(storage, &pinned.pins).await;
+            Err(error)
         }
-    };
-    Ok((
-        Arc::new(scan),
-        ReadFence {
-            expires_at,
-            dependency: None,
-            renewable: None,
-        },
-        source,
-        charge,
-    ))
+    }
 }
 
-async fn initial_cursor<D: Driver>(
-    driver: &D,
-    authority: Authority,
-    source: &Source<D::Store>,
-    scan: &PinnedScan,
-    fence: &ReadFence,
-    shard: u32,
-    shards: u32,
-) -> Result<Cursor, Error> {
-    fence.verify(driver, authority).await?;
-    // A fresh pin has no registered handle that could initiate early release.
-    let mut borrow = if fence.dependency.is_some() || fence.renewable.is_some() {
-        StreamPinRead::begin(driver, source, scan, authority).await?
-    } else {
-        None
-    };
-    let storage = fence.checked_storage(driver, source, authority);
-    let cursor = scan.cursor_at(&storage, driver.pool(), shard, shards).await;
-    if let Some(hold) = &mut borrow {
-        hold.finish().await?;
-    }
-    fence.verify(driver, authority).await?;
-    if cursor.is_err()
-        && fence.dependency.is_none()
-        && let Some(pin) = scan.durable_pin()
-    {
-        let _ = source
-            .storage()
+/// Releases pins that no stream has yet.
+async fn release_unused<B: ObjectStore>(storage: &Storage<B>, pins: &[ReaderPin]) {
+    for pin in pins {
+        let _ = storage
             .release_reader_pin(pin.snapshot().descriptor.id, pin.pin_id())
             .await;
     }
-    Ok(cursor?)
 }
 
 async fn sync<D: Driver>(
@@ -732,20 +715,12 @@ async fn open_snapshot<D: Driver>(
     if let Some(previous) = driver.registry().get(&key) {
         return reopen(&driver, authority, previous, digest, true).await;
     }
-    let (scan, fence, source, _working) = capture(
-        &driver,
-        authority,
-        context.clone(),
-        open.table_id,
-        open.query,
-    )
-    .await?;
-    initial_cursor(&driver, authority, &source, &scan, &fence, 0, open.shards).await?;
+    let (scan, expires_at, _) = capture(&driver, authority, context.clone(), open.plan).await?;
     let handle_id = nabedra_rt::ids::uuid_v4();
     let opened = SnapshotOpened {
         snapshot_id: wire::snapshot_id(authority.run, handle_id),
         run_id: authority.run,
-        expires_at: fence.expires_at,
+        expires_at,
     };
     let entry = Entry {
         key,
@@ -796,7 +771,7 @@ async fn open_stream<D: Driver>(
     }
     let configured_idle_ms = driver.configured_idle_ms(now)?;
 
-    let (scan, first, expires_at, dependency, _working, _pin_gate) = match &open.snapshot_id {
+    let (scan, first, expires_at, soon, dependency, _shared, _pin_gate) = match &open.snapshot_id {
         Some(snapshot_id) => {
             let (run, id) = wire::parse_snapshot_id(snapshot_id)?;
             check_run(authority, run)?;
@@ -814,65 +789,56 @@ async fn open_stream<D: Driver>(
             if !record.entry.active(now) {
                 return Err(Error::expired());
             }
+            if open.shard >= snapshot.shards {
+                return Err(wire::invalid().into());
+            }
             let scan = record.entry.scan.clone().ok_or_else(Error::expired)?;
-            scan.check_query(open.table_id, &open.query)?;
-            let gate = lock_scan_pin(driver.registry(), &scan, &key.scope).await;
+            if scan.plan != open.plan {
+                return Err(wire::fail(
+                    ErrorCode::Conflict,
+                    "the snapshot was made for another query",
+                )
+                .into());
+            }
+            let gate = lock_scan_pins(driver.registry(), &scan, &key.scope).await;
             let fence = ReadFence::for_entry(&record.entry);
             let source = driver.source(context.clone()).await?;
             check_namespace(&driver, &source, authority).await?;
-            let first = initial_cursor(
-                &driver,
-                authority,
-                &source,
-                &scan,
-                &fence,
-                open.shard,
-                snapshot.shards,
-            )
-            .await?;
+            fence.verify(&driver, authority).await?;
+            let mut borrow = StreamPinRead::begin(&driver, &source, &scan, authority).await?;
+            let soon = async {
+                scan.prove(source.storage()).await?;
+                scan.check(source.storage(), driver.pool()).await
+            }
+            .await;
+            borrow.finish().await?;
+            fence.verify(&driver, authority).await?;
+            let first = Place::start(open.shard, snapshot.shards);
+            let expires_at = snapshot.opened.expires_at;
             // Hold the shared reservation during construction, until the
             // new rank takes its own replication and pin reservation.
             (
                 scan,
                 first,
-                snapshot.opened.expires_at,
+                expires_at,
+                soon?,
                 fence.dependency,
                 Some(record),
                 gate,
             )
         }
         None => {
-            let (scan, fence, source, working) = capture(
-                &driver,
-                authority,
-                context.clone(),
-                open.table_id,
-                open.query.clone(),
-            )
-            .await?;
-            let first = initial_cursor(&driver, authority, &source, &scan, &fence, 0, 1).await?;
-            let opened = Opened {
-                stream_id: nabedra_rt::ids::uuid_v4(),
-                run_id: authority.run,
-                prefetch_batches: open.prefetch_batches.min(prefetch_ceiling(driver.pool())),
-                expires_at: fence.expires_at,
-            };
-            let entry = stream_entry(
-                authority,
-                context,
-                digest,
-                body,
-                key,
-                &open,
-                opened,
+            let (scan, expires_at, soon) =
+                capture(&driver, authority, context.clone(), open.plan.clone()).await?;
+            (
                 scan,
-                first,
-                driver.now(),
-                configured_idle_ms,
-            )?;
-            let reply = commit_open(driver, authority, entry, None).await;
-            drop(working);
-            return reply;
+                Place::start(0, 1),
+                expires_at,
+                soon,
+                None,
+                None,
+                Vec::new(),
+            )
         }
     };
     let opened = Opened {
@@ -881,19 +847,34 @@ async fn open_stream<D: Driver>(
         prefetch_batches: open.prefetch_batches.min(prefetch_ceiling(driver.pool())),
         expires_at,
     };
-    let entry = stream_entry(
-        authority,
-        context,
-        digest,
-        body,
-        key,
-        &open,
+    let stream = Stream {
         opened,
-        scan,
+        batch_rows: open.batch_rows,
+        format: open.format,
+        drop_last: open.drop_last,
         first,
-        driver.now(),
+        checkpoint: None,
         configured_idle_ms,
-    )?;
+        continued: false,
+    };
+    // A query that runs to its end before it gives a row can take longer than a client may be silent.
+    let idle_at = if soon {
+        stream.idle_deadline(driver.now())?
+    } else {
+        expires_at
+    };
+    let entry = Entry {
+        key,
+        run: authority.run,
+        version: Version::advance(None, authority.term)?,
+        identity: digest,
+        accepted_request: Some(body),
+        context,
+        scan: Some(scan),
+        kind: Kind::Stream(stream),
+        idle_at,
+        closed_at: None,
+    };
     commit_open(driver, authority, entry, dependency).await
 }
 
@@ -924,7 +905,7 @@ async fn opened_reply<D: Driver>(
 ) -> Result<Served, Error> {
     let fence = ReadFence::for_entry(&record.entry);
     fence.verify(driver, authority).await?;
-    if fence.renewable.is_some() {
+    if !fence.renewable.is_empty() {
         let source = driver.source(record.entry.context.clone()).await?;
         fence.verify_protection(driver, &source, authority).await?;
     }
@@ -937,44 +918,6 @@ async fn opened_reply<D: Driver>(
         }
     };
     Ok((reply, Some(fence)))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn stream_entry(
-    authority: Authority,
-    context: Option<RequestContext>,
-    identity: [u8; 32],
-    accepted_request: Arc<str>,
-    key: Key,
-    open: &Open,
-    opened: Opened,
-    scan: Arc<PinnedScan>,
-    first: Cursor,
-    now: u64,
-    configured_idle_ms: Option<std::num::NonZeroU64>,
-) -> Result<Entry, ProtocolError> {
-    let stream = Stream {
-        opened,
-        batch_rows: open.batch_rows,
-        format: open.format,
-        drop_last: open.drop_last,
-        first,
-        checkpoint: None,
-        configured_idle_ms,
-    };
-    let idle_at = stream.idle_deadline(now)?;
-    Ok(Entry {
-        key,
-        run: authority.run,
-        version: Version::advance(None, authority.term)?,
-        identity,
-        accepted_request: Some(accepted_request),
-        context,
-        scan: Some(scan),
-        kind: Kind::Stream(stream),
-        idle_at,
-        closed_at: None,
-    })
 }
 
 async fn reopen<D: Driver>(
@@ -997,12 +940,8 @@ async fn reopen<D: Driver>(
     check_namespace(driver, &source, authority).await?;
     fence.verify(driver, authority).await?;
     let mut borrow = StreamPinRead::begin(driver, &source, scan, authority).await?;
-    let proof = scan
-        .prove(&fence.checked_storage(driver, &source, authority))
-        .await;
-    if let Some(hold) = &mut borrow {
-        hold.finish().await?;
-    }
+    let proof = scan.prove(source.storage()).await;
+    borrow.finish().await?;
     fence.verify(driver, authority).await?;
     proof?;
     let record = sync(driver, authority, stored).await?;
@@ -1025,7 +964,7 @@ async fn close<D: Driver>(
     if snapshot != matches!(previous.entry.kind, Kind::Snapshot(_)) {
         return Err(wire::conflict().into());
     }
-    let _pin_gate = write_scan_pin(driver.registry(), &previous).await;
+    let _pin_gate = write_scan_pins(driver.registry(), &previous).await;
     let previous = driver
         .registry()
         .get(&previous.entry.key)
@@ -1040,7 +979,7 @@ async fn close<D: Driver>(
         closed.closed_at = Some(now.min(closed.active_until()));
         closed.compact(now);
         let sealed =
-            release_stream_pin(driver, authority, &previous, Some(&previous.entry.key)).await?;
+            release_stream_pins(driver, authority, &previous, Some(&previous.entry.key)).await?;
         if let Err(error) = driver
             .commit(authority, closed, Some(previous.entry.version), None)
             .await
@@ -1056,38 +995,42 @@ async fn close<D: Driver>(
     Ok(Reply::Closed)
 }
 
-fn pin_gate(
+/// The gates of all the pins, in one order for everybody.
+fn pin_gates(
     registry: &Registry,
-    scan: &PinnedScan,
+    scan: &PinnedPlan,
     scope: &Scope,
-) -> Option<Arc<tokio::sync::RwLock<()>>> {
-    scan.durable_pin().map(|pin| registry.pin_gate(scope, pin))
+) -> Vec<Arc<tokio::sync::RwLock<()>>> {
+    let mut pins: Vec<_> = scan.pins.iter().collect();
+    pins.sort_by_key(|pin| pin.pin_id());
+    pins.into_iter()
+        .map(|pin| registry.pin_gate(scope, pin))
+        .collect()
 }
 
-async fn lock_scan_pin(
+async fn lock_scan_pins(
     registry: &Registry,
-    scan: &PinnedScan,
+    scan: &PinnedPlan,
     scope: &Scope,
-) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
-    match pin_gate(registry, scan, scope) {
-        Some(gate) => Some(gate.read_owned().await),
-        None => None,
+) -> Vec<tokio::sync::OwnedRwLockReadGuard<()>> {
+    let mut held = Vec::new();
+    for gate in pin_gates(registry, scan, scope) {
+        held.push(gate.read_owned().await);
     }
+    held
 }
 
-async fn write_scan_pin(
+async fn write_scan_pins(
     registry: &Registry,
     record: &Stored,
-) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
-    match record
-        .entry
-        .scan
-        .as_ref()
-        .and_then(|scan| pin_gate(registry, scan, &record.entry.key.scope))
-    {
-        Some(gate) => Some(gate.write_owned().await),
-        None => None,
+) -> Vec<tokio::sync::OwnedRwLockWriteGuard<()>> {
+    let mut held = Vec::new();
+    if let Some(scan) = &record.entry.scan {
+        for gate in pin_gates(registry, scan, &record.entry.key.scope) {
+            held.push(gate.write_owned().await);
+        }
     }
+    held
 }
 
 async fn reclaim_expired<D: Driver>(driver: &D, record: Arc<Stored>) -> Result<(), Error> {
@@ -1096,7 +1039,7 @@ async fn reclaim_expired<D: Driver>(driver: &D, record: Arc<Stored>) -> Result<(
     if awaiting_stream_sweep_cutoff(&record.entry, now) {
         return Ok(());
     }
-    let _pin_gate = write_scan_pin(driver.registry(), &record).await;
+    let _pin_gate = write_scan_pins(driver.registry(), &record).await;
     let Some(record) = driver.registry().get(&record.entry.key) else {
         return Ok(());
     };
@@ -1104,68 +1047,70 @@ async fn reclaim_expired<D: Driver>(driver: &D, record: Arc<Stored>) -> Result<(
     if record.entry.active(now) || awaiting_stream_sweep_cutoff(&record.entry, now) {
         return Ok(());
     }
-    if release_stream_pin(driver, authority, &record, None).await?
-        && let Some(pin) = record
-            .entry
-            .scan
-            .as_ref()
-            .and_then(|scan| scan.durable_pin())
-    {
-        driver
-            .registry()
-            .forget_expired_pin(&record.entry.key.scope, pin, now_ms());
+    if release_stream_pins(driver, authority, &record, None).await? {
+        for pin in record.entry.pins() {
+            driver
+                .registry()
+                .forget_expired_pin(&record.entry.key.scope, pin, now_ms());
+        }
     }
     Ok(())
 }
 
 fn awaiting_stream_sweep_cutoff(entry: &Entry, now: u64) -> bool {
-    entry
-        .scan
-        .as_ref()
-        .and_then(|scan| scan.durable_pin())
-        .is_some_and(|pin| {
-            pin.expires_at().is_some_and(|expiry| now >= expiry)
-                && !pin.past_stream_sweep_cutoff(now)
-        })
+    entry.pins().iter().any(|pin| {
+        pin.expires_at().is_some_and(|expiry| now >= expiry) && !pin.past_stream_sweep_cutoff(now)
+    })
 }
 
 async fn observe_expired_release<D: Driver>(driver: &D, record: &Stored) -> Result<(), Error> {
-    let Some(pin) = record
-        .entry
-        .scan
-        .as_ref()
-        .and_then(|scan| scan.durable_pin())
-    else {
+    if record.entry.pins().is_empty() {
         return Ok(());
-    };
+    }
     let source = driver.source(record.entry.context.clone()).await?;
-    if source
-        .storage()
-        .stream_pin_is_sealed(pin.snapshot().descriptor.id, pin.pin_id())
-        .await
-        .map_err(|_| wire::unavailable())?
-    {
+    for pin in record.entry.pins() {
+        if !source
+            .storage()
+            .stream_pin_is_sealed(pin.snapshot().descriptor.id, pin.pin_id())
+            .await
+            .map_err(|_| wire::unavailable())?
+        {
+            return Ok(());
+        }
+    }
+    for pin in record.entry.pins() {
         driver
             .registry()
             .forget_expired_pin(&record.entry.key.scope, pin, now_ms());
     }
     Ok(())
+}
+
+/// Releases the pins that no other stream uses. Says whether all of them were released.
+async fn release_stream_pins<D: Driver>(
+    driver: &D,
+    authority: Authority,
+    record: &Stored,
+    closing: Option<&Key>,
+) -> Result<bool, Error> {
+    let pins = record.entry.pins();
+    if pins.is_empty() {
+        return Ok(false);
+    }
+    let mut all = true;
+    for pin in pins {
+        all &= release_stream_pin(driver, authority, record, pin, closing).await?;
+    }
+    Ok(all)
 }
 
 async fn release_stream_pin<D: Driver>(
     driver: &D,
     authority: Authority,
     record: &Stored,
+    pin: &ReaderPin,
     closing: Option<&Key>,
 ) -> Result<bool, Error> {
-    let Some(pin) = record
-        .entry
-        .scan
-        .as_ref()
-        .and_then(|scan| scan.durable_pin())
-    else {
-        return Ok(false);
-    };
     if pin.fence().run_id != authority.run {
         return Err(Error::abandoned());
     }
@@ -1216,64 +1161,62 @@ fn close_outcome_unknown() -> ProtocolError {
     )
 }
 
+/// Keeps the pins of a stream from being released while it reads.
 struct StreamPinRead<B: ObjectStore + 'static> {
     source: Source<B>,
-    table: Uuid,
-    pin: Uuid,
-    reader: Option<Uuid>,
+    reader: Uuid,
+    /// Tables and pins where the reader is written down.
+    held: Vec<(Uuid, Uuid)>,
 }
 
 impl<B: ObjectStore + 'static> StreamPinRead<B> {
     async fn begin<D: Driver<Store = B>>(
         driver: &D,
         source: &Source<B>,
-        scan: &PinnedScan,
+        scan: &PinnedPlan,
         authority: Authority,
-    ) -> Result<Option<Self>, Error> {
-        let Some(pin) = scan.durable_pin() else {
-            return Ok(None);
-        };
-        if pin.fence().run_id != authority.run || pin.fence().scheduler_term > authority.term {
-            return Err(wire::unavailable().into());
-        }
-        let reader = nabedra_rt::ids::uuid_v4();
-        let hold = Self {
+    ) -> Result<Self, Error> {
+        let mut hold = Self {
             source: source.clone(),
-            table: pin.snapshot().descriptor.id,
-            pin: pin.pin_id(),
-            reader: Some(reader),
+            reader: nabedra_rt::ids::uuid_v4(),
+            held: Vec::new(),
         };
-        let store = hold.source.storage();
-        if pin.renewable() {
-            let epoch = store
-                .current_renewable_stream_pin(
-                    hold.table,
-                    hold.pin,
-                    driver.protection_owner(authority)?,
-                )
-                .await
-                .map_err(pin_read_error)?;
-            store
-                .begin_renewable_stream_pin_read(hold.table, hold.pin, epoch, reader)
-                .await
-                .map_err(pin_read_error)?;
-        } else {
-            store
-                .begin_stream_pin_read(hold.table, hold.pin, authority.term, reader)
-                .await
-                .map_err(pin_read_error)?;
+        for pin in &scan.pins {
+            if pin.fence().run_id != authority.run || pin.fence().scheduler_term > authority.term {
+                return Err(wire::unavailable().into());
+            }
+            let (table, id) = (pin.snapshot().descriptor.id, pin.pin_id());
+            // Written before the answer comes: one that is lost can have been accepted.
+            hold.held.push((table, id));
+            let store = source.storage();
+            if pin.renewable() {
+                let epoch = store
+                    .current_renewable_stream_pin(table, id, driver.protection_owner(authority)?)
+                    .await
+                    .map_err(pin_read_error)?;
+                store
+                    .begin_renewable_stream_pin_read(table, id, epoch, hold.reader)
+                    .await
+                    .map_err(pin_read_error)?;
+            } else {
+                store
+                    .begin_stream_pin_read(table, id, authority.term, hold.reader)
+                    .await
+                    .map_err(pin_read_error)?;
+            }
         }
-        Ok(Some(hold))
+        Ok(hold)
     }
 
     async fn finish(&mut self) -> Result<(), Error> {
-        let reader = self.reader.expect("active stream pin read");
-        self.source
-            .storage()
-            .finish_stream_pin_read(self.table, self.pin, reader)
-            .await
-            .map_err(|_| wire::unavailable())?;
-        self.reader = None;
+        while let Some(&(table, pin)) = self.held.last() {
+            self.source
+                .storage()
+                .finish_stream_pin_read(table, pin, self.reader)
+                .await
+                .map_err(|_| wire::unavailable())?;
+            self.held.pop();
+        }
         Ok(())
     }
 }
@@ -1286,17 +1229,20 @@ fn pin_read_error(error: StorageError) -> Error {
 }
 impl<B: ObjectStore + 'static> Drop for StreamPinRead<B> {
     fn drop(&mut self) {
-        let Some(reader) = self.reader.take() else {
+        if self.held.is_empty() {
             return;
-        };
-        let (source, table, pin) = (self.source.clone(), self.table, self.pin);
+        }
+        let (source, reader) = (self.source.clone(), self.reader);
+        let held = std::mem::take(&mut self.held);
         nabedra_rt::task::spawn(async move {
-            if let Err(error) = source
-                .storage()
-                .finish_stream_pin_read(table, pin, reader)
-                .await
-            {
-                eprintln!("nabedra-db: OLAP stream pin read settlement failed ({error})");
+            for (table, pin) in held {
+                if let Err(error) = source
+                    .storage()
+                    .finish_stream_pin_read(table, pin, reader)
+                    .await
+                {
+                    eprintln!("nabedra-db: OLAP stream pin read settlement failed ({error})");
+                }
             }
         });
     }
@@ -1316,7 +1262,7 @@ fn demand_position(
     record: &Stored,
     sequence: u64,
     now: u64,
-) -> Result<(&Stream, Cursor, Option<&Checkpoint>), Error> {
+) -> Result<(&Stream, Place, Option<&Checkpoint>), Error> {
     let Kind::Stream(stream) = &record.entry.kind else {
         return Err(wire::conflict().into());
     };
@@ -1353,7 +1299,7 @@ async fn demand<D: Driver>(
     let mut record = registry.handle(&key)?.ok_or_else(Error::expired)?;
     demand_position(&record, sequence, now)?;
     let scan = record.entry.scan.as_ref().ok_or_else(Error::expired)?;
-    let _pin_gate = lock_scan_pin(registry, scan, &record.entry.key.scope).await;
+    let _pin_gate = lock_scan_pins(registry, scan, &record.entry.key.scope).await;
     let delivery = record.activity.delivery()?;
     // A batch or close may have committed between lookup and permit acquisition.
     record = registry
@@ -1367,9 +1313,11 @@ async fn demand<D: Driver>(
     let scan = record.entry.scan.as_ref().ok_or_else(Error::expired)?;
     fence.verify(&driver, authority).await?;
     let mut borrow = StreamPinRead::begin(&driver, &source, scan, authority).await?;
-    let storage = fence.checked_storage(&driver, &source, authority);
     let result = async {
-        scan.prove(&storage).await?;
+        scan.prove(source.storage()).await?;
+        if context.is_some() {
+            scan.authorize(source.storage()).await?;
+        }
         fence.verify(&driver, authority).await?;
         let output = if let Some(checkpoint) = replay
             && !matches!(checkpoint.outcome, Frame::Bytes(_))
@@ -1385,30 +1333,22 @@ async fn demand<D: Driver>(
                 None => {
                     let slot = output_slot(driver.registry())?;
                     let output =
-                        scan_one(&driver, &storage, &record, stream, sequence, first, slot).await;
+                        scan_one(&driver, &source, &record, stream, sequence, first, slot).await;
                     if matches!(&output, Err(Error::Protocol(error)) if retryable(error)) {
                         driver.registry().evict_speculation();
                     }
-                    output?
+                    let output = output?;
+                    let mut cache = record.activity.cache.lock().unwrap();
+                    cache.check_term(authority.term);
+                    cache.last = Some((sequence, output.clone()));
+                    output
                 }
             }
         };
-        if context.is_some() && !matches!(&output.checkpoint.outcome, Frame::Error(_)) {
-            scan.authorize_examined(
-                &storage,
-                driver.pool(),
-                &output.checkpoint.first,
-                &output.checkpoint.next,
-            )
-            .await?;
-        }
         Ok::<_, Error>(output)
     }
     .await;
-    drop(storage);
-    if let Some(hold) = &mut borrow {
-        hold.finish().await?;
-    }
+    borrow.finish().await?;
     fence.verify(&driver, authority).await?;
     let output = result?;
     let updated = if let Some(checkpoint) = replay {
@@ -1441,6 +1381,7 @@ async fn demand<D: Driver>(
     let reply = match &output.checkpoint.outcome {
         Frame::Bytes(_) => {
             let expires_at = updated.entry.hard_expires_at();
+            let last = output.checkpoint.next.end;
             {
                 let mut cache = updated.activity.cache.lock().unwrap();
                 cache.check_term(authority.term);
@@ -1455,6 +1396,7 @@ async fn demand<D: Driver>(
                 format: stream.format,
                 release: None,
                 expires_at,
+                last,
             })
         }
         Frame::Eof => Reply::Eof,
@@ -1463,7 +1405,7 @@ async fn demand<D: Driver>(
     Ok((reply, Some(published)))
 }
 
-fn take_cached(record: &Stored, term: u64, sequence: u64, first: &Cursor) -> Option<Arc<Output>> {
+fn take_cached(record: &Stored, term: u64, sequence: u64, first: &Place) -> Option<Arc<Output>> {
     record
         .activity
         .cache
@@ -1486,64 +1428,56 @@ fn output_slot(registry: &Registry) -> Result<OwnedSemaphorePermit, ProtocolErro
     }
 }
 
+/// Makes the batch at `first`, with the reader that made the one before it when it is still here.
 async fn scan_one<D: Driver>(
     driver: &D,
-    storage: &Storage<impl ObjectStore>,
+    source: &Source<D::Store>,
     record: &Arc<Stored>,
     stream: &Stream,
     sequence: u64,
-    first: Cursor,
+    first: Place,
     slot: OwnedSemaphorePermit,
 ) -> Result<Arc<Output>, Error> {
     let Some(scan) = record.entry.scan.clone() else {
         return Err(Error::expired());
     };
-    let mut reader: ScanReader = record
-        .activity
-        .reader
-        .lock()
-        .unwrap()
-        .take()
-        .unwrap_or_default();
+    let pool = driver.pool();
     let eviction = driver.registry().eviction.load(Ordering::Acquire);
-    if record.entry.context.is_some() {
-        reader
-            .authorize_retained_file(storage, driver.pool(), &scan, &first)
-            .await?;
-    }
-    let result = reader
-        .next_batch(
-            storage,
-            driver.pool(),
-            scan,
-            first.clone(),
-            stream.options(),
-        )
-        .await;
-    if result.as_ref().is_ok_and(|batch| batch.data.is_some())
-        && driver.registry().eviction.load(Ordering::Acquire) == eviction
-        && driver
-            .registry()
-            .get(&record.entry.key)
-            .is_some_and(|current| {
-                current.entry.version == record.entry.version && current.entry.active(driver.now())
-            })
-    {
-        *record.activity.reader.lock().unwrap() = Some(reader);
-    }
+    let parts = stream.parts();
+    let reader = record.activity.reader.lock().unwrap().take();
+    let mut unused = None;
+    let result = if first.end {
+        let part = Part {
+            bytes: None,
+            next: first.clone(),
+        };
+        Ok((part, None))
+    } else if let Some(reader) = reader.filter(|reader| reader.at(&first)) {
+        plan::go_on(pool, &scan.plan, reader, parts, &mut unused).await
+    } else {
+        let asked = Asked::new(source.clone(), pool, scan.plan.clone(), &scan.pins, None).await;
+        match asked {
+            Ok(asked) => asked.read(first.clone(), parts).await,
+            Err(error) => Err(error),
+        }
+    };
     let (next, outcome, bytes) = match result {
-        Ok(batch) => match batch.data {
-            Some(data) => {
-                let bytes = data.bytes().clone();
-                (
-                    batch.cursor,
-                    Frame::Bytes(Sha256::digest(&bytes).into()),
-                    Some(bytes),
-                )
+        Ok((part, rest)) => {
+            keep_reader(driver, record, rest, eviction);
+            match part.bytes {
+                Some(bytes) => {
+                    let charge = pool.scheduler().charge_memory(0, bytes.len() as u64)?;
+                    let bytes = Bytes::from_owner(ChargedPart(bytes, charge));
+                    let digest = Sha256::digest(&bytes).into();
+                    (part.next, Frame::Bytes(digest), Some(bytes))
+                }
+                None => (part.next, Frame::Eof, None),
             }
-            None => (batch.cursor, Frame::Eof, None),
-        },
-        Err(error) if retryable(&error) => return Err(error.into()),
+        }
+        Err(error) if retryable(&error) => {
+            keep_reader(driver, record, unused, eviction);
+            return Err(error.into());
+        }
         Err(error) => (first.clone(), Frame::Error(error), None),
     };
     let slot = bytes.is_some().then_some(slot);
@@ -1557,6 +1491,186 @@ async fn scan_one<D: Driver>(
         bytes,
         slot,
     )))
+}
+
+/// Keeps what makes the next batch, unless the stream is over or memory is needed for others.
+fn keep_reader<D: Driver>(driver: &D, record: &Arc<Stored>, reader: Option<Reader>, eviction: u64) {
+    let Some(reader) = reader else { return };
+    if !reader.cheap() {
+        record.activity.costly.store(true, Ordering::Release);
+    }
+    let wanted = !reader.cheap() || driver.registry().eviction.load(Ordering::Acquire) == eviction;
+    let current = driver.registry().get(&record.entry.key).is_some_and(|now| {
+        Arc::ptr_eq(&now.activity, &record.activity) && now.entry.active(driver.now())
+    });
+    if wanted && current {
+        *record.activity.reader.lock().unwrap() = Some(reader);
+    }
+}
+
+struct ChargedPart(Vec<u8>, #[allow(dead_code)] crate::scheduling::MemoryCharge);
+impl AsRef<[u8]> for ChargedPart {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+/// Answers a query of a plan from the tables it has pinned.
+async fn answer<D: Driver>(
+    driver: &D,
+    context: Option<RequestContext>,
+    id: Uuid,
+    operation: Operation,
+    pins: &[ReaderPin],
+    others: Option<&dyn Others>,
+) -> Result<EncodedResponse, ProtocolError> {
+    let (plan, format) = match operation {
+        Operation::Collect(payload) => (payload.plan, Some(payload.format)),
+        Operation::Count(payload) => {
+            let asked = ask(driver, context, payload.plan, pins, others).await?;
+            let count = asked.count().await?;
+            return Ok(encode_success(id, &count, false));
+        }
+        Operation::Explain(payload) => {
+            let asked = ask(driver, context, payload.plan, pins, None).await?;
+            let text = asked.explain()?;
+            return Ok(encode_success(id, &ExecuteResult::Explain(text), false));
+        }
+        _ => return Err(plan::expected_plan()),
+    };
+    let format = format.unwrap_or_default();
+    let parts = plan::collected(format);
+    let asked = ask(driver, context.clone(), plan, pins, others).await?;
+    let (part, rest) = asked.read(Place::start(0, 1), parts).await?;
+    let next = if part.next.end {
+        None
+    } else {
+        let next = continue_result(driver, context, &asked, pins, parts, &part, rest).await;
+        Some(next.map_err(|error| match error {
+            Error::Protocol(error) => error,
+            Error::Stream(_) => wire::unavailable(),
+        })?)
+    };
+    let bytes = part.bytes.unwrap_or_default();
+    Ok(crate::api::result::first_part(
+        id,
+        format,
+        bytes,
+        next.as_deref(),
+    ))
+}
+
+async fn ask<'a, D: Driver>(
+    driver: &D,
+    context: Option<RequestContext>,
+    plan: PlanText,
+    pins: &[ReaderPin],
+    others: Option<&'a dyn Others>,
+) -> Result<Asked<'a, Source<D::Store>>, ProtocolError> {
+    let source = driver.source(context).await?;
+    Asked::new(source, driver.pool(), plan, pins, others).await
+}
+
+/// Keeps the rest of a collected result as a stream, and gives what asks for its next part.
+async fn continue_result<D: Driver>(
+    driver: &D,
+    context: Option<RequestContext>,
+    asked: &Asked<'_, Source<D::Store>>,
+    held: &[ReaderPin],
+    parts: Parts,
+    part: &Part,
+    reader: Option<Reader>,
+) -> Result<String, Error> {
+    let authority = driver.authority().await?;
+    let scope = Scope::from_context(context.as_ref())?;
+    driver.registry().reap(driver.now());
+    let source = driver.source(context.clone()).await?;
+    let fence = check_namespace(driver, &source, authority).await?;
+    let expires_at = driver
+        .now()
+        .checked_add(stream_lifetime_ms())
+        .ok_or_else(wire::unavailable)?;
+    let mut pins = Vec::with_capacity(held.len());
+    for pin in held {
+        match source.storage().pin_stream_of(pin, fence, expires_at).await {
+            Ok(pin) => pins.push(pin),
+            Err(_) => {
+                release_unused(source.storage(), &pins).await;
+                return Err(wire::unavailable().into());
+            }
+        }
+    }
+    let first = Place::start(0, 1);
+    let bytes = part.bytes.as_deref().unwrap_or_default();
+    let stream = Stream {
+        opened: Opened {
+            stream_id: nabedra_rt::ids::uuid_v4(),
+            run_id: authority.run,
+            prefetch_batches: 1.min(prefetch_ceiling(driver.pool())),
+            expires_at,
+        },
+        batch_rows: parts.rows,
+        format: parts.format.into(),
+        drop_last: false,
+        first: first.clone(),
+        checkpoint: Some(Checkpoint {
+            sequence: 0,
+            first,
+            next: part.next.clone(),
+            outcome: Frame::Bytes(Sha256::digest(bytes).into()),
+        }),
+        configured_idle_ms: None,
+        continued: true,
+    };
+    let next = wire::next_token(authority.run, stream.opened.stream_id, 1);
+    let entry = Entry {
+        key: Key {
+            scope: scope.clone(),
+            id: nabedra_rt::ids::uuid_v4(),
+        },
+        run: authority.run,
+        version: Version::advance(None, authority.term)?,
+        identity: *stream
+            .opened
+            .stream_id
+            .as_bytes()
+            .repeat(2)
+            .first_chunk()
+            .expect("32 bytes"),
+        accepted_request: None,
+        context,
+        scan: Some(Arc::new(PinnedPlan {
+            plan: asked.plan.clone(),
+            pins,
+        })),
+        idle_at: stream.idle_deadline(driver.now())?,
+        kind: Kind::Stream(stream),
+        closed_at: None,
+    };
+    let mut attempts = 0;
+    let stored = loop {
+        match driver.commit(authority, entry.clone(), None, None).await {
+            Ok(stored) => break stored,
+            Err(Error::Protocol(error)) if error.code == ErrorCode::Overloaded && attempts < 4 => {
+                attempts += 1;
+                let now = driver.now();
+                if let Some(oldest) = driver.registry().oldest_continued(&scope, now) {
+                    let _ = close(driver, authority, oldest, false, now).await;
+                    driver.registry().reap(driver.now());
+                    continue;
+                }
+                release_unused(source.storage(), entry.pins()).await;
+                return Err(error.into());
+            }
+            // Another worker can have it already, so its pins stay until they expire.
+            Err(error) => return Err(error),
+        }
+    };
+    // The pins of the request go with it.
+    asked.store.storage().follow(stored.entry.pins());
+    *stored.activity.reader.lock().unwrap() = reader;
+    start_prefetch(driver.clone(), authority, stored);
+    Ok(next)
 }
 
 struct Speculation {
@@ -1650,7 +1764,7 @@ async fn prefetch<D: Driver>(
         let Some(scan) = &record.entry.scan else {
             break;
         };
-        let _pin_gate = lock_scan_pin(registry, scan, &record.entry.key.scope).await;
+        let _pin_gate = lock_scan_pins(registry, scan, &record.entry.key.scope).await;
         let _scanning = record.activity.scanning.lock().await;
         let Some(current) = registry.get(&record.entry.key) else {
             break;
@@ -1683,6 +1797,19 @@ async fn prefetch<D: Driver>(
             if cache.ahead.len() >= stream.opened.prefetch_batches as usize {
                 break;
             }
+            // A demand can have the next frame already, and be writing its checkpoint.
+            let next = match &cache.last {
+                Some((sequence, output)) if *sequence >= next.0 => {
+                    if !matches!(output.checkpoint.outcome, Frame::Bytes(_)) {
+                        break;
+                    }
+                    let Some(after) = sequence.checked_add(1) else {
+                        break;
+                    };
+                    (after, output.checkpoint.next.clone())
+                }
+                _ => next,
+            };
             if let Some((sequence, ahead)) = cache.ahead.last_key_value() {
                 if !matches!(ahead.output.checkpoint.outcome, Frame::Bytes(_)) {
                     break;
@@ -1706,10 +1833,9 @@ async fn prefetch<D: Driver>(
         let fence = ReadFence::for_entry(&current.entry);
         fence.verify(driver, authority).await?;
         let mut borrow = StreamPinRead::begin(driver, &source, scan, authority).await?;
-        let storage = fence.checked_storage(driver, &source, authority);
         let output = scan_one(
             driver,
-            &storage,
+            &source,
             &current,
             stream,
             sequence,
@@ -1717,28 +1843,42 @@ async fn prefetch<D: Driver>(
             output_slot,
         )
         .await;
-        if let Some(hold) = &mut borrow {
-            hold.finish().await?;
-        }
-        fence.verify(driver, authority).await?;
+        borrow.finish().await?;
+        // A demand can write its checkpoint meanwhile, so the record may have another version by now.
+        check_authority(driver, authority).await?;
         let output = output?;
-        if registry.eviction.load(Ordering::Acquire) != eviction {
+        let evicted = registry.eviction.load(Ordering::Acquire) != eviction;
+        if evicted && !current.activity.costly.load(Ordering::Acquire) {
             break;
         }
         let Some(present) = registry.get(&record.entry.key) else {
             break;
         };
-        if present.entry.version != current.entry.version || !present.entry.active(driver.now()) {
+        let Kind::Stream(now) = &present.entry.kind else {
+            break;
+        };
+        // The frame before this one may have been taken meanwhile, but not this one.
+        let demanded = now
+            .checkpoint
+            .as_ref()
+            .is_some_and(|one| one.sequence >= sequence);
+        if demanded
+            || !Arc::ptr_eq(&present.activity, &current.activity)
+            || !present.entry.active(driver.now())
+        {
             break;
         }
         let terminal = !matches!(output.checkpoint.outcome, Frame::Bytes(_));
-        present.activity.cache.lock().unwrap().ahead.insert(
+        let mut cache = present.activity.cache.lock().unwrap();
+        cache.check_term(authority.term);
+        cache.ahead.insert(
             sequence,
             Ahead {
                 output,
                 _slot: speculative_slot,
             },
         );
+        drop(cache);
         if terminal {
             break;
         }

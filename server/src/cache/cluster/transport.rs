@@ -143,7 +143,9 @@ impl PeerTls {
                     stream.set_nodelay(true)?;
                     let client = &self.client;
                     #[cfg(feature = "sim")]
-                    let client = client.as_ref().ok_or_else(|| invalid("missing TCP client TLS"))?;
+                    let client = client
+                        .as_ref()
+                        .ok_or_else(|| invalid("missing TCP client TLS"))?;
                     let tls = client.connect(name, stream).await?;
                     let fingerprint = peer_fingerprint(tls.get_ref().1.peer_certificates())?;
                     #[cfg(feature = "sim")]

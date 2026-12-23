@@ -49,12 +49,10 @@ path = "src/main.rs"
 
 [features]
 default = ["olap", "s3"]
-olap = ["dep:nabedra-protocol", "dep:nabedra-resources", "dep:nabedra-swim", "dep:socket2", "dep:tokio-rustls", "dep:tower-service", "dep:arrow-array", "dep:arrow-ipc", "dep:arrow-schema", "dep:parquet"]
+olap = ["dep:base64", "dep:nabedra-protocol", "dep:nabedra-resources", "dep:nabedra-columnar", "dep:nabedra-swim", "dep:socket2", "dep:tokio-rustls", "dep:tower-service", "dep:arrow-array", "dep:arrow-buffer", "dep:arrow-ipc", "dep:arrow-schema", "dep:arrow-select", "dep:parquet", "dep:crc32fast", "dep:twox-hash", "dep:memchr"]
 oltp = ["dep:nabedra-protocol", "dep:nabedra-resources", "dep:nabedra-oltp-types", "dep:nabedra-transport", "dep:nabedra-oltp-storage", "dep:nabedra-oltp-replication", "dep:nabedra-kv", "dep:openraft", "dep:tokio-rustls", "dep:socket2"]
 cache = ["nabedra-rt/net", "dep:clock-bound-client", "dep:hashbrown", "dep:smallvec", "dep:toml", "dep:openraft", "dep:tokio-rustls"]
 test-hooks = []
-# Standalone HTTP collect verification. The default build advertises no join.
-olap-join-preview = ["olap"]
 oltp-backup-s3 = ["oltp", "s3", "nabedra-oltp-replication/s3"]
 s3 = ["dep:aws-config", "dep:aws-sdk-s3", "dep:aws-smithy-http-client", "dep:aws-types"]
 # Simulation builds of the library only (nabedra-rt deterministic runtime). src/main.rs
@@ -64,6 +62,7 @@ sim = ["dep:tower-service", "nabedra-rt/sim", "nabedra-rt/sim-openraft", "dep:na
 [dependencies]
 ring = "=0.17.14"
 sha2 = "=0.11.1"
+base64 = { version = "=0.23.1", optional = true }
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio"] }
 axum-server = { version = "=0.9.2", default-features = false, features = ["tls-rustls-ring"] }
 rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
@@ -84,14 +83,20 @@ aws-types = { version = "=1.7.0", optional = true }
 tokio = { version = "=1.54.1", features = ["macros", "rt-multi-thread", "sync", "time", "net", "signal", "io-util"] }
 
 arrow-array = { version = "=60.1.0", optional = true }
+arrow-buffer = { version = "=60.1.0", optional = true }
 arrow-schema = { version = "=60.1.0", optional = true }
+arrow-select = { version = "=60.1.0", optional = true }
 parquet = { version = "=60.1.0", optional = true, default-features = false, features = ["arrow"] }
 openraft = { version = "=0.10.0", optional = true, default-features = false, features = ["tokio-rt", "serde"] }
 tokio-rustls = { version = "=0.26.6", optional = true, default-features = false, features = ["tls12", "ring"] }
 # Already in the tree through tokio; used only to notice that the other end of a connection is gone.
 socket2 = { version = "=0.6.5", optional = true, features = ["all"] }
+crc32fast = { version = "=1.5.5", optional = true }
+memchr = { version = "=2.8.3", optional = true }
+twox-hash = { version = "=2.1.5", optional = true, default-features = false, features = ["xxhash64"] }
 bytes = "=1.12.1"
 nabedra-kv = { workspace = true, optional = true }
+nabedra-columnar = { workspace = true, optional = true }
 nabedra-rt = { workspace = true }
 nabedra-protocol = { workspace = true, optional = true }
 nabedra-resources = { workspace = true, optional = true }
@@ -258,6 +263,10 @@ required-features = ["olap"]
 
 [[test]]
 name = "runtime"
+required-features = ["olap"]
+
+[[test]]
+name = "foreign_parquet"
 required-features = ["olap"]
 
 [[test]]

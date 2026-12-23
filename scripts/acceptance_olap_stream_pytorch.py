@@ -11,33 +11,51 @@ import sys
 import tempfile
 
 from acceptance_scheduler import Cluster
-from nabedra import ConflictError, Database, NotFoundError, StreamUnsupportedError, col
+from nabedra import (
+    Column, ConflictError, Database, Model, NotFoundError, QueryError, StreamUnsupportedError, col,
+)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server/tests'))
 from oltp_orm_contract import exercise, rejected
 from oltp_process import Server as OltpServer
 
 
-TABLE = 'stream_training'
-SCHEMA = {'id': int, 'feature': float, 'label': int, 'enabled': bool}
 NUM_ROWS = 129
 BATCH_ROWS = 17
 
 
+class Example(Model, table='stream_training', key='id'):
+    id: Column[int]
+    feature: Column[float]
+    label: Column[int]
+    enabled: Column[bool]
+
+
+class Version(Model, table='stream_version', key='id'):
+    id: Column[int]
+    text: Column[str]
+
+
+class Text(Model):
+    text: Column[str]
+
+
+class Unsupported(Model, table='stream_unsupported', key='id'):
+    id: Column[int]
+
+
 def example(id_):
-    return {'id': id_, 'feature': id_ / 4, 'label': id_ % 5, 'enabled': id_ % 3 != 0}
+    return Example(id=id_, feature=id_ / 4, label=id_ % 5, enabled=id_ % 3 != 0)
 
 
 def training_query(table, minimum):
-    return table.where((col('id') >= minimum) & (col('enabled') == True)).select(
-        'id', 'feature', 'label',
+    return table.where((Example.id >= minimum) & Example.enabled).select(
+        Example.id, Example.feature, Example.label,
     )
 
 
 def rows(query, **options):
     with query.stream(**options) as batches:
-        if options.get('format') == 'arrow':
-            return [row for batch in batches for row in batch.to_pylist()]
         return [row for batch in batches for row in batch]
 
 
@@ -54,28 +72,28 @@ def cluster_started(binary, directory, workers=2):
 
 
 def snapshot_isolation(db):
-    schema = {'id': int, 'text': str}
-    old = db.create_table('stream_version', schema, key='id')
-    original = [{'id': id_, 'text': f'original-{id_}-é'} for id_ in range(7)]
-    assert old.insert_many(reversed(original)) == len(original)
-    query = old.query().order_by('id').select('text')
-    expected = [{'text': row['text']} for row in original]
+    original = [Version(id=id_, text=f'original-{id_}-é') for id_ in range(7)]
+    assert db.create_table(Version).insert_many(reversed(original)) == len(original)
+    # By name it stays this exact table. By model it would find the one that replaces it.
+    old = db.table('stream_version')
+    query = old.order_by(col.id).select(Text)
+    expected = [Text(text=row.text) for row in original]
     with query.stream_snapshot(shards=1) as lease:
         with query.stream(batch_rows=3, prefetch_batches=0, snapshot=lease.id) as stream:
             assert next(stream) == expected[:3]
             assert old.update(4, {'text': 'new-value'})
-            assert rows(query, batch_rows=3)[4] == {'text': 'new-value'}
+            assert rows(query, batch_rows=3)[4] == Text(text='new-value')
             old.drop()
-            fresh = db.create_table('stream_version', schema, key='id')
-            assert fresh.id != old.id
-            fresh.insert({'id': 30, 'text': 'replacement'})
+            fresh = db.create_table(Version)
+            assert fresh.describe().id != old.describe().id
+            fresh.insert(Version(id=30, text='replacement'))
             remaining = list(stream)
             assert list(map(len, remaining)) == [3, 1]
             assert [row for batch in remaining for row in batch] == expected[3:]
         assert rows(query, batch_rows=3, snapshot=lease.id) == expected
-        rejected(ConflictError, lambda: rows(fresh.query().select('text'), snapshot=lease.id))
+        rejected(ConflictError, lambda: rows(fresh.select(Text), snapshot=lease.id))
     rejected(NotFoundError, lambda: rows(query))
-    assert rows(fresh.query().select('text')) == [{'text': 'replacement'}]
+    assert rows(fresh.select(Text)) == [Text(text='replacement')]
     fresh.drop()
     return {'pinned_rows': len(expected), 'tail': list(map(len, remaining))}
 
@@ -96,8 +114,8 @@ def query_batch(query, snapshot_id, rank, drop_last):
                             for column in batch.columns)
 
     delivered, sizes = [], []
-    with query.stream(batch_rows=BATCH_ROWS, format='arrow', drop_last=drop_last,
-                      snapshot=snapshot_id, shard=rank) as stream:
+    with query.stream_arrow(batch_rows=BATCH_ROWS, drop_last=drop_last,
+                            snapshot=snapshot_id, shard=rank) as stream:
         for ids, feature, labels in DataLoader(Batches(stream), batch_size=None, num_workers=0):
             assert ids.ndim == feature.ndim == labels.ndim == 1
             assert ids.dtype == torch.int64 and labels.dtype == torch.int64
@@ -119,8 +137,8 @@ def training_rank(url):
     rank, ranks = dist.get_rank(), dist.get_world_size()
     try:
         assert ranks == 2
-        db = Database(url, os.environ['NABEDRA_TEST_STREAM_TOKEN'], timeout=25)
-        table = db.table(TABLE)
+        db = Database(url, os.environ['NABEDRA_TEST_STREAM_TOKEN'], mode='olap', timeout=25)
+        table = db.table(Example)
         reports = []
         for minimum in (44, 90):
             query = training_query(table, minimum)
@@ -128,7 +146,7 @@ def training_rank(url):
                 snapshot = [None]
                 oracle = None
                 if rank == 0:
-                    oracle = [row['id'] for row in rows(query, batch_rows=BATCH_ROWS)]
+                    oracle = [row.id for row in rows(query, batch_rows=BATCH_ROWS)]
                     snapshot[0] = stack.enter_context(query.stream_snapshot(shards=ranks)).id
                 dist.broadcast_object_list(snapshot, src=0)
                 first = query_batch(query, snapshot[0], rank, False)
@@ -142,7 +160,7 @@ def training_rank(url):
                     (left, left_batches), (right, right_batches) = outputs
                     assert left + right == oracle
                     assert set(left).isdisjoint(right)
-                    expected = [id_ for id_ in range(minimum, NUM_ROWS) if example(id_)['enabled']]
+                    expected = [id_ for id_ in range(minimum, NUM_ROWS) if example(id_).enabled]
                     assert oracle == expected
                     assert left == [id_ for id_ in expected if id_ < NUM_ROWS // ranks]
                     assert right == [id_ for id_ in expected if id_ >= NUM_ROWS // ranks]
@@ -181,11 +199,12 @@ def launch_gloo(url, token):
 
 def unsupported(url, token, database=None):
     db = Database(url, token, database=database, timeout=5)
-    table = db.create_table('stream_unsupported', {'id': int}, key='id')
+    table = db.create_table(Unsupported)
     try:
-        for mode in ('olap', 'oltp'):
-            query = Database(url, token, database=database, timeout=5, mode=mode).table(table.name).query()
-            rejected(StreamUnsupportedError, lambda: rows(query))
+        # The server refuses it, or the client before that when it knows the mode.
+        olap = Database(url, token, database=database, timeout=5, mode='olap').table(Unsupported)
+        rejected(StreamUnsupportedError, lambda: rows(olap))
+        rejected(QueryError, lambda: rows(table))
     finally:
         table.drop()
 
@@ -200,9 +219,9 @@ def run(args, directory):
     if args.olap_binary:
         with cluster_started(args.olap_binary, directory / 'olap') as (url, token):
             evidence['olap_unchanged_orm'] = exercise(url, token, None)
-            db = Database(url, token, mode='oltp', timeout=25)
+            db = Database(url, token, mode='olap', timeout=25)
             evidence['st01_snapshot_isolation'] = snapshot_isolation(db)
-            table = db.create_table(TABLE, SCHEMA, key='id')
+            table = db.create_table(Example)
             assert table.insert_many(example(id_) for id_ in reversed(range(NUM_ROWS))) == NUM_ROWS
             evidence['st05_pytorch_cpu'] = launch_gloo(url, token)
             evidence['st05_multishard_limit'] = rejected(
@@ -220,10 +239,6 @@ def run(args, directory):
             evidence['oltp_stream_rejected'] = True
         finally:
             server.stop()
-    if args.old_olap_binary:
-        with cluster_started(args.old_olap_binary, directory / 'old-olap', workers=1) as (url, token):
-            unsupported(url, token)
-            evidence['old_olap_stream_rejected'] = True
     return evidence
 
 
@@ -231,16 +246,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--olap-binary', type=Path)
     parser.add_argument('--oltp-binary', type=Path)
-    parser.add_argument('--old-olap-binary', type=Path)
     parser.add_argument('--rank-url')
     args = parser.parse_args()
     if args.rank_url:
         training_rank(args.rank_url)
         return
-    for name in ('olap_binary', 'oltp_binary', 'old_olap_binary'):
+    for name in ('olap_binary', 'oltp_binary'):
         if getattr(args, name):
             setattr(args, name, getattr(args, name).resolve(strict=True))
-    if not (args.olap_binary or args.oltp_binary or args.old_olap_binary):
+    if not (args.olap_binary or args.oltp_binary):
         parser.error('Supply at least one binary to test.')
     with tempfile.TemporaryDirectory(prefix='olap-stream-sdk-') as directory:
         evidence = run(args, Path(directory))

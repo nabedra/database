@@ -753,7 +753,7 @@ async fn create_table(
     let node = CLIENTS[0];
     let id = fresh_id(node).await;
     let payload = json!({
-        "name": name, "schema": {"id": "int64", "value": "int64"},
+        "name": name, "columns": [["id", "int"], ["value", "int"]],
         "key": "id", "format": "parquet",
     });
     let mut client = history.lock().unwrap().client();
@@ -808,19 +808,14 @@ async fn create_table(
 
 // Audits.
 
-fn scan_query() -> Value {
-    json!({
-        "select": ["id", "value"],
-        "filter": {"column": "value", "op": "ge", "value": FLOOR},
-        "group_by": null, "aggregates": null, "order_by": null, "limit": null,
-    })
-}
-
-fn rows(data: &Value) -> Option<Vec<(i64, i64)>> {
-    data.as_array()?
-        .iter()
-        .map(|row| Some((row["id"].as_i64()?, row["value"].as_i64()?)))
-        .collect()
+fn scan_query(table: &str) -> Value {
+    clients::plan(
+        table,
+        json!([
+            {"do": "where", "all": [["ge", ["col", 1], ["int",FLOOR.to_string()]]]},
+            {"do": "select", "columns": [["id", ["col", 0]], ["value", ["col", 1]]]},
+        ]),
+    )
 }
 
 /// The index a plan names, and how many ranges it covers.
@@ -847,7 +842,7 @@ async fn scan(
     table: Table,
 ) -> Option<String> {
     let id = fresh_id(node).await;
-    let payload = json!({"table_id": t.ctx(table).table, "query": scan_query()});
+    let payload = scan_query(&t.ctx(table).table);
     let (invoked, from) = (t.next(), t.now());
     let answer = t
         .public(client, node, gateway, id, "query.collect", payload)
@@ -856,7 +851,7 @@ async fn scan(
     let Completion::Ok(data) = &answer else {
         return Some(clients::failure(&answer).unwrap_or_default());
     };
-    let Some(mut rows) = rows(data) else {
+    let Some(mut rows) = clients::answered(data) else {
         t.main.checks.violate(
             &t.main.world,
             "HttpEnvelope",
@@ -889,7 +884,7 @@ async fn explain(
     table: Table,
 ) -> Result<Option<u64>, String> {
     let id = fresh_id(node).await;
-    let payload = json!({"table_id": t.ctx(table).table, "query": scan_query()});
+    let payload = scan_query(&t.ctx(table).table);
     let invoked = t.next();
     let answer = t
         .public(client, node, gateway, id, "query.explain", payload)
@@ -1549,7 +1544,7 @@ async fn drop_table(t: Topo, at: Duration, gateway: usize) -> Option<String> {
 async fn recreate(t: &Topo, client: &mut Client, node: u64) -> Option<String> {
     let mut id = fresh_id(node).await;
     let payload = json!({
-        "name": "sim_victim", "schema": {"id": "int64", "value": "int64"},
+        "name": "sim_victim", "columns": [["id", "int"], ["value", "int"]],
         "key": "id", "format": "parquet",
     });
     let mut gateway = 0;
@@ -1573,10 +1568,7 @@ async fn recreate(t: &Topo, client: &mut Client, node: u64) -> Option<String> {
         gateway = 1 - gateway;
         time::sleep(RETRY).await;
     };
-    let query = json!({
-        "table_id": table,
-        "query": {"select": null, "filter": null, "group_by": null, "aggregates": null, "order_by": null, "limit": null},
-    });
+    let query = clients::plan(&table, json!([]));
     loop {
         let id = fresh_id(node).await;
         let answer = t
@@ -2528,10 +2520,7 @@ async fn exact_count(t: &Topo, table: Table) -> Result<Option<String>, String> {
             }
         }
     }
-    let payload = json!({
-        "table_id": ctx.table,
-        "query": {"select": null, "filter": null, "group_by": null, "aggregates": null, "order_by": null, "limit": null},
-    });
+    let payload = clients::plan(&ctx.table, json!([]));
     let id = fresh_id(CLIENTS[1]).await;
     let answer = t
         .public(&mut client, CLIENTS[1], 1, id, "query.count", payload)

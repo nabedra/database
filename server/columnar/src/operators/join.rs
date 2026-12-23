@@ -5,6 +5,7 @@
 //! doesn't get smaller, because one key fills it, is read in blocks that do fit.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch, UInt32Array};
 use arrow_buffer::NullBuffer;
@@ -51,47 +52,7 @@ pub struct Join {
 
 impl Join {
     pub fn run(&self, left: Rows, right: Rows, space: &Space) -> Result<Rows> {
-        for (a, b) in &self.on {
-            let (x, y) = (left.kind(*a)?, right.kind(*b)?);
-            if x != y {
-                let (a, b) = (
-                    left.schema().field(*a).name(),
-                    right.schema().field(*b).name(),
-                );
-                return Err(Error::Type(format!("'{a}' is {x} and '{b}' is {y}")));
-            }
-            super::key::bits(x)?;
-        }
-        let schemas = [Arc::clone(left.schema()), Arc::clone(right.schema())];
-        let optional = |schema: &Schema, empty: bool| -> Vec<Field> {
-            let field = |f: &Arc<Field>| f.as_ref().clone().with_nullable(empty || f.is_nullable());
-            schema.fields().iter().map(field).collect()
-        };
-        let mut both = optional(&schemas[0], false);
-        both.extend(optional(&schemas[1], false));
-        let output = if matches!(self.how, How::Semi | How::Anti) {
-            Arc::clone(&schemas[0])
-        } else {
-            let mut fields = optional(&schemas[0], matches!(self.how, How::Right | How::Full));
-            fields.extend(optional(
-                &schemas[1],
-                matches!(self.how, How::Left | How::Full),
-            ));
-            Arc::new(Schema::new(fields))
-        };
-        let keys = [
-            self.on.iter().map(|on| on.0).collect::<Vec<_>>(),
-            self.on.iter().map(|on| on.1).collect(),
-        ];
-        let plan = Plan {
-            how: self.how,
-            condition: self.condition.clone(),
-            keys,
-            schemas,
-            pairs: Arc::new(Schema::new(both)),
-            output: Arc::clone(&output),
-            space: space.clone(),
-        };
+        let plan = Arc::new(self.plan(left.schema(), right.schema(), space)?);
         let sides = [Side::Rows(left), Side::Rows(right)];
         let tasks = vec![Task::Join {
             sides,
@@ -99,7 +60,7 @@ impl Join {
             before: usize::MAX,
         }];
         Ok(Rows::new(
-            output,
+            Arc::clone(&plan.output),
             Joined {
                 plan,
                 tasks,
@@ -107,6 +68,146 @@ impl Join {
                 ready: Vec::new(),
             },
         ))
+    }
+
+    /// The columns the join leaves.
+    pub fn output(&self, left: &SchemaRef, right: &SchemaRef) -> SchemaRef {
+        self.schemas(left, right).1
+    }
+
+    /// Keeps one whole side in memory, so that several threads can pass parts of the other by it.
+    /// Gives the batches back when they don't fit.
+    pub fn lookup(
+        &self,
+        side: Built,
+        batches: Vec<RecordBatch>,
+        other: &SchemaRef,
+        own: &SchemaRef,
+        space: &Space,
+    ) -> Result<std::result::Result<Lookup, Vec<RecordBatch>>> {
+        let (left, right, side) = match side {
+            Built::Left => (own, other, 0),
+            Built::Right => (other, own, 1),
+        };
+        let plan = self.plan(left, right, space)?;
+        let text: usize = batches.iter().map(batch_bytes).sum();
+        let mut held = space.hold();
+        if text > TEXT_LIMIT || !held.set(batches.iter().map(table_cost).sum()) {
+            return Ok(Err(batches));
+        }
+        let track = plan.tracks(side);
+        let table = Arc::new(InTable::new(&plan, side, batches, track)?);
+        Ok(Ok(Lookup {
+            plan: Arc::new(plan),
+            side,
+            table,
+            _held: Arc::new(held),
+        }))
+    }
+
+    fn schemas(&self, left: &SchemaRef, right: &SchemaRef) -> (SchemaRef, SchemaRef) {
+        let schemas = [left, right];
+        let optional = |schema: &Schema, empty: bool| -> Vec<Field> {
+            let field = |f: &Arc<Field>| f.as_ref().clone().with_nullable(empty || f.is_nullable());
+            schema.fields().iter().map(field).collect()
+        };
+        let mut both = optional(schemas[0], false);
+        both.extend(optional(schemas[1], false));
+        let output = if matches!(self.how, How::Semi | How::Anti) {
+            Arc::clone(schemas[0])
+        } else {
+            let mut fields = optional(schemas[0], matches!(self.how, How::Right | How::Full));
+            fields.extend(optional(
+                schemas[1],
+                matches!(self.how, How::Left | How::Full),
+            ));
+            Arc::new(Schema::new(fields))
+        };
+        (Arc::new(Schema::new(both)), output)
+    }
+
+    fn plan(&self, left: &SchemaRef, right: &SchemaRef, space: &Space) -> Result<Plan> {
+        for (a, b) in &self.on {
+            let (x, y) = (super::rows::kind(left, *a)?, super::rows::kind(right, *b)?);
+            if x != y {
+                let (a, b) = (left.field(*a).name(), right.field(*b).name());
+                return Err(Error::Type(format!("'{a}' is {x} and '{b}' is {y}")));
+            }
+            super::key::bits(x)?;
+        }
+        let (pairs, output) = self.schemas(left, right);
+        let keys = [
+            self.on.iter().map(|on| on.0).collect::<Vec<_>>(),
+            self.on.iter().map(|on| on.1).collect(),
+        ];
+        Ok(Plan {
+            how: self.how,
+            condition: self.condition.clone(),
+            keys,
+            schemas: [Arc::clone(left), Arc::clone(right)],
+            pairs,
+            output,
+            space: space.clone(),
+        })
+    }
+}
+
+/// The side a [`Lookup`] keeps in memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Built {
+    Left,
+    Right,
+}
+
+/// One side of a join in memory. Clones share it.
+#[derive(Clone)]
+pub struct Lookup {
+    plan: Arc<Plan>,
+    side: usize,
+    table: Arc<InTable>,
+    _held: Arc<Held>,
+}
+
+impl Lookup {
+    /// Joins some rows of the other side, in their order.
+    pub fn pass(&self, rows: Rows) -> Result<Rows> {
+        let mut probe = Probe::new(
+            &self.plan,
+            self.side,
+            Arc::clone(&self.table),
+            Side::Rows(rows),
+            self.plan.space.hold(),
+        )?;
+        probe.shared = true;
+        Ok(Rows::new(
+            Arc::clone(&self.plan.output),
+            Joined {
+                plan: Arc::clone(&self.plan),
+                tasks: Vec::new(),
+                now: Some(probe),
+                ready: Vec::new(),
+            },
+        ))
+    }
+
+    /// Whether [`Lookup::rest`] can have rows.
+    pub fn owes(&self) -> bool {
+        self.plan.tracks(self.side)
+    }
+
+    /// The rows of the side in memory that leave alone. Call it when all the others have passed.
+    pub fn rest(&self) -> Rows {
+        let schema = Arc::clone(&self.plan.output);
+        if !self.owes() {
+            return Rows::new(schema, None);
+        }
+        let (plan, table) = (Arc::clone(&self.plan), Arc::clone(&self.table));
+        let (side, mut left) = chosen(&plan, self.side, &table.rows, &table.found());
+        let batches = std::iter::from_fn(move || {
+            let next = left.next(BATCH).transpose()?;
+            Some(next.and_then(|(columns, count)| plan.alone(side, columns, count)))
+        });
+        Rows::new(schema, batches)
     }
 }
 
@@ -136,6 +237,11 @@ impl Plan {
     /// Whether only left rows leave, each at most once.
     fn once(&self) -> bool {
         matches!(self.how, How::Semi | How::Anti)
+    }
+
+    /// Whether it matters which rows of the side in a table found a match.
+    fn tracks(&self, side: usize) -> bool {
+        self.keeps(side) || self.once() && side == 0
     }
 
     fn encoder(&self, side: usize) -> Result<Encoder> {
@@ -203,7 +309,7 @@ enum Task {
 }
 
 struct Joined {
-    plan: Plan,
+    plan: Arc<Plan>,
     /// What is left, the next one last.
     tasks: Vec<Task>,
     now: Option<Probe>,
@@ -429,18 +535,24 @@ impl Iterator for Joined {
 }
 
 /// The rows of one side in memory, by key.
-struct Built {
+struct InTable {
     rows: RecordBatch,
     table: Table,
     /// Where the rows of each key start in `order`. Empty when each row has a key of its own.
     starts: Vec<u32>,
     order: Vec<u32>,
     /// Rows that found a match, when that matters.
-    matched: Vec<bool>,
+    matched: Vec<AtomicBool>,
     even: bool,
 }
 
-impl Built {
+impl InTable {
+    /// The rows that found a match.
+    fn found(&self) -> Vec<bool> {
+        let found = self.matched.iter();
+        found.map(|row| row.load(Ordering::Relaxed)).collect()
+    }
+
     fn new(plan: &Plan, side: usize, batches: Vec<RecordBatch>, track: bool) -> Result<Self> {
         let rows = joined(&plan.schemas[side], batches)?;
         let count = rows.num_rows();
@@ -475,7 +587,7 @@ impl Built {
         Ok(Self {
             even: even(rows.columns()),
             matched: if track {
-                vec![false; count]
+                (0..count).map(|_| AtomicBool::new(false)).collect()
             } else {
                 Vec::new()
             },
@@ -504,7 +616,9 @@ struct Passing {
 /// The other side passing by a table, or by several, one block after the other.
 struct Probe {
     side: usize,
-    built: Built,
+    built: Arc<InTable>,
+    /// Others pass by the same table, so none of them says what it owes.
+    shared: bool,
     encoder: Encoder,
     rows: Side,
     passing: Option<Passing>,
@@ -534,10 +648,15 @@ impl Probe {
         other: Side,
         held: Held,
     ) -> Result<Self> {
-        let track = plan.keeps(side) || plan.once() && side == 0;
+        let built = Arc::new(InTable::new(plan, side, rows, plan.tracks(side))?);
+        Self::new(plan, side, built, other, held)
+    }
+
+    fn new(plan: &Plan, side: usize, built: Arc<InTable>, other: Side, held: Held) -> Result<Self> {
         Ok(Self {
             side,
-            built: Built::new(plan, side, rows, track)?,
+            built,
+            shared: false,
             encoder: plan.encoder(1 - side)?,
             rows: other,
             passing: None,
@@ -595,8 +714,7 @@ impl Probe {
         if rows.is_empty() {
             return Ok(false);
         }
-        let track = plan.keeps(self.side) || plan.once() && self.side == 0;
-        self.built = Built::new(plan, self.side, rows, track)?;
+        self.built = Arc::new(InTable::new(plan, self.side, rows, plan.tracks(self.side))?);
         self.rows = Side::Run(blocks.probe.clone(), blocks.probe.read()?);
         self.before = 0;
         Ok(true)
@@ -668,7 +786,7 @@ impl Probe {
         passing: &mut Passing,
         out: &mut Vec<RecordBatch>,
     ) -> Result<bool> {
-        let built = &mut self.built;
+        let built = &*self.built;
         let count = passing.rows.num_rows();
         // Rows without a match can take their place among the others when nothing else decides.
         let inline = plan.keeps(1 - self.side)
@@ -692,7 +810,7 @@ impl Probe {
                         } else {
                             built.order[place] as usize
                         };
-                        built.matched[row] = true;
+                        built.matched[row].store(true, Ordering::Relaxed);
                     }
                 }
             }
@@ -786,8 +904,12 @@ impl Probe {
             self.ended = true;
             return Ok(true);
         }
+        if self.shared {
+            self.ended = true;
+            return Ok(true);
+        }
         if !self.built.matched.is_empty() {
-            let matched = std::mem::take(&mut self.built.matched);
+            let matched = self.built.found();
             self.leaving = Some(chosen(plan, self.side, &self.built.rows, &matched));
         }
         if self.load(plan)? {
@@ -808,7 +930,7 @@ impl Probe {
 }
 
 /// The places of a key's rows in the table.
-fn matches(built: &Built, id: u32) -> (usize, usize) {
+fn matches(built: &InTable, id: u32) -> (usize, usize) {
     let id = id as usize;
     if built.starts.is_empty() {
         (id, id + 1)
@@ -855,7 +977,7 @@ fn picked(from: &RecordBatch, rows: &[u32], known: &[(usize, &ArrayRef)]) -> Res
 /// Checks some pairs, notes who found a match and gives the ones that leave.
 fn pairs(
     plan: &Plan,
-    built: &mut Built,
+    built: &InTable,
     side: usize,
     passing: &mut Passing,
     probe: &[u32],
@@ -907,7 +1029,7 @@ fn pairs(
         if *other != NONE && mask.as_ref().is_none_or(|mask| mask.value(at)) {
             passing.matched[*row as usize] = true;
             if track {
-                built.matched[*other as usize] = true;
+                built.matched[*other as usize].store(true, Ordering::Relaxed);
             }
         }
     }

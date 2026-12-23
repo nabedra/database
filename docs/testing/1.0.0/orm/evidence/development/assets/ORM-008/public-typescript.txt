@@ -1,0 +1,15 @@
+control build: src/events/http.ts(290,29): error TS2345: Argument of type 'number | null' is not assignable to parameter of type 'number'.
+  Type 'null' is not assignable to type 'number'.
+src/events/http.ts(291,11): error TS18047: 'status' is possibly 'null'.
+src/events/http.ts(291,28): error TS18047: 'status' is possibly 'null'.
+src/events/http.ts(292,34): error TS2345: Argument of type 'number | null' is not assignable to parameter of type 'number'.
+  Type 'null' is not assignable to type 'number'.
+src/events/sink.ts(108,5): error TS2322: Type 'string' is not assignable to type 'null'.
+src/events/sink.ts(256,93): error TS2345: Argument of type 'number' is not assignable to parameter of type 'never'.
+
+entry points 26, exports 309, declarations walked 540
+any: 0 {} compiler problems: 0
+control, new with the types of alias() removed: [
+  'model.d.ts | signature | export declare function alias(original: any): any;',
+  'model.d.ts | signature | export declare function alias(original: any): any;'
+]

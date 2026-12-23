@@ -49,7 +49,10 @@ struct SourceGroup {
 
 impl RestoreGraph {
     pub(super) fn new(shared: Arc<WorkerSharedResources>) -> Result<Self, ProtocolError> {
-        let path = std::env::temp_dir().join(format!("nabedra-restore-graph-{}", nabedra_rt::ids::uuid_v4()));
+        let path = std::env::temp_dir().join(format!(
+            "nabedra-restore-graph-{}",
+            nabedra_rt::ids::uuid_v4()
+        ));
         ensure_private_directory(&path)?;
         let graph = Self {
             path,
@@ -365,10 +368,11 @@ impl RestoreGraph {
             let mut page_id = root.value.first_page;
             let mut previous_end = None;
             let mut seen_span = false;
-            let key_type = *table
+            let key_type = table
                 .descriptor
                 .schema
                 .get(&table.descriptor.key)
+                .and_then(|ty| ty.key_type())
                 .ok_or_else(unknown)?;
             while let Some(current) = page_id {
                 if current.is_nil() {

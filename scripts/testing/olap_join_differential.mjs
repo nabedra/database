@@ -1,4 +1,4 @@
-// Verify the proposed TypeScript join builder against the Python SQLite scale oracle.
+// Verify the joins of the TypeScript ORM against the Python SQLite scale oracle.
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { readFile, writeFile } from "node:fs/promises"
@@ -12,7 +12,6 @@ const { values: options } = parseArgs({ options: {
   "sqlite-oracle": { type: "string" },
   "page-rows": { type: "string", default: "257" },
   "insert-batch-rows": { type: "string", default: "5000" },
-  "collect-only": { type: "boolean", default: false },
   timeout: { type: "string", default: "30" },
   output: { type: "string" },
 } })
@@ -37,66 +36,55 @@ const insertLimit = Number(options["insert-batch-rows"])
 assert.ok(Number.isInteger(limit) && limit >= 1 && limit <= 1000 && limit < rawOracle.rows)
 assert.ok(Number.isInteger(insertLimit) && insertLimit >= 1 && insertLimit <= 10000)
 const credentials = JSON.parse(await readFile(options["nabedra-auth-file"], "utf8"))
-const { Database, LimitExceededError } = await import("../../orm/typescript/dist/index.js")
-const db = new Database({ url: options["nabedra-url"], token: credentials.data_token, mode: "olap",
+const { Database, count, int, model, text } = await import("../../orm/typescript/dist/index.js")
+const db = new Database(options["nabedra-url"], { token: credentials.data_token, mode: "olap",
   timeout: Number(options.timeout), caFile: options["nabedra-ca-file"] })
 const prefix = "join_ts_" + randomUUID().replaceAll("-", "").slice(0, 12)
 const tables = []
 
-async function seed(name, schema, nullableColumns, size, row) {
-  const table = await db.createTable(prefix + "_" + name, schema, "id", { nullableColumns })
+async function seed(rows, size, row) {
+  const table = await db.createTable(rows)
   tables.push(table)
   for (let offset = 0; offset < size; offset += insertLimit) {
     const batch = Array.from({ length: Math.min(insertLimit, size - offset) }, (_, n) => row(n + offset))
-    assert.equal(await table.insertMany(batch), batch.length, name + " acknowledged batch")
+    assert.equal(await table.insertMany(batch), batch.length, table.name + " acknowledged batch")
   }
   return table
 }
 
 async function run() {
   const setup = performance.now()
-  const fact = await seed("fact", { id: BigInt, join_key: BigInt, cents: BigInt }, ["cents"], factRows,
+  const facts = model(prefix + "_fact", { id: int(), join_key: int(), cents: int().optional() }, { key: "id" })
+  const dimensions = model(prefix + "_dimension", { id: int(), match_key: int(), bucket: text() }, { key: "id" })
+  const lefts = model(prefix + "_left", { id: int(), join_key: int().optional() }, { key: "id" })
+  const rights = model(prefix + "_right", { id: int(), match_key: int().optional() }, { key: "id" })
+  const fact = await seed(facts, factRows,
     n => ({ id: BigInt(n), join_key: BigInt(n % dimensionRows), cents: n % 17 === 0 ? null : BigInt(n % 101 - 47) }))
-  const dimension = await seed("dimension", { id: BigInt, match_key: BigInt, bucket: String }, [], dimensionRows,
+  const dimension = await seed(dimensions, dimensionRows,
     n => ({ id: BigInt(n), match_key: BigInt(n), bucket: "all" }))
-  const left = await seed("left", { id: BigInt, join_key: BigInt }, ["join_key"], leftRows + 1,
+  const left = await seed(lefts, leftRows + 1,
     n => ({ id: BigInt(n), join_key: n === leftRows ? null : 7n }))
-  const right = await seed("right", { id: BigInt, match_key: BigInt }, ["match_key"], rightRows + 1,
+  const right = await seed(rights, rightRows + 1,
     n => ({ id: BigInt(n), match_key: n === rightRows ? null : 7n }))
   const setupSeconds = (performance.now() - setup) / 1000
 
-  const grouped = fact.innerJoin(dimension, {
-    leftOn: "join_key", rightOn: "match_key", groupBy: [["right", "bucket"]],
-    aggregates: { matches: ["count"], balance_cents: ["sum", "left", "cents"] },
-  })
+  const grouped = fact.join(dimension, facts.join_key.eq(dimensions.match_key))
+    .select({ bucket: dimensions.bucket, matches: count(), balance_cents: facts.cents.sum().optional() })
   const groupStart = performance.now()
   let groups = 0
   let firstGroup = null
-  const groupedBatches = options["collect-only"] ? [await grouped.collect()] : grouped.stream({ batchRows: limit })
-  for await (const batch of groupedBatches) {
-    if (!options["collect-only"]) firstGroup ??= (performance.now() - groupStart) / 1000
-    assert.equal(batch.length, 1)
+  for await (const batch of grouped.stream({ batchRows: limit })) {
+    firstGroup ??= (performance.now() - groupStart) / 1000
     assert.equal(groups, 0)
     groups++
-    assert.deepEqual(batch[0].key, ["all"])
-    assert.equal(batch[0].values.matches, BigInt(groupedOracle.matched_pairs))
-    assert.equal(batch[0].values.balance_cents, BigInt(groupedOracle.balance_cents))
+    assert.deepEqual(batch, [{ bucket: "all", matches: BigInt(groupedOracle.matched_pairs),
+      balance_cents: BigInt(groupedOracle.balance_cents) }])
   }
   const groupSeconds = (performance.now() - groupStart) / 1000
   assert.equal(groups, 1)
 
-  const raw = left.innerJoin(right, {
-    leftOn: "join_key", rightOn: "match_key", leftColumns: ["id"], rightColumns: ["id"],
-  })
+  const raw = left.join(right, lefts.join_key.eq(rights.match_key)).select({ left: lefts.id, right: rights.id })
   const groupCheck = { ...groupedOracle, first_batch_seconds: firstGroup, request_seconds: groupSeconds }
-  if (options["collect-only"] && ["large", "release"].includes(oracle.scale)) {
-    const started = performance.now()
-    await assert.rejects(() => raw.collect(), error =>
-      error instanceof LimitExceededError && error.statusCode === 413)
-    return { mode: "live", scale: oracle.scale, collect_only: true, scale_setup_seconds: setupSeconds,
-      checks: [groupCheck, { case: "scale-skew", expected_pairs: rawOracle.rows,
-        outcome: "limit_exceeded", request_seconds: (performance.now() - started) / 1000 }] }
-  }
   const seen = new Uint8Array(Math.ceil(rawOracle.rows / 8))
   const rawStart = performance.now()
   let pages = 0
@@ -104,14 +92,11 @@ async function run() {
   let firstRaw = null
   const maxLeft = BigInt(leftRows)
   const maxRight = BigInt(rightRows)
-  const rawBatches = options["collect-only"] ? [await raw.collect()] : raw.stream({ batchRows: limit })
-  for await (const batch of rawBatches) {
-    if (!options["collect-only"]) {
-      firstRaw ??= (performance.now() - rawStart) / 1000
-      assert.ok(batch.length > 0 && batch.length <= limit)
-    }
+  for await (const batch of raw.stream({ batchRows: limit })) {
+    firstRaw ??= (performance.now() - rawStart) / 1000
+    assert.ok(batch.length > 0 && batch.length <= limit)
     pages++
-    for (const [[leftId], [rightId]] of batch) {
+    for (const { left: leftId, right: rightId } of batch) {
       assert.equal(typeof leftId, "bigint")
       assert.equal(typeof rightId, "bigint")
       assert.ok(leftId >= 0n && leftId < maxLeft)
@@ -126,18 +111,16 @@ async function run() {
   }
   const rawSeconds = (performance.now() - rawStart) / 1000
   assert.equal(pairs, rawOracle.rows)
-  if (!options["collect-only"]) {
-    assert.ok(pages > 1)
-    let startedEarly = false
-    for await (const batch of raw.stream({ batchRows: limit })) {
-      assert.ok(batch.length > 0)
-      startedEarly = true
-      break
-    }
-    assert.ok(startedEarly)
+  assert.ok(pages > 1)
+  let startedEarly = false
+  for await (const batch of raw.stream({ batchRows: limit })) {
+    assert.ok(batch.length > 0)
+    startedEarly = true
+    break
   }
-  assert.equal((await raw.limit(1n).collect()).length, 1)
-  return { mode: "live", scale: oracle.scale, collect_only: options["collect-only"],
+  assert.ok(startedEarly)
+  assert.equal((await raw.limit(1).collect()).length, 1)
+  return { mode: "live", scale: oracle.scale,
     scale_setup_seconds: setupSeconds, checks: [
     groupCheck,
     { ...rawOracle, pages, first_batch_seconds: firstRaw, request_seconds: rawSeconds },

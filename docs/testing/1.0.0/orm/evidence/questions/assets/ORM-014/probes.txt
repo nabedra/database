@@ -1,0 +1,30 @@
+await orders.drop("note")
+    no error
+    sent: table.describe ; table.drop
+await orders.drop(["note"])
+    no error
+    sent: table.drop
+orders.drop("note").collect()
+    TypeError: orders.drop(...).collect is not a function
+    sent: table.drop
+orders.distinct("country")
+    no error
+    sent: query.explain [{"do":"distinct"}]
+orders.union(orders, orders.where(Order.paid))
+    no error
+    sent: query.explain [{"do":"union","with":{"from":{"table":"ID"},"steps":[]}
+orders.count("country")
+    no error
+    sent: query.count []
+Order.country.isIn(["ES"], "PT")
+    no error
+    sent: query.explain [{"do":"where","all":[["is_in",["col",3],["text","ES"]]]}]
+select({ a: Order.id }, { b: Order.price })
+    no error
+    sent: query.explain [{"do":"select","columns":[["a",["col",0]]]}]
+where(Order.price.gt(10) && Order.paid)
+    no error
+    sent: query.explain [{"do":"where","all":[["col",9]]}]
+join(...).count(), a right question
+    QueryError: Two tables have a column "id". Pick the columns with select() after the join, and give one of them another name.
+    sent: nothing

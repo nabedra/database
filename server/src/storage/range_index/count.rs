@@ -390,7 +390,7 @@ impl DigitWriter {
 mod tests {
     use super::*;
     use crate::{
-        protocol::ColumnType,
+        protocol::KeyType,
         storage::range_index::tests::{TABLE, storage},
     };
 
@@ -400,7 +400,7 @@ mod tests {
         let io = IndexStore {
             storage: &storage,
             table_id: TABLE,
-            key_type: ColumnType::Utf8,
+            key_type: KeyType::Utf8,
         };
         let mut writer = DigitWriter::new(true);
         let digit = vec![255; DIGIT_BYTES];

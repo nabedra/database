@@ -1,15 +1,15 @@
 # name: order/order_by
 
 statement ok
-{"op":"table.create","name":"n","schema":{"id":"int64","x":"int64","s":"utf8","f":"float64","b":"bool"},"key":"id","format":"parquet"}
+{"op":"table.create","name":"n","columns":[["id","int"],["x","int"],["s","text"],["f","float"],["b","bool"]],"key":"id","format":"parquet"}
 
 statement ok
-{"op":"table.insert_many","table":"n","rows":[{"id":1,"x":-5,"s":"apple","f":-0.0,"b":true},{"id":2,"x":0,"s":"Banana","f":0.0,"b":false},{"id":3,"x":5,"s":"cherry","f":2.5,"b":true},{"id":4,"x":5,"s":"apple pie","f":-3.75,"b":false},{"id":5,"x":9223372036854775807,"s":"","f":1e-7,"b":true},{"id":6,"x":-9223372036854775808,"s":"Ünïcode","f":1e300,"b":false}]}
+{"op":"table.insert_many","table":"n","columns":["id","x","s","f","b"],"values":[[1,2,3,4,5,6],[-5,0,5,5,9223372036854775807,-9223372036854775808],["apple","Banana","cherry","apple pie","","Ünïcode"],[-0.0,0.0,2.5,-3.75,1e-7,1e300],[true,false,true,false,true,false]]}
 
 # Ties break by primary key ascending, also under desc.
 
 query nosort
-{"op":"query.collect","table":"n","select":["id","x"],"order_by":{"column":"x","desc":false}}
+{"op":"query.collect","table":"n","steps":[{"do":"sort","by":[["asc",["col",1]],["asc",["col",0]]]},{"do":"select","columns":[["id",["col",0]],["x",["col",1]]]}]}
 ----
 6	-9223372036854775808
 1	-5
@@ -19,7 +19,7 @@ query nosort
 5	9223372036854775807
 
 query nosort
-{"op":"query.collect","table":"n","select":["id","x"],"order_by":{"column":"x","desc":true}}
+{"op":"query.collect","table":"n","steps":[{"do":"sort","by":[["desc",["col",1]],["asc",["col",0]]]},{"do":"select","columns":[["id",["col",0]],["x",["col",1]]]}]}
 ----
 5	9223372036854775807
 3	5
@@ -29,7 +29,7 @@ query nosort
 6	-9223372036854775808
 
 query nosort
-{"op":"query.collect","table":"n","select":["id","s"],"order_by":{"column":"s","desc":false}}
+{"op":"query.collect","table":"n","steps":[{"do":"sort","by":[["asc",["col",2]],["asc",["col",0]]]},{"do":"select","columns":[["id",["col",0]],["s",["col",2]]]}]}
 ----
 5	(empty)
 2	Banana
@@ -39,7 +39,7 @@ query nosort
 6	Ünïcode
 
 query nosort
-{"op":"query.collect","table":"n","select":["id","s"],"order_by":{"column":"s","desc":true}}
+{"op":"query.collect","table":"n","steps":[{"do":"sort","by":[["desc",["col",2]],["asc",["col",0]]]},{"do":"select","columns":[["id",["col",0]],["s",["col",2]]]}]}
 ----
 6	Ünïcode
 3	cherry
@@ -49,7 +49,7 @@ query nosort
 5	(empty)
 
 query nosort
-{"op":"query.collect","table":"n","select":["id"],"order_by":{"column":"id","desc":true}}
+{"op":"query.collect","table":"n","steps":[{"do":"sort","by":[["desc",["col",0]]]},{"do":"select","columns":[["id",["col",0]]]}]}
 ----
 6
 5
@@ -58,14 +58,8 @@ query nosort
 2
 1
 
-statement error unknown query column
-{"op":"query.collect","table":"n","order_by":{"column":"nope","desc":false}}
+statement error validation_error
+{"op":"query.collect","table":"n","steps":[{"do":"sort","by":[["asc",["col",5]]]}]}
 
 statement error validation_error
-{"op":"query.collect","table":"n","order_by":{"column":"x"}}
-
-statement error validation_error
-{"op":"query.collect","table":"n","order_by":{"column":"x","desc":"yes"}}
-
-statement error validation_error
-{"op":"query.collect","table":"n","order_by":["x",false]}
+{"op":"query.collect","table":"n","steps":[{"do":"sort","by":["x",false]}]}

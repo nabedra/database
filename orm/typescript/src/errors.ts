@@ -29,6 +29,15 @@ export class ValidationError extends NabedraError {
   protected static override readonly defaultOutcome = "not_applied"
 }
 
+/** The query is wrong. Thrown while it is built, on the line that has the mistake, before anything is sent. */
+export class QueryError extends ValidationError {
+  constructor(message: string, options?: NabedraErrorOptions) {
+    super(message, options)
+    // There was no request, so these would only be noise after the message.
+    for (const name of ["code", "requestId", "statusCode", "outcome"]) Object.defineProperty(this, name, { enumerable: false })
+  }
+}
+
 export class AuthenticationError extends NabedraError {
   static override readonly code = "unauthorized"
   protected static override readonly defaultOutcome = "not_applied"
@@ -73,11 +82,6 @@ export class UnknownOutcomeError extends NabedraError {
 }
 
 export class StreamUnsupportedError extends NabedraError {
-  static override readonly code = "unsupported_operation"
-  protected static override readonly defaultOutcome = "not_applied"
-}
-
-export class JoinUnsupportedError extends NabedraError {
   static override readonly code = "unsupported_operation"
   protected static override readonly defaultOutcome = "not_applied"
 }

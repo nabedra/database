@@ -107,7 +107,7 @@ The native OLAP server started with `nabedra-db serve` automatically reuses
 validated, decoded partitions across eligible reads of committed snapshots.
 It uses the worker's own S3 client and starts with an empty cache on each
 process start. Reads using request-scoped storage credentials, direct Parquet
-counts, legacy snapshots, streaming and rewrites use their existing paths.
+counts, legacy snapshots and rewrites use their existing paths.
 
 The cache reserves working memory for the life of the process. Its cap is the
 smallest of **16 MiB**, **one eighth of the configured worker memory limit**, and
@@ -116,6 +116,11 @@ read slots**. The cap covers retained buffers and bookkeeping. Every read
 still needs its ordinary task allowance. If the remaining memory cannot
 support the cache, ordinary reads continue without caching. See the
 [standalone warm-read benchmark](../../docs/benchmarks/olap-warm-reads.md).
+
+Queries and their streams read files of up to 8 MiB whole, and of larger ones the columns and the rows they
+need. The server keeps the last bytes it read as they are in the bucket, so asking the same again reads less. A look-up by key finds them too. They take up to **64 MiB**, **one
+eighth of the memory limit**, or what the partition cache leaves of that working memory, whichever is least.
+Workers of a cluster don't keep files.
 
 ## Build and start
 
@@ -248,7 +253,7 @@ Clap help/version options:
 | `--host` | `127.0.0.1` | An IPv4 or IPv6 address. Nonloopback binding must be explicit. |
 | `--port` | `8000` | Unsigned 16-bit port. |
 | `--workers` | `4` | Default local compute thread ceiling, in `1..256`; overridden by `resources.max_threads` when a resource file is supplied. |
-| `--partition-size`, alias `--partition_size` | `67108864 B` | Positive integer with a supported unit, at most 67,108,864 bytes. |
+| `--partition-size`, alias `--partition_size` | `134217728 B` | Positive integer with a supported unit, at most 160 MiB. Saving and loading write files of about this size, and small ones are joined up to it. |
 | `--queue-size` | `64` | Legacy additional pending-request default and ingress coordination backlog; zero is valid. An execution file supplies the request queue limit directly. |
 | `--execution-config` | Absent | Readable strict JSON execution limits, including request count, replica/result bytes, retention and partition size. |
 | `--resources-config` | Absent | Readable strict JSON compute and memory ceilings; `max_threads` overrides `--workers`. |
@@ -281,8 +286,8 @@ server/target/debug/nabedra-db serve --workers 4 --partition_size '64 KB'
 `B`, `KB`, `MB`, `KiB`, `MiB`. Whitespace is optional, so `64kb`, `'64 Kb'` and
 `64KiB` are accepted. SI units use powers of 1000; IEC units use powers of 1024.
 Only positive integer quantities are valid. Bare numbers, signs, decimal
-notation, zero, overflow and values above 64 MiB are rejected. The default and
-hard maximum are 64 MiB, exactly 67,108,864 bytes; `64MiB` and `67108864B` are accepted.
+notation, zero, overflow and values above 160 MiB are rejected. The default is
+128 MiB.
 
 `--workers N` supplies N persistent local compute threads unless the resource
 file overrides that ceiling. Partition, codec and reducer jobs from concurrent
@@ -365,49 +370,51 @@ configuration values.
 
 ## HTTP queries
 
-`query.collect`, `query.count` and `query.explain` take `payload.table_id` and
-`payload.query`. Every query supplies the six fields below. Set `group_by`
-and `aggregates` to `null` for a row query.
+An OLAP query is a plan: a table and the steps that its rows go through.
+[The plan contract](../../orm/contract/olap/PLAN.md) has every step, function
+and type.
 
 ```json
 {
-  "select": null,
-  "filter": {"op": "gt", "column": "amount", "value": 0.0},
-  "group_by": ["country", "status"],
-  "aggregates": [
-    {"name": "revenue", "fn": "sum", "column": "amount"},
-    {"name": "orders", "fn": "count", "column": null},
-    {"name": "avg_amount", "fn": "avg", "column": "amount"}
-  ],
-  "order_by": {"column": "revenue", "desc": true},
-  "limit": 20
+  "request_id": "00000000-0000-4000-8000-000000000002",
+  "operation": "query.collect",
+  "payload": {"plan": {"version": 2, "from": {"table": "<table id>"}, "steps": [
+    {"do": "select", "columns": [["country", ["col", 0]], ["orders", ["count_rows"]]]},
+    {"do": "sort", "by": [["desc", ["col", 1]]]},
+    {"do": "limit", "rows": 20}
+  ]}}
 }
 ```
 
-OLAP applies `filter` before grouping and applies `order_by` and `limit` to
-the resulting groups. A grouped query has 1 to 16 distinct schema columns
-in `group_by` and 1 to 64 entries in `aggregates`. With aggregates, `select`
-must be `null` and `order_by.column` must name a group key or an aggregate
-output. Each aggregate `name` is an identifier unique among the output
-columns. Results use ascending group-key order by default and to break sort
-ties. Float group keys treat both signs of zero as `0.0`.
+| Operation | Answer |
+| --- | --- |
+| `query.collect` | `columns` with their types, `values` with a list for each column, and `next`. With `"format": "arrow"`, the same rows as Arrow |
+| `query.count` | How many rows the result has |
+| `query.explain` | What the query will read and do, and what each step did the last time that it ran on this worker |
 
-`count` takes `column: null` and returns an `int64`. `sum` and `avg` take an
-`int64` or `float64` column. `sum` returns the column type and fails with
-`limit_exceeded` if the final integer sum is outside the `int64` range. `avg`
-returns `float64`. Float sums and averages that exceed the finite `float64`
-range also return `limit_exceeded`. `min` and `max` preserve the type of an
-`int64`, `float64` or `utf8` column. A global aggregate uses `group_by: null` and produces one
-row before `limit`, even when no rows match. Its empty result has zero for
-`count` and `sum`, and `null` for `avg`, `min` and `max`.
+One answer has up to 10,000 rows and 2 MiB, or one row of up to about 8 MiB.
+When there are more, `next` is a text. Send `{"next": "<text>"}` as the payload
+of `query.collect` to `/v1/operations` and the following rows come from the same
+moment of the data. The rest of a result waits 5 minutes for the next request, and after that `next`
+gives 404. `/v1/streams` with `"plan"` sends a result of any size.
 
-`query.collect` returns group keys followed by aggregate fields in request
-order and applies the existing 10,000-row and 8 MiB result limits.
-`query.count` returns the number of groups after `limit`. `query.explain`
-shows the aggregate step without scanning rows. Group tables count against
-the per-request memory budget. Invalid aggregate queries return HTTP 400
-`validation_error`. OLTP rejects aggregate queries with the same code.
-Values of `limit` above `2^64 - 1` are treated as that maximum.
+A query uses the memory of its worker's tasks, and writes to temporary files what
+doesn't fit. A question that needs more disk than there is fails with
+`limit_exceeded`, and the other queries go on.
+
+| Setting | Meaning |
+| --- | --- |
+| `NABEDRA_TEMP_DIR` | Where temporary files go. The system's temporary directory by default |
+| `NABEDRA_TEMP_BYTES` | The most bytes that one query has there. By default nine tenths of what is free on that disk when it starts |
+| `NABEDRA_FILES` | The places whose files queries may read, and to which tables may be exported: `s3://bucket` or `s3://bucket/folder`, separated by commas. None by default |
+
+The server reads and writes those files with its own credentials and in its own region, so **everybody who
+has the token can read what is in those places and add files to them**. A place can't hold the database
+itself, or be in it.
+
+Temporary files are gone when the query ends, fails or is cancelled, and when the
+server is killed. An OLTP server answers the same requests with fewer steps, and never as Arrow: [the
+plan](../../orm/contract/olap/PLAN.md) lists them.
 
 ## Storage behavior and limits
 
@@ -433,7 +440,7 @@ reconcile the durable decision before choosing another logical write. A complete
 shutdown loses outstanding in-memory work. A table-head PUT already sent can
 still publish before the new run fences it. The ORM sends each write once.
 
-Schemas contain 1 to 128 columns. The base types are `utf8`, signed `int64`, finite `float64` and `bool`. A primary key is required and has type `utf8` or `int64`. A row can omit a nullable column or set it to null. In a partial update, omitting a column preserves its value. Adding a nullable column makes it read as null in older shards. Dropping and re-adding a name assigns the new column a distinct identity. Table and column names are case-sensitive and match `[A-Za-z_][A-Za-z0-9_]{0,63}`.
+A table has 1 to 128 columns, in the order that `table.create` gave them. [The plan](../../orm/contract/olap/PLAN.md) lists their types. A primary key is required and has type `text` or `int`. A row can omit a column whose type ends with `?`, or set it to null. In a partial update, omitting a column preserves its value. An added column reads as null in older shards. Dropping and re-adding a name assigns the new column a distinct identity. Table and column names are case-sensitive and match `[A-Za-z_][A-Za-z0-9_]{0,63}`.
 
 | Resource | Bound |
 | --- | --- |
@@ -444,7 +451,7 @@ Schemas contain 1 to 128 columns. The base types are `utf8`, signed `int64`, fin
 | Table-head object | 1 MiB |
 | Range-index page | 64 KiB |
 | Columns per table | 128 |
-| Decoded working memory per Parquet shard | 64 MiB |
+| Parquet file of a table | 160 MiB, 128 MiB by default |
 
 Table rows and data grow across Parquet shards. Table names grow across
 namespace index pages. This layout supports growth past the former
@@ -458,23 +465,17 @@ can support.
 Workers reserve memory for the encoded object, decoded data, query state and
 any mutation output. The writer splits rows to fit the decoded shard budget
 and the configured Parquet byte target. Use smaller batches if a wide input
-reaches the JSON or task memory ceiling. A limited row collect keeps at most the requested number of candidates
-per partition. The standalone reducer drops candidates outside the global limit
-as partitions finish. With `select`, it retains the selected columns, the sort
-column and the primary key used to break ties. The reducer charges the retained
-candidates to its request memory budget. A selective filter can reduce
-matching rows. A small response can still hit a task or result memory ceiling.
+reaches the JSON or task memory ceiling.
 
-Oversized results return HTTP 413 `limit_exceeded` without truncation.
 Direct OLAP connections can use the authenticated
 [row streams and shared snapshots](../../orm/python/docs/streaming.md).
-The gateway forwards operations and receipts. `collect()` has no cursor.
+The gateway forwards operations and receipts.
 Partition jobs can run on separate workers in a supervised deployment.
 Dropping a table retires its UUID. Once its readers release their snapshots,
 the server deletes the objects, historical versions and delete markers under
 that table's data prefix. Recreating the name allocates a fresh UUID. Durable
 request decisions are stored separately for replay. General transactions
-across calls, SQL, joins and user-defined indexes are outside this API.
+across calls, SQL and user-defined indexes are outside this API.
 
 ## Focused checks and live acceptance
 

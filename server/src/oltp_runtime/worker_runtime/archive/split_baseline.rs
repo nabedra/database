@@ -78,6 +78,7 @@ impl WorkerRuntime {
                 .scan_page(ScanRequest {
                     domain: ScanDomain::CatalogSplits,
                     read_ts: pin.read_ts,
+                    as_of: None,
                     after: after.clone(),
                     after_owner: after_owner.clone(),
                     lower: None,

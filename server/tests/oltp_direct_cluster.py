@@ -203,13 +203,12 @@ def announcement(process, timeout=60):
 class Rf3Cluster:
     def __init__(self, binary, root, *, test_executable=None, direct=None, api_direct=(True,),
                  worker_env=None, key_type='ed25519', worker_memory=2048 * MIB, mounts=False,
-                 status_partitions=1, test_child=CHILD, pool_format_version=2):
+                 status_partitions=1, test_child=CHILD):
         self.binary = str(Path(binary).resolve())
         # Cold start (D09) requires each pool on its own Docker-profile mount
         # (`cold::validate`). With `mounts`, every worker directory is a tmpfs
         # mounted with `sudo -n` and labelled like a provisioned Docker volume.
         self.mounts = mounts
-        self.pool_format_version = pool_format_version
         self.mounted = []
         self.test_executable = str(Path(test_executable).resolve()) if test_executable else None
         self.test_child = test_child
@@ -349,7 +348,7 @@ class Rf3Cluster:
         identity = {field: enrollment[field]
                     for field in ('worker_id', 'incarnation', 'enrollment_revision', 'certificate_sha256')}
         return dict(profile={'docker': {'volume_marker': marker}}, worker=identity, generation=1,
-                    identity=dict(engine='oltp', pool_format_version=self.pool_format_version, cluster_id=self.cluster_id,
+                    identity=dict(engine='oltp', pool_format_version=3, cluster_id=self.cluster_id,
                                   worker_id=enrollment['worker_id'], pool_id=pool_id),
                     mount_path=str(directory), provider_volume_id='docker-volume:' + volume, filesystem_uuid='')
 

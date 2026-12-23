@@ -22,7 +22,7 @@ def scale(topology, growth_claim, run, traffic):
     enrollment['endpoint'] = f'{address}:19000'
     worker = {field: enrollment[field] for field in IDENTITY_FIELDS}
     mount = dict(profile={'docker': {'volume_marker': marker}}, worker=worker, generation=1,
-                 identity=dict(engine='oltp', pool_format_version=2, cluster_id=topology.cluster_id,
+                 identity=dict(engine='oltp', pool_format_version=3, cluster_id=topology.cluster_id,
                                worker_id=worker['worker_id'], pool_id=pool_id),
                  mount_path='/pool', provider_volume_id='docker-volume:' + volume, filesystem_uuid='')
     private = config_dir / 'mount.pem'

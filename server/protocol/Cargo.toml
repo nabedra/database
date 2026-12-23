@@ -10,6 +10,7 @@ readme.workspace = true
 publish = true
 
 [dependencies]
+base64 = "=0.23.1"
 num-bigint = "=0.5.1"
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = { version = "=1.0.154", features = ["raw_value", "arbitrary_precision"] }

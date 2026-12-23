@@ -177,8 +177,13 @@ async fn c07_q06_control_authorized_terminal_metadata_progresses_with_query_slot
             MAX_HEADER_BYTES,
         )
         .unwrap();
-    let session =
-        AuthenticatedSession::for_test(local, reader, scope, Purpose::QueueControl, nabedra_rt::ids::uuid_v4());
+    let session = AuthenticatedSession::for_test(
+        local,
+        reader,
+        scope,
+        Purpose::QueueControl,
+        nabedra_rt::ids::uuid_v4(),
+    );
     let plan = timeout(
         Duration::from_secs(2),
         endpoint.preflight(&session, header.as_ref()),
@@ -197,7 +202,9 @@ async fn c07_q06_control_authorized_terminal_metadata_progresses_with_query_slot
     .await
     .unwrap()
     .unwrap();
-    let QueueReply::TerminalState { statement, .. } = serde_json::from_slice(reply.header.as_ref()).unwrap() else {
+    let QueueReply::TerminalState { statement, .. } =
+        serde_json::from_slice(reply.header.as_ref()).unwrap()
+    else {
         panic!("terminal metadata reply")
     };
     assert_eq!(*statement, expected);

@@ -1,10 +1,9 @@
 # Nabedra Python ORM
 
-This is the Python client for a running Nabedra Database server. It creates
-tables, reads and writes rows, and builds queries. The client is synchronous,
-needs Python 3.11 or newer, and uses only the standard library at runtime. The
-package also ships the `nabedra` CLI and optional application gateway
-integrations.
+This is the Python client for a running Nabedra Database server. You describe a
+table once as a class, and your editor then knows every column, every
+calculation and every row that comes back. It needs Python 3.11 or newer and
+nothing else.
 
 ## Get started
 
@@ -19,158 +18,251 @@ python3.11 -m venv .venv
 export NABEDRA_TOKEN='<same-token-configured-on-your-server>'
 ```
 
-Run this with the virtual environment's Python. It creates a table with a new
-random name each time, and it doesn't delete the table afterwards:
+A whole program:
 
 ```python
-import uuid
-from nabedra import Database, col
+from datetime import date
+from decimal import Decimal
+from nabedra import Column, Database, Model, count
 
-db = Database(url="http://127.0.0.1:8000", mode="olap")
-users = db.create_table(
-    "users_" + uuid.uuid4().hex,
-    {"id": str, "age": int},
-    key="id",
+class Order(Model, table="orders", key="id"):
+    id: Column[str]
+    customer: Column[str]
+    country: Column[str]
+    price: Column[Decimal]
+    day: Column[date]
+
+db = Database("http://127.0.0.1:8000", mode="olap")
+orders = db.create_table(Order)
+orders.insert(
+    Order(id="a", customer="ana", country="ES", price=Decimal("25.00"), day=date(2026, 12, 1)),
+    Order(id="b", customer="rui", country="PT", price=Decimal("20.00"), day=date(2026, 12, 2)),
 )
-users.insert_many([
-    {"id": "alice", "age": 24},
-    {"id": "bob", "age": 17},
-])
-adults = users.where(col("age") >= 18).select("id", "age").collect()
-assert adults == [{"id": "alice", "age": 24}]
+
+for order in orders.where(Order.price > 22):
+    print(order.id, order.price)
 ```
 
-On an OLAP server, aggregates feed a dashboard without collecting the rows:
+`key=` names the column that is different in every row. `create_table` makes the
+table the first time. In later programs write `orders = db.table(Order)`.
+
+A server is one of two kinds, and `mode=` says which one yours is. `"olap"`
+answers questions over many rows, as here. `"oltp"`, the default, is for reading
+and changing single rows, and takes only the simple steps:
+`where`, `select` of plain columns, `order_by` and `limit`.
+
+## Ask questions
+
+A query is a list of steps, read from top to bottom. Each step sees the columns
+that the step before it left.
 
 ```python
-from nabedra import agg
-
-orders = db.create_table(
-    "orders_" + uuid.uuid4().hex,
-    {"id": str, "country": str, "amount": float},
-    key="id",
+best = (
+    orders
+    .where(Order.day >= date(2026, 1, 1))
+    .select(Order.country, revenue=Order.price.sum(), orders=count())
 )
-orders.insert_many([
-    {"id": "a", "country": "ES", "amount": 25.0},
-    {"id": "b", "country": "ES", "amount": 15.0},
-    {"id": "c", "country": "PT", "amount": 20.0},
-])
-revenue_by_country = (
-    orders.where(col("amount") > 0.0)
-    .group_by("country")
-    .aggregate(revenue=agg.sum("amount"), orders=agg.count())
-    .order_by("revenue", desc=True)
-    .limit(10)
-    .collect()
+best.show()
+```
+
+```text
+country  revenue  orders
+-------  -------  ------
+ES       25.0000       1
+PT       20.0000       1
+```
+
+`select` with a total, such as `sum()` or `count()`, makes one row for each
+different value of the other columns. There is no separate step for groups.
+
+Building a query sends nothing. It runs when you ask for rows:
+
+| Write | Get |
+| --- | --- |
+| `for row in query` | One row after another, for answers of any size |
+| `query.collect()` | A list with every row |
+| `query.first()` | The first row, or `None` |
+| `query.count()` | How many rows |
+| `query.show()` | A printed table of the first 20 |
+| `query.save("name")` | A new table in the database |
+| `query.to_pandas()`, `to_polars()`, `to_arrow()` | A table of that library. Install the library first |
+| `query.explain()` | What the server will do |
+
+If you know PySpark:
+
+| PySpark | Here |
+| --- | --- |
+| `F.col("price")` | `Order.price` |
+| `df.filter(...)` | `orders.where(...)` |
+| `df.groupBy("country").agg(F.sum("price").alias("revenue"))` | `orders.select(Order.country, revenue=Order.price.sum())` |
+| `df.withColumn("double", ...)` | `orders.with_columns(double=...)` |
+| `df.orderBy(F.desc("price"))` | `orders.order_by(Order.price.desc())` |
+| `F.rank().over(Window.partitionBy("country").orderBy("price"))` | `rank().over(Order.country, order_by=Order.price)` |
+| `df.write.mode("overwrite").saveAsTable("best")` | `query.save("best", mode="replace")` |
+
+When you write a name of PySpark or pandas, the error says the name here.
+
+## Calculate
+
+Columns work with `+ - * /` and have a method for everything else. Your editor
+lists what each one has:
+
+```python
+from nabedra import when
+
+orders.with_columns(
+    with_tax=Order.price * Decimal("1.21"),
+    rest=100 - Order.price,
+    size=when(Order.price > 100, "big").otherwise("small"),
 )
-assert revenue_by_country == [
-    {"country": "ES", "revenue": 40.0, "orders": 2},
-    {"country": "PT", "revenue": 20.0, "orders": 1},
-]
 ```
 
-The [aggregates reference](https://github.com/nabedra/database/blob/main/orm/python/docs/reference.md#aggregates)
-lists the functions, result types and limits.
+`with_columns` keeps the columns there are and adds these.
 
-## Dataclass rows and table columns
+## Name the columns of an answer
 
-Python can derive the schema from a standard dataclass. Nullable annotations
-such as `float | None` declare nullable columns. Reads still return dictionaries.
-An explicit `nullable_columns=` may repeat these optional fields; marking a
-non-optional field nullable is rejected, including when binding an existing table.
+A class without `table=` describes an answer. Your editor then knows its columns
+too, and the next step can use them:
 
 ```python
-from dataclasses import dataclass
+class Sales(Model):
+    country = Order.country
+    month = Order.day.trunc("month")
+    revenue = Order.price.sum()
 
-@dataclass
-class Order:
-    id: str
-    country: str
-    amount: float | None
-    paid: bool
-
-orders = db.create_table('orders_' + uuid.uuid4().hex, Order, key='id')
-orders.insert_many([
-    Order('a', 'ES', 25.0, True),
-    {'id': 'b', 'country': 'ES', 'amount': None, 'paid': True},
-])
-c = orders.columns
-totals = (orders.where(c.paid == True).group_by(c.country)
-          .aggregate(revenue=c.amount.sum(), valued=c.amount.count(), rows=c.id.count())
-          .order_by('revenue', desc=True).collect())
-assert totals == [{'country': 'ES', 'revenue': 25.0, 'valued': 1, 'rows': 2}]
+sales = orders.select(Sales).where(Sales.revenue > 10)
+for row in sales:
+    print(row.country, row.month, row.revenue)  # str, date, Decimal
 ```
 
-The declared model is the accepted dataclass row type; dictionary rows remain
-supported and receive the same schema validation. Columns also support `avg()`,
-`min()`, `max()`, `is_null()` and `is_not_null()`. Use `columns['amount']` when
-the name is held in a variable. `column.count()` counts non-null values;
-terminal `query.count()` executes the query and counts its result rows or groups.
-Columns belong to their table handle, so use columns from the handle that builds
-the query. The existing `col()` and `agg` functions remain available.
+## Compare a row with others
 
-Reconnect with `db.table(name, model=Order)` or
-`db.table_by_id(table_id, model=Order)` to bind the model after checking it against
-the server descriptor. Without `model=`, discovered tables accept dictionary rows;
-their columns are still available at runtime.
-
-For static checking, install mypy and enable the packaged plugin:
-
-```ini
-[mypy]
-plugins = nabedra.mypy
-```
-
-The plugin checks model rows and known column names when the table schema is
-available to mypy. Server descriptors remain authoritative at runtime.
-
-The client reads the token from `NABEDRA_TOKEN` unless you pass `token=`.
-Use letters, digits and `._~+/-`, with optional `=` padding at the end.
-AWS credentials stay on the server. Use HTTPS for
-any server that isn't on your machine. The client checks the certificate and
-hostname, and `ca_file=` lets you trust a private CA.
-
-`mode` records a workload preference. The server at the URL determines the
-engine for both settings.
-
-Reads can retry with `read_retries`. The client sends each write once. If a
-write loses its response, keep its request identity and
-follow the
-[guidance on uncertain writes](https://github.com/nabedra/database/blob/main/orm/python/docs/reference.md#errors-and-uncertain-writes).
-
-## Native inner join preview
-
-Use the 0.5.0 Python SDK with an OLAP server built with
-`olap-join-preview`. Both tables must come from the same database connection.
-For the SQLite-backed HTTP object store, follow the
-[preview setup](https://github.com/nabedra/database/blob/main/docs/releases/v0.5.0.md#native-inner-join-preview).
-
-For example, given suppliers with a nation key and sales in cents, and a
-nation table with a key and name, group the matching sales by nation:
+`over` puts a total or a rank next to each row and keeps every row. This finds the
+three best countries of each month:
 
 ```python
-sales = suppliers.inner_join(
-    nations,
-    left_on="nation", right_on="nation",
-    group_by=[("right", "name")],
-    aggregates={"orders": ("count",), "total": ("sum", "left", "cents")},
-).collect()
+from nabedra import col, rank
+
+winners = (
+    orders
+    .select(Sales)
+    .with_columns(place=rank().over(Sales.month, order_by=Sales.revenue.desc()))
+    .where(col.place <= 3)
+)
 ```
 
-Each group has a `key` list and a `values` dictionary. Supply just the keys
-to collect individual matches:
+The first arguments of `over` say which rows belong together. `col.place` is a
+column of the step before, for one that no class has.
+
+## Join tables
 
 ```python
-matches = suppliers.inner_join(nations, left_on="nation", right_on="nation").collect()
+class Customer(Model, table="customers", key="id"):
+    id: Column[str]
+    name: Column[str]
+
+customers = db.table(Customer)
+named = orders.join(customers, on=Order.customer == Customer.id).select(Customer.name, Order.price)
 ```
 
-Each match contains a left tuple and a right tuple, with all columns on each
-side sorted by identifier. Set `left_columns` or `right_columns` to select
-columns on that side in the order you provide.
-Duplicate keys produce every matching pair. A null join key matches no row.
-The server returns the complete collection, or raises `LimitExceededError` when
-the result exceeds its collection budget. Use `.limit(n)` to request at most
-`n` pairs or finished groups. Join streaming is under development.
+`how=` says which rows stay when there is no match:
+
+| `how=` | Keeps |
+| --- | --- |
+| `"inner"`, the default | Only the pairs that match |
+| `"left"`, `"right"`, `"full"` | Also the rows of that side, or of both, without a match |
+| `"semi"`, `"anti"` | Only the left rows that have a match, or that have none |
+
+When both sides have the column under one name, `on="country"` is enough.
+
+## Change rows and tables
+
+```python
+orders.update("a", {"price": Decimal("26.00")})
+orders.upsert(Order(id="c", customer="eva", country="FR", price=Decimal("7.50"), day=date(2026, 12, 3)))
+found = orders.get("a")  # the row, or None
+orders.delete("b")
+```
+
+`upsert` adds the row, or replaces the one with its key. `insert_many(rows)` adds a
+list of up to 10,000 rows, all or none.
+
+A table can get a new column. Add it to the model as `Column[str | None]`, then call
+`orders.add_column(Order.note)`. `orders.drop()` deletes the whole table, and in an
+OLAP one `orders.drop_column("note")` deletes a column. `orders.describe()` says what the server knows
+about it: its id, its key and its columns.
+
+## Files
+
+The server reads Parquet, CSV and JSON files from its bucket:
+
+```python
+raw = db.read("s3://raw/orders/*.parquet", Order)
+raw.where(Order.price > 0).save("clean_orders", mode="replace")
+
+orders.load("s3://raw/2026-12-22.csv")  # adds the rows of a file to a table
+```
+
+Without a class, name the columns with `col`:
+
+```python
+db.read("s3://raw/visits/*.json").select(col.page, visits=count()).show()
+```
+
+`orders.export("s3://shared/orders")` writes a table as Parquet files that pandas, DuckDB
+and Spark read. Whoever runs the server says which places it may use, with
+`NABEDRA_FILES=s3://raw,s3://shared`.
+
+## When something is wrong
+
+Mistakes are found while the query is built, before anything is sent, and the
+error points at your line:
+
+```python
+orders.where(Order.contry == "ES")
+```
+
+```text
+nabedra.errors.QueryError: Order has no column "contry". Did you mean "country"?
+report.py, line 12: orders.where(Order.contry == "ES")
+```
+
+The type checkers mypy and pyright find most of them before you run the program,
+without a plugin.
+
+A column that can be empty is `Column[str | None]`. A column of a left join can be
+empty too, and so can a total without groups, which may have no rows to add up. In
+a class for the answer write `.optional()` or `.fill_null(0)` there. The error says
+when.
+
+## Types
+
+| Column | In your program |
+| --- | --- |
+| `Column[str]` | `str` |
+| `Column[int]` | `int` of 64 bits. `column(bits=32)`, `16` or `8` takes less room |
+| `Column[float]` | `float` of 64 bits, or `column(bits=32)` |
+| `Column[Decimal]` | `Decimal`, with every digit. `column(digits=12, scale=2)` has 12 digits, 2 after the point |
+| `Column[bool]` | `bool` |
+| `Column[date]` | `date` |
+| `Column[datetime]` | `datetime` with its time zone |
+| `Column[bytes]` | `bytes` |
+| `Column[list[str]]`, `Column[Address]` | A list, and an object of another model |
+
+The options go after the annotation: `price: Column[Decimal] = column(digits=12, scale=2)`.
+
+## Connect
+
+The client reads the token from `NABEDRA_TOKEN` unless you pass `token=`. Use HTTPS
+for any server that isn't on your machine. The client checks the certificate and
+the name of the host, and `ca_file=` names the file of a certificate authority of
+your own. AWS credentials stay on the server.
+
+The client sends each write once. If its answer is lost you get an
+`UnknownOutcomeError`, because the server may have saved it, and
+[the reference](https://github.com/nabedra/database/blob/main/orm/python/docs/reference.md#errors-and-uncertain-writes)
+says how to find out. A read changes nothing, and `read_retries=3` sends it again
+for you.
 
 ## Cache
 
@@ -196,6 +288,15 @@ give their common DNS suffix in `allowed_node_suffix`. The
 [shared Cache contract](https://github.com/nabedra/database/tree/main/orm/cache-contract)
 describes deadlines, routing and errors.
 
+## More documentation
+
+- [Every method, the command line, receipts and limits](https://github.com/nabedra/database/blob/main/orm/python/docs/reference.md)
+- [Batches for training, with PyTorch](https://github.com/nabedra/database/blob/main/orm/python/docs/streaming.md)
+- [Events](https://github.com/nabedra/database/blob/main/orm/python/docs/events.md)
+- [A tutorial that builds a task tracker](https://github.com/nabedra/database/blob/main/server/TUTORIAL.md)
+- [An endpoint of your application in front of the database](https://github.com/nabedra/database/blob/main/server/docs/cli-and-serverless.md#host-an-application-endpoint)
+- [Contribution guide](https://github.com/nabedra/database/blob/main/CONTRIBUTING.md)
+
 ## Develop from this checkout
 
 From the repository root:
@@ -210,11 +311,3 @@ The `gateway` extra installs HTTPX, which the application gateway tests need.
 Plain ORM use needs no extras. The package doesn't include the Rust server.
 To install both, use the
 [repository installer](https://github.com/nabedra/database/blob/main/scripts/install_nabedra.py).
-
-## More documentation
-
-- [OLAP query streaming and PyTorch](https://github.com/nabedra/database/blob/main/orm/python/docs/streaming.md)
-- [Python API, CLI, receipts and limits](https://github.com/nabedra/database/blob/main/orm/python/docs/reference.md)
-- [Task tracker tutorial](https://github.com/nabedra/database/blob/main/server/TUTORIAL.md)
-- [Application gateway setup](https://github.com/nabedra/database/blob/main/server/docs/cli-and-serverless.md#host-an-application-endpoint)
-- [Contribution guide](https://github.com/nabedra/database/blob/main/CONTRIBUTING.md)

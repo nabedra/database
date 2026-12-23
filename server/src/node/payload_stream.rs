@@ -14,7 +14,7 @@ pub(super) type Reader = FrameReader<Box<dyn AsyncRead + Unpin + Send>>;
 pub(super) enum ReceiveKind {
     Control,
     Rows,
-    Aggregate,
+    Scan,
     Prepared(u32),
 }
 pub(crate) struct AcceptedRequest {
@@ -122,8 +122,8 @@ pub(super) async fn drive_checked(
             ReceiveKind::Control
         }
     };
-    let commit = if matches!(kind, ReceiveKind::Aggregate) {
-        Command::CommitAggregateEof
+    let commit = if matches!(kind, ReceiveKind::Scan) {
+        Command::CommitScanEof
     } else {
         Command::CommitEof
     };
@@ -132,13 +132,13 @@ pub(super) async fn drive_checked(
         ReceiveKind::Rows => {
             payload(&mut reader, pool, slot, Command::CloseRows, Command::Append).await?
         }
-        ReceiveKind::Aggregate => {
+        ReceiveKind::Scan => {
             payload(
                 &mut reader,
                 pool,
                 slot,
-                Command::CloseAggregate,
-                Command::AppendAggregate,
+                Command::CloseScan,
+                Command::AppendScan,
             )
             .await?
         }
@@ -226,9 +226,7 @@ pub(super) async fn drive_send(
     match kind {
         ReceiveKind::Control => {}
         ReceiveKind::Rows => send_payload(&mut writer, pool, slot, || Command::ReadNext).await?,
-        ReceiveKind::Aggregate => {
-            send_payload(&mut writer, pool, slot, || Command::ReadAggregate).await?
-        }
+        ReceiveKind::Scan => send_payload(&mut writer, pool, slot, || Command::ReadScan).await?,
         ReceiveKind::Prepared(count) => {
             for _ in 0..count {
                 let Reply::Bytes(meta) = run_command(pool, slot, Command::NextPart).await? else {

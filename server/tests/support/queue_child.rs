@@ -280,12 +280,13 @@ impl Worker {
                 })
             }
             Admin::Admit { body } => {
-                let parsed = nabedra_database_server::protocol::parse_request(body.as_bytes())?;
+                let parsed =
+                    nabedra_database_server::protocol::parse_oltp_request(body.as_bytes())?;
                 if !matches!(
                     parsed.operation,
                     nabedra_database_server::protocol::Operation::List(_)
-                        | nabedra_database_server::protocol::Operation::Count(_)
                         | nabedra_database_server::protocol::Operation::Collect(_)
+                        | nabedra_database_server::protocol::Operation::Count(_)
                         | nabedra_database_server::protocol::Operation::Explain(_)
                 ) {
                     return Err(error("fixture admission accepts read requests only"));
@@ -346,7 +347,8 @@ impl Worker {
                     let record = replica
                         .record(request_id)
                         .ok_or_else(|| error("missing fixture record"))?;
-                    let request = nabedra_database_server::protocol::parse_request(&record.body)?;
+                    let request =
+                        nabedra_database_server::protocol::parse_oltp_request(&record.body)?;
                     if !matches!(
                         request.operation,
                         nabedra_database_server::protocol::Operation::List(_)

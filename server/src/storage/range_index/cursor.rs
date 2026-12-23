@@ -1,7 +1,7 @@
 use super::{
     Bound, CACHED_PATH_PAGES, EndpointBudget, INVALID, IndexStore, Key, KeyRange, KeyView,
-    LocatedShard, ObjectHash, ObjectKey, ObjectStore, Page, RangeIndex, RangeIndexPosition,
-    RangeIndexTotals, StorageError, StoredRangeIndexTotals, child_upper,
+    LocatedShard, ObjectHash, ObjectKey, ObjectStore, Page, RangeIndex, RangeIndexTotals,
+    StorageError, StoredRangeIndexTotals, child_upper,
     codec::{Leaf, MAX_ENTRIES},
     count::COUNT_OUTPUT_BYTES,
     keys::Endpoint,
@@ -92,20 +92,6 @@ impl<B: ObjectStore> RangeIndex<'_, B> {
             (start, lower) => start.or(lower),
         };
         self.cursor_with_seek(query, start.map(SeekKey::Input))
-    }
-
-    pub(crate) fn cursor_from_position<'a>(
-        &'a self,
-        query: &'a KeyRange,
-        position: &RangeIndexPosition,
-    ) -> Result<RangeIndexCursor<'a, B>, StorageError> {
-        position.validate(self.io.key_type)?;
-        let start = position
-            .endpoint
-            .clone()
-            .map(SeekKey::Stored)
-            .or_else(|| query.lower.as_ref().map(SeekKey::Input));
-        self.cursor_with_seek(query, start)
     }
 
     fn cursor_with_seek<'a>(

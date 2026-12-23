@@ -88,25 +88,22 @@ orm/python/.venv/bin/python -m pip install 'nabedra[database]==0.3.0'
 ```
 
 With the server at `http://127.0.0.1:8000`, supply its bearer token privately in
-`NABEDRA_TOKEN` and run this example with `orm/python/.venv/bin/python`. It uses a fresh
-table name on each run and retains the table:
+`NABEDRA_TOKEN` and run this example with `orm/python/.venv/bin/python`. It creates
+a table and keeps it:
 
 ```python
-import uuid
-from nabedra import Database, col
+from nabedra import Column, Database, Model
 
-db = Database(url="http://127.0.0.1:8000", mode="olap")
-users = db.create_table(
-    "guide_users_" + uuid.uuid4().hex,
-    {"id": str, "age": int, "active": bool},
-    key="id",
-)
-users.insert_many([
-    {"id": "alice", "age": 24, "active": True},
-    {"id": "bob", "age": 17, "active": False},
-])
-rows = users.where(col("age") >= 18).select("id", "age").collect()
-assert rows == [{"id": "alice", "age": 24}]
+class User(Model, table="guide_users", key="id"):
+    id: Column[str]
+    age: Column[int]
+    active: Column[bool]
+
+db = Database("http://127.0.0.1:8000", mode="olap")
+users = db.create_table(User)
+users.insert(User(id="alice", age=24, active=True), User(id="bob", age=17, active=False))
+for user in users.where(User.age >= 18):
+    print(user.id, user.age)
 ```
 
 The Python distribution is `nabedra`; import it as `nabedra`. The `database`
@@ -128,8 +125,7 @@ connection while work runs, submit an operation and retain its receipt:
 
 ```python
 receipt = db.submit("query.count", {
-    "table_id": users.id,
-    "query": {"select": None, "filter": None, "group_by": None, "aggregates": None, "order_by": None, "limit": None},
+    "plan": {"version": 2, "from": {"table": users.id}, "steps": []},
 })
 print(receipt.run_id, receipt.request_id)
 terminal = receipt.wait(timeout=30)
@@ -188,18 +184,18 @@ compute threads unless a resources file overrides it. Concurrent requests share
 that ceiling, independently of storage partition count. Size inputs require
 a positive integer and a case-insensitive `B`, `KB`, `MB`, `KiB` or `MiB` unit,
 with optional whitespace. SI units use 1000; IEC units use 1024. `64kb`,
-`'64 Kb'` and `64KiB` are valid. The default target and hard maximum are 64 MiB,
-or 67,108,864 closed-file bytes including metadata; `64MiB` and `67108864B` are accepted.
+`'64 Kb'` and `64KiB` are valid. The default target is 128 MiB and the
+maximum 160 MiB, of the closed file with its metadata.
 A singleton may exceed a smaller target but never the hard cap. An impossible
 file fails the whole mutation. Empty tables have `files: []`. A new size applies
-to new or rewritten ranges; unchanged files are not automatically repacked.
+to new or rewritten ranges, and small files that lie together are joined up to it some seconds after a write.
 
 OLAP stores each table's Parquet shards under its UUID and publishes changes through a table-local head. A dropped generation's files are eligible for cleanup once its readers finish. See [storage behavior and limits](reference.md#storage-behavior-and-limits).
 
 An encoded JSON request or response can be at most 8 MiB, including its
 envelope. A result has to fit in the receipt envelope on both routes.
 Oversized results return HTTP 413 `limit_exceeded`. A batch can insert at most
-10,000 rows. A collect can return at most 10,000 rows or groups. A table grows across Parquet shards. Each shard has a 64 MiB decoded memory budget. Each touched partition
+10,000 rows. A collect can return at most 10,000 rows or groups. A table grows across Parquet shards. Each touched partition
 must fit a task's memory budget. A smaller projection and limit can reduce
 collect memory, and a selective filter reduces the number of matching rows.
 Direct OLAP connections support [row and snapshot streams](../../orm/python/docs/streaming.md).

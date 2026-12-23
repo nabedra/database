@@ -337,10 +337,11 @@ impl CatalogHandle {
             return Err(invalid());
         }
         key.validate(
-            *table
+            table
                 .descriptor
                 .schema
                 .get(&table.descriptor.key)
+                .and_then(|ty| ty.key_type())
                 .ok_or_else(invalid)?,
         )?;
         let route = self
@@ -799,13 +800,12 @@ impl CatalogHandle {
         } else {
             capture.table_id = match operation {
                 Operation::Drop(p) => Some(p.table_id),
+                Operation::AddColumn(p) => Some(p.table_id),
                 Operation::Insert(p) | Operation::Upsert(p) => Some(p.table_id),
-                Operation::InsertMany(p) => Some(p.table_id),
+                Operation::InsertRows(p) => Some(p.table_id),
                 Operation::Get(p) | Operation::Delete(p) => Some(p.table_id),
                 Operation::Update(p) => Some(p.table_id),
-                Operation::Collect(p) | Operation::Count(p) | Operation::Explain(p) => {
-                    Some(p.table_id)
-                }
+                Operation::Collect(p) | Operation::Count(p) | Operation::Explain(p) => p.table(),
                 _ => None,
             };
         }

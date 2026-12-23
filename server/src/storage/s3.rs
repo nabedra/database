@@ -70,6 +70,48 @@ pub struct S3Store {
     snapshot: Option<aws_sdk_s3::config::Credentials>,
     reservation: Option<std::sync::Arc<dyn Send + Sync>>,
 }
+/// Where this server keeps its database.
+static OWN_PLACE: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+
+/// The bucket and the prefix of the database, once the server opened them.
+pub(crate) fn own_place() -> Option<(&'static str, &'static str)> {
+    OWN_PLACE
+        .get()
+        .map(|(bucket, prefix)| (&**bucket, &**prefix))
+}
+
+/// A client with the identity and the region that the server itself has.
+pub(super) async fn own_client() -> Result<Client, StorageError> {
+    Ok(client(None).await?.0)
+}
+
+async fn client(region: Option<&str>) -> Result<(Client, Addressing), StorageError> {
+    let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest())
+        .http_client(crate::aws_http::https_client());
+    if let Some(region) = region {
+        if !super::context::valid_region(region) {
+            return Err(StorageError::Configuration);
+        }
+        loader = loader.region(aws_sdk_s3::config::Region::new(region.to_owned()));
+    }
+    let config = loader.load().await;
+    if config.region().is_none() {
+        return Err(StorageError::Configuration);
+    }
+    let mut builder = aws_sdk_s3::config::Builder::from(&config)
+        .timeout_config(
+            aws_sdk_s3::config::timeout::TimeoutConfig::builder()
+                .connect_timeout(std::time::Duration::from_secs(5))
+                .read_timeout(std::time::Duration::from_secs(30))
+                .operation_timeout(std::time::Duration::from_secs(30))
+                .build(),
+        )
+        .retry_config(RetryConfig::disabled());
+    let addressing = Addressing::process(|| async { Addressing::load(&config) }).await?;
+    addressing.configure(&mut builder);
+    Ok((Client::from_conf(builder.build()), addressing))
+}
+
 impl S3Store {
     /// Uses the standard server-side credential and region provider chains.
     /// The caller supplies configuration explicitly; this never reads .env files.
@@ -93,30 +135,8 @@ impl S3Store {
         {
             return Err(StorageError::Configuration);
         }
-        let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest())
-            .http_client(crate::aws_http::https_client());
-        if let Some(region) = region {
-            if !super::context::valid_region(region) {
-                return Err(StorageError::Configuration);
-            }
-            loader = loader.region(aws_sdk_s3::config::Region::new(region.to_owned()));
-        }
-        let config = loader.load().await;
-        if config.region().is_none() {
-            return Err(StorageError::Configuration);
-        }
-        let mut builder = aws_sdk_s3::config::Builder::from(&config)
-            .timeout_config(
-                aws_sdk_s3::config::timeout::TimeoutConfig::builder()
-                    .connect_timeout(std::time::Duration::from_secs(5))
-                    .read_timeout(std::time::Duration::from_secs(30))
-                    .operation_timeout(std::time::Duration::from_secs(30))
-                    .build(),
-            )
-            .retry_config(RetryConfig::disabled());
-        let addressing = Addressing::process(|| async { Addressing::load(&config) }).await?;
-        addressing.configure(&mut builder);
-        let writes = Client::from_conf(builder.build());
+        let (writes, addressing) = client(region).await?;
+        let _ = OWN_PLACE.set((bucket.into(), namespace.as_str().into()));
         Ok(Self {
             #[cfg(test)]
             snapshot: None,
@@ -212,8 +232,13 @@ impl S3Store {
             .ok_or(StorageError::InvalidPath)?;
         ObjectKey::parse_relative(relative).map(|_| ())
     }
-    async fn get_with_access_error(&self, key: &str) -> Result<Download, ObjectAccessError> {
+    async fn get_with_access_error(
+        &self,
+        key: &str,
+        range: Option<std::ops::Range<u64>>,
+    ) -> Result<Download, ObjectAccessError> {
         self.check_key(key)?;
+        let range = range.map(|range| format!("bytes={}-{}", range.start, range.end - 1));
         // OLAP-9: SDK retries are off; a throttled or failed GET is retried a
         // bounded number of times with full jitter. GET is idempotent.
         let response = super::common::retry_reads(
@@ -222,6 +247,7 @@ impl S3Store {
                     .get_object()
                     .bucket(&self.bucket)
                     .key(key)
+                    .set_range(range.clone())
                     .send()
                     .await
                     .map_err(|error| {
@@ -263,7 +289,19 @@ fn access_error(status: Option<u16>, code: Option<&str>) -> ObjectAccessError {
 }
 impl ObjectStore for S3Store {
     async fn get(&self, key: &str) -> Result<Download, StorageError> {
-        self.get_with_access_error(key)
+        self.get_with_access_error(key, None)
+            .await
+            .map_err(ObjectAccessError::into_storage_error)
+    }
+    async fn get_range(
+        &self,
+        key: &str,
+        range: std::ops::Range<u64>,
+    ) -> Result<Download, StorageError> {
+        if range.is_empty() {
+            return Err(StorageError::InvalidPath);
+        }
+        self.get_with_access_error(key, Some(range))
             .await
             .map_err(ObjectAccessError::into_storage_error)
     }
@@ -306,6 +344,7 @@ impl ObjectStore for S3Store {
         {
             return Err(StorageError::InvalidPath);
         }
+        let size = bytes.len() as u64;
         let builder = self
             .writes
             .put_object()
@@ -316,7 +355,15 @@ impl ObjectStore for S3Store {
             WriteCondition::Create => builder.if_none_match("*"),
             WriteCondition::Match(etag) => builder.if_match(etag),
         };
-        let response = builder.send().await.map_err(|error| {
+        // A slow line gets the time that a large file takes at 1 MB each second.
+        let time = std::time::Duration::from_secs(30 + size / 1_000_000);
+        let timeout = aws_sdk_s3::config::timeout::TimeoutConfig::builder()
+            .read_timeout(time)
+            .operation_timeout(time)
+            .build();
+        let own = aws_sdk_s3::config::Config::builder().timeout_config(timeout);
+        let sent = builder.customize().config_override(own).send();
+        let response = sent.await.map_err(|error| {
             match error.raw_response().map(|r| r.status().as_u16()) {
                 Some(409 | 412) => StorageError::Conflict,
                 Some(400..=499) => StorageError::Unavailable,
@@ -387,32 +434,50 @@ impl ObjectStore for S3Store {
             .send()
             .await
             .map_err(|_| StorageError::Unavailable)?;
-        let version = |key: Option<&str>, id: Option<&str>, latest: Option<bool>| {
+        let version = |key: Option<&str>,
+                       id: Option<&str>,
+                       latest: Option<bool>,
+                       modified: Option<&aws_sdk_s3::primitives::DateTime>| {
             Ok((
                 ObjectVersion {
                     key: key.ok_or(StorageError::InvalidCatalog)?.to_owned(),
                     version_id: id.ok_or(StorageError::InvalidCatalog)?.to_owned(),
                 },
                 latest.ok_or(StorageError::InvalidCatalog)?,
+                modified
+                    .and_then(|time| u64::try_from(time.to_millis().ok()?).ok())
+                    .ok_or(StorageError::InvalidCatalog)?,
             ))
         };
         let mut versions = response
             .versions()
             .iter()
-            .map(|entry| version(entry.key(), entry.version_id(), entry.is_latest()))
-            .chain(
-                response
-                    .delete_markers()
-                    .iter()
-                    .map(|entry| version(entry.key(), entry.version_id(), entry.is_latest())),
-            )
+            .map(|entry| {
+                version(
+                    entry.key(),
+                    entry.version_id(),
+                    entry.is_latest(),
+                    entry.last_modified(),
+                )
+            })
+            .chain(response.delete_markers().iter().map(|entry| {
+                version(
+                    entry.key(),
+                    entry.version_id(),
+                    entry.is_latest(),
+                    entry.last_modified(),
+                )
+            }))
             .collect::<Result<Vec<_>, StorageError>>()?;
         // The SDK exposes delete markers in a separate array. Recombine
         // them with versions, placing the provider's current version first.
-        versions.sort_by(|(a, a_current), (b, b_current)| {
+        versions.sort_by(|(a, a_current, _), (b, b_current, _)| {
             a.key.cmp(&b.key).then_with(|| b_current.cmp(a_current))
         });
-        let versions = versions.into_iter().map(|(item, _)| item).collect();
+        let (versions, modified_ms) = versions
+            .into_iter()
+            .map(|(item, _, modified)| (item, modified))
+            .unzip();
         let next = if response
             .is_truncated()
             .ok_or(StorageError::InvalidCatalog)?
@@ -427,7 +492,11 @@ impl ObjectStore for S3Store {
         } else {
             None
         };
-        let page = VersionPage { versions, next };
+        let page = VersionPage {
+            versions,
+            modified_ms,
+            next,
+        };
         validate_version_page(prefix, cursor, limit, &page)?;
         Ok(page)
     }

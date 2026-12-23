@@ -32,7 +32,7 @@ import json
 import os
 from pathlib import Path
 import sys
-from nabedra import AuthenticationError, Database, ValidationError, col
+from nabedra import AuthenticationError, Column, Database, Model, ValidationError
 import nabedra
 
 url, token, phase = sys.argv[1:]
@@ -42,21 +42,30 @@ if installed:
     assert version
     assert Path(nabedra.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
 db = Database(url=url, mode='oltp', token=token, timeout=10)
-rows_by_size = {size: [{'id': i, 'value': 'row-' + str(i)} for i in range(size)]
-                for size in (10, 100, 1000)}
+
+def smoke(size):
+    class Smoke(Model, table='smoke_' + str(size), key='id'):
+        id: Column[int]
+        value: Column[str]
+    return Smoke
+
+models = {size: smoke(size) for size in (10, 100, 1000)}
+rows_by_size = {size: [Smoke(id=i, value='row-' + str(i)) for i in range(size)]
+                for size, Smoke in models.items()}
 if phase == 'create':
     for size, rows in rows_by_size.items():
-        table = db.create_table('smoke_' + str(size), {'id': int, 'value': str}, key='id')
+        Smoke = models[size]
+        table = db.create_table(Smoke)
         assert table.insert_many(rows) == size
         assert table.get(size - 1) == rows[-1]
-        assert table.where(col('id') >= size - 3).collect() == rows[-3:]
+        assert table.where(Smoke.id >= size - 3).collect() == rows[-3:]
     try:
         Database(url=url, mode='invalid', token=token)
     except ValidationError:
         pass
     else:
         raise AssertionError('invalid mode accepted')
-    assert Database(url=url, mode='oltp').table('smoke_10').get(9) == rows_by_size[10][-1]
+    assert vars(Database(url=url, mode='oltp').table('smoke_10').get(9)) == vars(rows_by_size[10][-1])
     del os.environ['NABEDRA_TOKEN']
     missing = Database(url=url, mode='oltp')
     try:
@@ -67,7 +76,7 @@ if phase == 'create':
         raise AssertionError('missing token operation accepted')
 olap = Database(url=url, mode='olap', token=token, timeout=10)
 for size, rows in rows_by_size.items():
-    assert olap.table('smoke_' + str(size)).query().collect() == rows
+    assert olap.table(models[size]).collect() == rows
 print(json.dumps({'phase': phase, 'distribution': 'nabedra',
                   'import': 'nabedra', 'package_version': version,
                   'python_version': sys.version.split()[0],

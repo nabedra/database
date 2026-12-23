@@ -16,7 +16,7 @@ cargo-fuzz = true
 [features]
 default = ["olap", "events"]
 cache = ["nabedra-database/cache", "dep:bytes"]
-olap = ["nabedra-database/olap", "dep:serde_json"]
+olap = ["nabedra-database/olap", "dep:nabedra-protocol", "dep:serde_json"]
 events = ["dep:nabedra-events", "dep:axum", "dep:tokio", "dep:tower"]
 libfuzzer = ["dep:libfuzzer-sys"]
 
@@ -24,6 +24,7 @@ libfuzzer = ["dep:libfuzzer-sys"]
 libfuzzer-sys = { version = "0.4", optional = true }
 nabedra-database = { path = "..", version = "=0.5.1", default-features = false, optional = true }
 nabedra-events = { path = "../events", version = "=0.5.1", optional = true }
+nabedra-protocol = { path = "../protocol", version = "=0.5.1", optional = true }
 
 # These are already in the product graph and provide the types used by the
 # production decoder APIs and by the in-process Events router.
@@ -96,8 +97,8 @@ bench = false
 required-features = ["libfuzzer", "olap"]
 
 [[bin]]
-name = "olap_predicate"
-path = "fuzz_targets/olap_predicate.rs"
+name = "olap_plan"
+path = "fuzz_targets/olap_plan.rs"
 test = false
 doc = false
 bench = false
@@ -106,6 +107,54 @@ required-features = ["libfuzzer", "olap"]
 [[bin]]
 name = "olap_catalog"
 path = "fuzz_targets/olap_catalog.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer", "olap"]
+
+[[bin]]
+name = "olap_csv"
+path = "fuzz_targets/olap_csv.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer", "olap"]
+
+[[bin]]
+name = "olap_gzip"
+path = "fuzz_targets/olap_gzip.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer", "olap"]
+
+[[bin]]
+name = "olap_json"
+path = "fuzz_targets/olap_json.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer", "olap"]
+
+[[bin]]
+name = "olap_parquet"
+path = "fuzz_targets/olap_parquet.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer", "olap"]
+
+[[bin]]
+name = "olap_snappy"
+path = "fuzz_targets/olap_snappy.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer", "olap"]
+
+[[bin]]
+name = "olap_zstd"
+path = "fuzz_targets/olap_zstd.rs"
 test = false
 doc = false
 bench = false

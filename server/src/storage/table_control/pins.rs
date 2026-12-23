@@ -4,7 +4,7 @@ use super::*;
 use crate::storage::listing::{data_prefix, validate_limit, validate_version_page};
 
 mod lease;
-pub(crate) use lease::{EXTEND_BELOW_MS, HeldPin, PinLease, READER_PIN_MS};
+pub(crate) use lease::{EXTEND_BELOW_MS, HeldPin, PinLeases, READER_PIN_MS};
 mod renewable;
 pub(crate) use renewable::{ProtectionEpoch, StreamProtectionOwner};
 
@@ -248,8 +248,26 @@ impl<B: ObjectStore> Storage<B> {
         let end = crate::node::queue_runtime::now_ms()
             .checked_add(READER_PIN_MS)
             .ok_or(StorageError::LimitExceeded)?;
-        self.admit_reader_pin(table, expected, pin_id, Some(end), None)
+        self.admit_reader_pin(table, expected, pin_id, Some(end), None, None)
             .await
+    }
+
+    /// Keeps the snapshot of a pin that is held now, for a reader that goes on after it is released.
+    pub(crate) async fn pin_stream_of(
+        &self,
+        held: &ReaderPin,
+        expected: CatalogFence,
+        hard_expires_at: u64,
+    ) -> Result<ReaderPin, StorageError> {
+        self.admit_reader_pin(
+            held.snapshot.descriptor.id,
+            expected,
+            nabedra_rt::ids::uuid_v4(),
+            Some(hard_expires_at),
+            None,
+            Some(held),
+        )
+        .await
     }
 
     pub(crate) async fn pin_table_stream(
@@ -259,7 +277,7 @@ impl<B: ObjectStore> Storage<B> {
         pin_id: Uuid,
         expires_at: u64,
     ) -> Result<ReaderPin, StorageError> {
-        self.admit_reader_pin(table, expected, pin_id, Some(expires_at), None)
+        self.admit_reader_pin(table, expected, pin_id, Some(expires_at), None, None)
             .await
     }
 
@@ -270,13 +288,18 @@ impl<B: ObjectStore> Storage<B> {
         pin_id: Uuid,
         expires_at: Option<u64>,
         renewable_version: Option<u32>,
+        held: Option<&ReaderPin>,
     ) -> Result<ReaderPin, StorageError> {
         if pin_id.is_nil() {
             return Err(StorageError::InvalidPath);
         }
         let key = ObjectKey::table_pin(table, pin_id);
         let closed = ObjectKey::table_pin_release(table, pin_id);
-        for _ in 0..CAS_ATTEMPTS {
+        let mut made: Option<ReaderPin> = None;
+        for attempt in 0..CAS_ATTEMPTS {
+            if attempt > 1 {
+                nabedra_rt::time::sleep(crate::storage::cas_retry_delay(attempt as u32 - 1)).await;
+            }
             let base = self.load_table_head(table).await?;
             // Read the release marker after capturing the ETag. Release also
             // advances the ETag if no active entry exists, fencing delayed PUTs.
@@ -292,25 +315,39 @@ impl<B: ObjectStore> Storage<B> {
                 }
                 return Ok(pin);
             }
-            if base.state() == TableHeadState::Retired {
-                return Err(StorageError::NotFound);
-            }
+            // The files of a held pin stay, also when the table is dropped.
+            let snapshot = match held {
+                Some(held) if base.head.pins.contains(&held.pin_id) => &held.snapshot,
+                Some(_) => return Err(StorageError::NotFound),
+                None if base.state() == TableHeadState::Retired => {
+                    return Err(StorageError::NotFound);
+                }
+                None => base.snapshot(),
+            };
             if base.fence() != expected {
                 return Err(StorageError::Conflict);
             }
             if base.head.pins.len() >= MAX_READER_PINS {
                 return Err(StorageError::LimitExceeded);
             }
-            let pin = ReaderPin {
-                format_version: CONTROL_FORMAT,
-                pin_id,
-                fence: expected,
-                snapshot: base.snapshot().clone(),
-                expires_at,
-                renewable_version,
+            // The record of a pin never changes, so when the table does before the pin is in its head,
+            // the reader gets the table as it was a moment ago. Its files stay for much longer.
+            let pin = match &made {
+                Some(pin) => pin.clone(),
+                None => {
+                    let pin = ReaderPin {
+                        format_version: CONTROL_FORMAT,
+                        pin_id,
+                        fence: expected,
+                        snapshot: snapshot.clone(),
+                        expires_at,
+                        renewable_version,
+                    };
+                    let bytes = bounded(&pin, MAX_CATALOG_BYTES)?;
+                    self.write_immutable(&key, bytes, MAX_CATALOG_BYTES).await?;
+                    made.insert(pin).clone()
+                }
             };
-            self.write_immutable(&key, bounded(&pin, MAX_CATALOG_BYTES)?, MAX_CATALOG_BYTES)
-                .await?;
             if expires_at.is_some_and(|end| crate::node::queue_runtime::now_ms() >= end) {
                 return Err(StorageError::Conflict);
             }

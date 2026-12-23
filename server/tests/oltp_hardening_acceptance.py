@@ -20,7 +20,7 @@ from oltp_direct_cluster import Rf3Cluster, WORKERS, operation, uid
 from oltp_runtime_acceptance import evidence, wait_until
 from oltp_transaction_acceptance import OPERATIONS, REQUESTS, Transactions, batch, passed, rows
 from oltp_terminal_copy_acceptance import wait_for
-from nabedra.validation import schema_to_wire
+from oltp_tables import create_table, open_table, plain, rows_of
 
 
 def not_run(scenario, clause, detail):
@@ -30,7 +30,7 @@ def not_run(scenario, clause, detail):
 
 
 def create(fixture, name):
-    return fixture.db.create_table(name, {'id': int, 'category': int, 'value': int}, key='id')
+    return create_table(fixture.db, name, {'id': int, 'category': int, 'value': int}, key='id')
 
 
 def point(table, verb, **payload):
@@ -154,7 +154,7 @@ def transition(state, body):
     payload = body['payload']
     verb = body['operation']
     if verb in ('table.insert', 'table.insert_many'):
-        inserts = [payload['row']] if verb == 'table.insert' else payload['rows']
+        inserts = [payload['row']] if verb == 'table.insert' else rows_of(payload['columns'], payload['values'])
         keys = {row['id'] for row in inserts}
         if len(keys) != len(inserts) or keys & state.keys():
             return state, (409, 'conflict', 'not_applied')
@@ -279,19 +279,19 @@ def o08(fixture):
     name = 'schema_race'
     creates = []
     for field in ('left', 'right'):
-        payload = dict(name=name, key='id', format='parquet', schema=schema_to_wire({'id': int, field: int}))
+        payload = dict(name=name, key='id', format='parquet', columns=[['id', 'int'], [field, 'int']])
         creates.append(operation('table.create', payload))
     creation = run_concurrently(fixture, list(zip(('api1', 'api2'), creates, strict=True)))
     winners, losers = [], []
     for _, _, body, (status, reply) in creation:
         if status == 200:
             winners.append(reply['data'])
-            assert reply['data']['schema'] == body['payload']['schema'], (body, reply)
+            assert reply['data']['columns'] == body['payload']['columns'], (body, reply)
         else:
             assert status == 409 and reply['error']['outcome'] == 'not_applied', (status, reply)
             losers.append(reply)
     assert len(winners) == len(losers) == 1, creation
-    assert str(fixture.db.table(name).id) == winners[0]['id']
+    assert str(open_table(fixture.db, name).id) == winners[0]['id']
     d11_drop(fixture.cluster, fixture.cluster.api_urls['api1'], fixture.cluster.auth['data_token'],
              fixture.cluster.ca, writer_count=2)
     passed('O08', 'schema-fences', 'Concurrent distinct schema creates left one descriptor. The RF3 drop race refused stale writes and reopened the name under a fresh, empty table identity.')
@@ -812,7 +812,7 @@ def wait_for_recovered_read(fixture, api, new_request, expected):
         last = status, reply
         assert reply['request_id'] == body['request_id'], (api, last)
         if status == 200:
-            assert reply['data'] == expected, (api, reply)
+            assert plain(reply['data']) == expected, (api, reply)
             return True
         assert (status, reply['error']['code']) in {
             (429, 'overloaded'), (503, 'storage_unavailable'), (503, 'outcome_unknown'),

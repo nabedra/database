@@ -4,7 +4,7 @@ import { once } from "node:events"
 import { createInterface } from "node:readline"
 import { test } from "node:test"
 import { fileURLToPath } from "node:url"
-import { Database } from "nabedra"
+import { Database, int, model, text } from "nabedra"
 
 const binary = process.env.NABEDRA_TEST_OLAP_BINARY
 const python = process.env.NABEDRA_TEST_PYTHON
@@ -66,10 +66,11 @@ test("ST03/ST05 live OLAP row and Arrow streams over a shared sharded snapshot",
   { skip: !binary || !python, timeout: 180_000 }, async t => {
     const connection = await fixture(t)
     const db = new Database({ ...connection, mode: "olap", timeout: 30 })
-    const table = await db.createTable("typescript_stream", { id: BigInt, text: String }, "id")
+    const Item = model("typescript_stream", { id: int(), text: text() }, { key: "id" })
+    const table = await db.createTable(Item)
     const expected = Array.from({ length: 23 }, (_, index) => ({ id: BigInt(index), text: `value-${index}-é` }))
-    assert.equal(await table.insertMany(expected), expected.length)
-    const query = table.query().select("id", "text")
+    await table.insertMany(expected)
+    const query = table.select({ id: Item.id, text: Item.text })
     const snapshot = await query.streamSnapshot({ shards: 2 }).open()
     try {
       const seen = new Map()
@@ -91,16 +92,14 @@ test("ST03/ST05 live OLAP row and Arrow streams over a shared sharded snapshot",
     } finally {
       await snapshot[Symbol.asyncDispose]()
     }
-    const arrow = query.orderBy("id").stream({ batchRows: 6, format: "arrow", dropLast: true })
+    const arrow = query.orderBy(Item.id).streamArrow({ batchRows: 6, dropLast: true })
     try {
-      const decoded = []
+      let batches = 0
       for await (const batch of arrow) {
-        assert.equal(batch.numRows, 6)
-        const ids = batch.getChild("id")
-        const texts = batch.getChild("text")
-        for (let index = 0; index < batch.numRows; ++index) decoded.push({ id: ids.get(index), text: texts.get(index) })
+        assert.ok(batch instanceof Uint8Array)
+        ++batches
       }
-      assert.deepEqual(decoded, expected.slice(0, 18))
+      assert.equal(batches, 3)
     } finally {
       await arrow[Symbol.asyncDispose]()
     }

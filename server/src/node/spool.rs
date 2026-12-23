@@ -87,15 +87,6 @@ impl Spool {
     }
 
     /// Keep a local process lock alive through every operation and owned file.
-    #[cfg(any(test, feature = "olap-join-preview"))]
-    pub(crate) fn new_locked(
-        parent: &Path,
-        limits: SpoolLimits,
-        owner: File,
-    ) -> Result<Self, SpoolError> {
-        Self::create(parent, limits, Some(owner))
-    }
-
     fn create(parent: &Path, limits: SpoolLimits, owner: Option<File>) -> Result<Self, SpoolError> {
         let path = parent.join(format!("nabedra-spool-{}", nabedra_rt::ids::uuid_v4()));
         fs::DirBuilder::new()

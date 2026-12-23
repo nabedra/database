@@ -208,7 +208,7 @@ fn constructed_candidates_enforce_paths_capacities_and_encoded_limits() {
         ("operation_slots", json!(0)),
         ("partition_slots", json!(257)),
         ("queue_size", json!(4097)),
-        ("partition_size", json!("83886081 B")),
+        ("partition_size", json!("167772161 B")),
         ("partition_size", json!("64")),
         ("listen", json!("a".repeat(257))),
     ] {
@@ -217,7 +217,7 @@ fn constructed_candidates_enforce_paths_capacities_and_encoded_limits() {
         assert!(decode(&v).is_err(), "{field}: {}", v[field]);
     }
     let mut at_limit = fixture();
-    at_limit["partition_size"] = json!("80 MiB");
+    at_limit["partition_size"] = json!("160 MiB");
     let at_limit = serde_json::to_vec(&at_limit).unwrap();
     assert_eq!(
         Template::decode(&at_limit).unwrap().encode().unwrap(),

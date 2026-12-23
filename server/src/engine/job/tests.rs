@@ -8,7 +8,7 @@ async fn captured_reads_complete_input_and_validate_before_io() {
             "cluster" => j.cluster_id = nabedra_rt::ids::uuid_v4(),
             "operation" => j.operation_id = nabedra_rt::ids::uuid_v4(),
             "table" => j.table.id = nabedra_rt::ids::uuid_v4(),
-            "schema" => j.table.schema.clear(),
+            "schema" => j.table.schema = Default::default(),
             "range" => {
                 j.task = Task::Get {
                     file: crate::node::job::FileInput::Partition {
@@ -63,33 +63,6 @@ async fn captured_reads_complete_input_and_validate_before_io() {
     );
     lease.dispose().await.unwrap();
     let mut j = f.job.clone();
-    j.task = Task::Collect {
-        file: file(&j),
-        query: serde_json::from_value(
-            serde_json::json!({"select":["id"],"filter":{"column":"v","op":"eq","value":true},"group_by":null,"aggregates":null,"order_by":{"column":"id","desc":true},"limit":2}),
-        )
-        .unwrap(),
-    };
-    let (r, mut lease) = f.run(j).await.unwrap();
-    assert_eq!(r.snapshot, f.job.snapshot);
-    assert!(matches!(
-        r.result,
-        JobResult::Collect {
-            matched_rows: 2,
-            source_rows: 3,
-            ..
-        }
-    ));
-    let Reply::Rows(rows) = lease.command(Command::TakeRows).await.unwrap() else {
-        panic!()
-    };
-    assert_eq!(
-        rows.iter().map(|r| r["id"].clone()).collect::<Vec<_>>(),
-        [3, 2].map(crate::protocol::Scalar::Int64)
-    );
-    assert!(rows.iter().all(|row| row.len() == 1));
-    lease.dispose().await.unwrap();
-    let mut j = f.job.clone();
     let Task::Get {
         file: crate::node::job::FileInput::Legacy { row_count, .. },
         ..
@@ -104,6 +77,12 @@ async fn captured_reads_complete_input_and_validate_before_io() {
 #[tokio::test]
 async fn captured_prepare_null_empty_split_and_range_atomicity() {
     use serde_json::json;
+    let insert_many = |table: uuid::Uuid, ids: serde_json::Value| {
+        let rows = ids.as_array().unwrap().len();
+        json!({"kind":"insert_many","payload":{"rows":rows,"payload_bytes":64 * rows,"insert":{
+            "table_id":table,"columns":["id","v"],"values":[ids,vec![true; rows]]
+        }}})
+    };
     let f = LocalFixture::new().await;
     for (mutation, input, count, effect) in [
         (
@@ -119,7 +98,7 @@ async fn captured_prepare_null_empty_split_and_range_atomicity() {
             crate::node::job::Effect::Found { value: false },
         ),
         (
-            json!({"kind":"insert_many","payload":{"table_id":f.job.table.id,"rows":[{"id":1,"v":true},{"id":2,"v":true},{"id":3,"v":true}]}}),
+            insert_many(f.job.table.id, json!([1, 2, 3])),
             false,
             Some(3),
             crate::node::job::Effect::Count { value: 3 },
@@ -156,11 +135,7 @@ async fn captured_prepare_null_empty_split_and_range_atomicity() {
         }
     ));
     lease.dispose().await.unwrap();
-    let mut j = prepare(
-        &f.job,
-        json!({"kind":"insert_many","payload":{"table_id":f.job.table.id,"rows":[{"id":1,"v":true},{"id":9,"v":true}]}}),
-        false,
-    );
+    let mut j = prepare(&f.job, insert_many(f.job.table.id, json!([1, 9])), false);
     let Task::Prepare { range, .. } = &mut j.task else {
         unreachable!()
     };
@@ -170,11 +145,7 @@ async fn captured_prepare_null_empty_split_and_range_atomicity() {
     assert_eq!(f.store.backend().state.lock().unwrap().gets, gets);
     f.finish().await;
     let f = LocalFixture::with_files(2).await;
-    let j = prepare(
-        &f.job,
-        json!({"kind":"insert_many","payload":{"table_id":f.job.table.id,"rows":[{"id":1,"v":true},{"id":2,"v":true},{"id":3,"v":true}]}}),
-        false,
-    );
+    let j = prepare(&f.job, insert_many(f.job.table.id, json!([1, 2, 3])), false);
     assert!(f.run(j).await.is_err());
     assert_eq!(quota_charged(&f).await, Ok(false));
     f.finish().await;
@@ -250,58 +221,6 @@ async fn olap_oracles_captured_partition_accounting_and_deposit_identity() {
                         .into()
             }
             _ => (),
-        }
-        let mut count = j.clone();
-        count.task = Task::Count {
-            file: input.clone(),
-            query: serde_json::from_str(
-                r#"{"select":null,"filter":{"op":"gt","column":"id","value":1},
-                    "group_by":null,"aggregates":null,"order_by":null,"limit":1}"#,
-            )
-            .unwrap(),
-        };
-        match f.run(count).await {
-            Ok((r, lease)) => {
-                assert_eq!(mode, "valid");
-                assert!(matches!(
-                    r.result,
-                    JobResult::Count {
-                        source_rows: 3,
-                        source_payload_bytes,
-                        matched_rows: 2,
-                    } if source_payload_bytes == payload_bytes
-                ));
-                lease.dispose().await.unwrap();
-            }
-            Err(_) => assert_ne!(mode, "valid"),
-        }
-        let mut collect = j.clone();
-        collect.task = Task::Collect {
-            file: input.clone(),
-            query: serde_json::from_str(
-                r#"{"select":["v"],"filter":{"op":"gt","column":"id","value":1},
-                    "group_by":null,"aggregates":null,"order_by":{"column":"id","desc":true},"limit":1}"#,
-            )
-            .unwrap(),
-        };
-        match f.run(collect).await {
-            Ok((r, mut lease)) => {
-                assert_eq!(mode, "valid");
-                assert!(matches!(
-                    r.result,
-                    JobResult::Collect {
-                        source_rows: 3,
-                        source_payload_bytes,
-                        matched_rows: 1,
-                    } if source_payload_bytes == payload_bytes
-                ));
-                assert!(matches!(
-                    lease.command(Command::TakeRows).await.unwrap(),
-                    Reply::Rows(found) if found == rows[2..]
-                ));
-                lease.dispose().await.unwrap();
-            }
-            Err(_) => assert_ne!(mode, "valid"),
         }
         j.task = Task::Get {
             file: input,

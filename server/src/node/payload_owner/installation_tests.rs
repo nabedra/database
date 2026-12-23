@@ -1464,7 +1464,7 @@ impl ReceiverProofs {
             "readiness" => format!(r#"{{"version":1,"challenge":"{}"}}"#, id(11)),
             "dependency_open" | "dependency_close" => format!(r#"{{"version":1,"permit_id":"{}"}}"#, id(10)),
             "drain" => format!(r#"{{"version":1,"drain_id":"{}"}}"#, id(11)),
-            "job" => serde_json::to_string(&json!({"version":1,"cluster_id":id(1),"operation_id":id(6),"job_id":id(8),"attempt_id":id(9),"request_digest":"a".repeat(64),"snapshot":{"catalog_revision":2,"catalog_commit_id":id(15),"catalog_etag":"token"},"ordinal":0,"table":{"id":id(16),"name":"items","schema":{"id":"int64"},"key":"id","format":"parquet"},"task":{"kind":"get","payload":{"file":{"kind":"legacy","payload":{"object":format!("tables/{}/{}.parquet",id(16),id(17)),"row_count":1}},"key":1}}})).unwrap(),
+            "job" => serde_json::to_string(&json!({"version":1,"cluster_id":id(1),"operation_id":id(6),"job_id":id(8),"attempt_id":id(9),"request_digest":"a".repeat(64),"snapshot":{"catalog_revision":2,"catalog_commit_id":id(15),"catalog_etag":"token"},"ordinal":0,"table":{"id":id(16),"name":"items","columns":[["id", "int"]],"key":"id","format":"parquet"},"task":{"kind":"get","payload":{"file":{"kind":"legacy","payload":{"object":format!("tables/{}/{}.parquet",id(16),id(17)),"row_count":1}},"key":1}}})).unwrap(),
             _ => unreachable!(),
         };
         let mut body = if scope == "job" {
@@ -4146,14 +4146,14 @@ async fn c06_f03_parallel_outbound_streams_retain_one_operation_and_transfer_sta
             lower: None,
             upper: None,
         },
-        mutation: super::super::job::RowMutation::InsertMany(crate::protocol::BatchPayload {
+        mutation: super::super::job::RowMutation::Delete(crate::protocol::KeyPayload {
             table_id: expected.table.id,
-            rows: Vec::new(),
+            key: crate::protocol::Key::Int64(1),
         }),
         target_bytes: 4096,
     };
     result.result = JobResult::Prepared {
-        effect: super::super::job::Effect::Count { value: 0 },
+        effect: super::super::job::Effect::Found { value: false },
         replacement_count: None,
     };
     let bytes = encode_result(&result, &expected).unwrap();

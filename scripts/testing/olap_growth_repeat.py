@@ -26,7 +26,6 @@ HTTP_COMPONENT = "server/src/storage/http.rs"
 ELECTION = "scripts/testing/realenv/test_olap_election.py"
 WIDE = {
     "alter_keeps_an_old_wide_shard_readable_and_rewritable",
-    "dr10_top_n_across_shards_above_the_old_table_row_limit",
     "sharded_capacity_exceeds_the_old_table_limits",
 }
 LANES = ("crates", "library", "integration", "wide", "sdk", "live-sdk", "http-store", "election")

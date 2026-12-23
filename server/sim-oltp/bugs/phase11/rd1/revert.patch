@@ -1,9 +1,9 @@
 diff --git a/server/src/oltp_runtime/direct/executor.rs b/server/src/oltp_runtime/direct/executor.rs
-index ff07d29b..b1aa4fe4 100644
+index 6ef5124..1315c6f 100644
 --- a/server/src/oltp_runtime/direct/executor.rs
 +++ b/server/src/oltp_runtime/direct/executor.rs
 @@ -564,11 +564,6 @@ impl DirectExecutor {
-         operation: &Operation,
+         operation: &mut Operation,
          deadline: Instant,
      ) -> Result<(Option<GroupSchema>, Arc<DirectTable>), DirectResponse> {
 -        if let Some(epochs) = self.known_epochs(handle)
@@ -14,7 +14,7 @@ index ff07d29b..b1aa4fe4 100644
          self.stats.epoch_read();
          let epochs = timed(
              perf_stage!("leader.mutation.epochs"),
-@@ -1276,14 +1271,8 @@ impl DirectExecutor {
+@@ -1287,14 +1282,8 @@ impl DirectExecutor {
              }
              Ok(None) => {}
          }

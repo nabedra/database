@@ -63,7 +63,7 @@ pub(crate) fn scalar_key(value: &Scalar) -> Key {
     match value {
         Scalar::Utf8(value) => Key::Utf8(value.clone()),
         Scalar::Int64(value) => Key::Int64(*value),
-        Scalar::Null | Scalar::Bool(_) | Scalar::Float64(_) => {
+        Scalar::Null | Scalar::Bool(_) | Scalar::Float64(_) | Scalar::Nested(_) => {
             unreachable!("schema validation restricts primary keys")
         }
     }

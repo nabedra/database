@@ -19,7 +19,9 @@ use crate::oltp::mvcc::{
 };
 use crate::oltp_replication::{
     authority::{
-        status::{RequestKind, StatusFault, StatusReply, TransactionInspection, VerifiedSettlement},
+        status::{
+            RequestKind, StatusFault, StatusReply, TransactionInspection, VerifiedSettlement,
+        },
         timestamp::IndexMetadataPin,
     },
     owned::serialized_digest,
@@ -57,7 +59,9 @@ impl WorkerRuntime {
         build_id: Uuid,
         attempt: u64,
     ) -> Result<(), ProtocolError> {
-        self.index_service(None).create(definition, build_id, attempt).await
+        self.index_service(None)
+            .create(definition, build_id, attempt)
+            .await
     }
     pub(crate) async fn resume_index(
         self: &Arc<Self>,
@@ -89,7 +93,14 @@ impl WorkerRuntime {
         let services = &self.services;
         let catalog = services.catalog.participant();
         let (job, digest) = ready_job(owner)?;
-        let (before, original) = self.index_commit(authority, txn, manifest, metadata_digest(job, digest, owner)?).await?;
+        let (before, original) = self
+            .index_commit(
+                authority,
+                txn,
+                manifest,
+                metadata_digest(job, digest, owner)?,
+            )
+            .await?;
         let TxnDecision::Commit { commit_ts } = original.decision else {
             return Err(unknown());
         };
@@ -99,19 +110,31 @@ impl WorkerRuntime {
             let proof = catalog.strong_index_attempt_closed(owner).await?;
             return check_ready_closure(&proof, txn, commit_ts, manifest);
         }
-        let (identity, observation) = self.index_metadata_observation(authority, owner, &original).await?;
+        let (identity, observation) = self
+            .index_metadata_observation(authority, owner, &original)
+            .await?;
         if !observation.released {
-            let binding = self.original_index_binding(owner, &before, &original, observation.pin).await?;
+            let binding = self
+                .original_index_binding(owner, &before, &original, observation.pin)
+                .await?;
             if before.created_authority != authority {
-                self.recover_index_publication(owner, binding, identity, observation.pin).await?;
+                self.recover_index_publication(owner, binding, identity, observation.pin)
+                    .await?;
                 return Ok(());
             }
-            if before.resolved_count == 0 && !catalog.lifecycle_guard(&binding).await?
-                .is_some_and(|guard| guard.mode() == GuardMode::Exclusive)
+            if before.resolved_count == 0
+                && !catalog
+                    .lifecycle_guard(&binding)
+                    .await?
+                    .is_some_and(|guard| guard.mode() == GuardMode::Exclusive)
             {
                 return Err(unknown());
             }
-            let decision = self.transactions.recover(authority, txn).await?.ok_or_else(unknown)?;
+            let decision = self
+                .transactions
+                .recover(authority, txn)
+                .await?
+                .ok_or_else(unknown)?;
             if decision.statement() != &original {
                 return Err(unknown());
             }
@@ -122,17 +145,31 @@ impl WorkerRuntime {
                 if guard.mode() != GuardMode::Exclusive {
                     return Err(unknown());
                 }
-                let released = catalog.release_lifecycle(authority, guard, settled.clone()).await?;
-                if !matches!(released.reply, ParticipantReply::Lifecycle(LifecycleReply::Released)) {
+                let released = catalog
+                    .release_lifecycle(authority, guard, settled.clone())
+                    .await?;
+                if !matches!(
+                    released.reply,
+                    ParticipantReply::Lifecycle(LifecycleReply::Released)
+                ) {
                     return Err(unknown());
                 }
             }
-            services.timestamps.release_index_metadata(authority, identity, observation.pin, settled).await?;
-            return services.timestamps.release_maintenance(authority, proof).await;
+            services
+                .timestamps
+                .release_index_metadata(authority, identity, observation.pin, settled)
+                .await?;
+            return services
+                .timestamps
+                .release_maintenance(authority, proof)
+                .await;
         }
         let proof = catalog.strong_index_attempt_closed(owner).await?;
         check_ready_closure(&proof, txn, commit_ts, manifest)?;
-        services.timestamps.release_maintenance(authority, proof).await
+        services
+            .timestamps
+            .release_maintenance(authority, proof)
+            .await
     }
 
     pub(super) async fn reconcile_index_declaration(
@@ -143,34 +180,63 @@ impl WorkerRuntime {
         definition: &IndexDefinition,
     ) -> Result<(), ProtocolError> {
         let (job, digest) = declaration_job(owner, definition)?;
-        let (before, original) = self.index_commit(authority, intent.txn, intent.manifest, metadata_digest(job, digest, owner)?).await?;
+        let (before, original) = self
+            .index_commit(
+                authority,
+                intent.txn,
+                intent.manifest,
+                metadata_digest(job, digest, owner)?,
+            )
+            .await?;
         if before.created_authority.run_id != authority.run_id {
             return Err(unknown());
         }
-        let (identity, observation) = self.index_metadata_observation(authority, owner, &original).await?;
+        let (identity, observation) = self
+            .index_metadata_observation(authority, owner, &original)
+            .await?;
         if observation.released {
             return Ok(());
         }
-        let binding = self.original_index_binding(owner, &before, &original, observation.pin).await?;
+        let binding = self
+            .original_index_binding(owner, &before, &original, observation.pin)
+            .await?;
         let catalog = self.services.catalog.participant();
         let guard = catalog.lifecycle_guard(&binding).await?;
-        if guard.as_ref().is_some_and(|guard| guard.mode() != GuardMode::Exclusive)
+        if guard
+            .as_ref()
+            .is_some_and(|guard| guard.mode() != GuardMode::Exclusive)
             || (before.resolved_count == 0 && guard.is_none())
         {
             return Err(unknown());
         }
-        let decision = self.transactions.recover(authority, intent.txn).await?.ok_or_else(unknown)?;
+        let decision = self
+            .transactions
+            .recover(authority, intent.txn)
+            .await?
+            .ok_or_else(unknown)?;
         if decision.statement() != &original {
             return Err(unknown());
         }
-        let settled = self.services.status.settled_proof(intent.txn, intent.manifest).await?;
+        let settled = self
+            .services
+            .status
+            .settled_proof(intent.txn, intent.manifest)
+            .await?;
         if let Some(guard) = guard {
-            let released = catalog.release_lifecycle(authority, guard, settled.clone()).await?;
-            if !matches!(released.reply, ParticipantReply::Lifecycle(LifecycleReply::Released)) {
+            let released = catalog
+                .release_lifecycle(authority, guard, settled.clone())
+                .await?;
+            if !matches!(
+                released.reply,
+                ParticipantReply::Lifecycle(LifecycleReply::Released)
+            ) {
                 return Err(unknown());
             }
         }
-        self.services.timestamps.release_index_metadata(authority, identity, observation.pin, settled).await
+        self.services
+            .timestamps
+            .release_index_metadata(authority, identity, observation.pin, settled)
+            .await
     }
 
     async fn index_commit(
@@ -181,13 +247,21 @@ impl WorkerRuntime {
         digest: Digest,
     ) -> Result<(TransactionInspection, DecisionStatement), ProtocolError> {
         self.index_authority(Some(authority)).await?;
-        let before = self.services.status.inspect_transaction(txn).await?.ok_or_else(unknown)?;
+        let before = self
+            .services
+            .status
+            .inspect_transaction(txn)
+            .await?
+            .ok_or_else(unknown)?;
         let original = before.decision.as_ref().ok_or_else(unknown)?;
         if before.current_authority != authority
             || (before.created_authority.run_id == authority.run_id
                 && before.created_authority.owner_term > authority.owner_term)
-            || txn.attempt != 1 || original.txn != txn || original.manifest != manifest
-            || original.manifest.participant_count != 1 || original.request.digest != digest
+            || txn.attempt != 1
+            || original.txn != txn
+            || original.manifest != manifest
+            || original.manifest.participant_count != 1
+            || original.request.digest != digest
             || !matches!(original.decision, TxnDecision::Commit { .. })
         {
             return Err(unknown());
@@ -204,18 +278,31 @@ impl WorkerRuntime {
     ) -> Result<(PinIdentity, IndexMetadataPin), ProtocolError> {
         let services = &self.services;
         let txn = original.txn;
-        let reservation = match services.status.lookup_identity(txn.request_id, Some(original.request.digest)).await? {
-            Some(IdentityLookup::Terminal(TerminalIdentity::Committed { reservation, decision, .. }))
-                if &decision == original => reservation,
+        let reservation = match services
+            .status
+            .lookup_identity(txn.request_id, Some(original.request.digest))
+            .await?
+        {
+            Some(IdentityLookup::Terminal(TerminalIdentity::Committed {
+                reservation,
+                decision,
+                ..
+            })) if &decision == original => reservation,
             _ => return Err(unknown()),
         };
-        let observation = services.timestamps.index_metadata_pin(authority, owner, txn, reservation, original.request).await?;
-        Ok((PinIdentity {
-            run_id: reservation.original_run,
-            request_id: reservation.request_id,
-            digest: reservation.digest,
-            nonce: reservation.reservation_id,
-        }, observation))
+        let observation = services
+            .timestamps
+            .index_metadata_pin(authority, owner, txn, reservation, original.request)
+            .await?;
+        Ok((
+            PinIdentity {
+                run_id: reservation.original_run,
+                request_id: reservation.request_id,
+                digest: reservation.digest,
+                nonce: reservation.reservation_id,
+            },
+            observation,
+        ))
     }
 
     async fn original_index_binding(
@@ -225,9 +312,14 @@ impl WorkerRuntime {
         original: &DecisionStatement,
         pin: StoragePin,
     ) -> Result<LifecycleBinding, ProtocolError> {
-        let catalog = self.services.catalog.snapshot(pin.read_ts, before.created_authority)?;
-        self.planner.index_publication_binding(&catalog, original.txn, original.request, owner.table_id)
-            .await.map_err(|_| unknown())
+        let catalog = self
+            .services
+            .catalog
+            .snapshot(pin.read_ts, before.created_authority)?;
+        self.planner
+            .index_publication_binding(&catalog, original.txn, original.request, owner.table_id)
+            .await
+            .map_err(|_| unknown())
     }
 
     /// Finish a Ready publication whose original owner stopped after COMMIT.
@@ -356,14 +448,24 @@ impl IndexBackend for RuntimeIndexes {
                 .reply
             {
                 StatusReply::Identity(IdentityLookup::Reserved(reservation))
-                    if reservation.request_id == id && reservation.digest == digest
-                        && reservation.original_run == authority.run_id => reservation,
-                StatusReply::Identity(IdentityLookup::Terminal(TerminalIdentity::Failed { outcome, .. })) => {
+                    if reservation.request_id == id
+                        && reservation.digest == digest
+                        && reservation.original_run == authority.run_id =>
+                {
+                    reservation
+                }
+                StatusReply::Identity(IdentityLookup::Terminal(TerminalIdentity::Failed {
+                    outcome,
+                    ..
+                })) => {
                     return Err(outcome.result().err().unwrap_or_else(unknown));
                 }
                 StatusReply::Rejected(StatusFault::DigestConflict) => {
-                    return Err(ProtocolError::new(ErrorCode::Conflict,
-                        "index declaration UUID already binds different parameters", Outcome::NotApplied));
+                    return Err(ProtocolError::new(
+                        ErrorCode::Conflict,
+                        "index declaration UUID already binds different parameters",
+                        Outcome::NotApplied,
+                    ));
                 }
                 _ => return Err(unknown()),
             };
@@ -423,7 +525,11 @@ impl IndexBackend for RuntimeIndexes {
                 .bind_snapshot_context(current.ready.view, identity.clone(), storage_pin, request)
                 .await?;
             #[cfg(test)]
-            super::super::recovery_tests::index_faults::observe_attempt(txn, &identity, storage_pin);
+            super::super::recovery_tests::index_faults::observe_attempt(
+                txn,
+                &identity,
+                storage_pin,
+            );
             Ok(IndexAttempt {
                 pin,
                 txn,
@@ -596,7 +702,9 @@ impl IndexBackend for RuntimeIndexes {
                         _ => nabedra_rt::time::sleep(Duration::from_millis(10)).await,
                     }
                 }
-            }).await.map_err(|_| unknown())?
+            })
+            .await
+            .map_err(|_| unknown())?
         })
     }
     fn close_source(
@@ -670,14 +778,21 @@ impl IndexBackend for RuntimeIndexes {
                 let released = catalog
                     .release_lifecycle(authority, guard, settled.clone())
                     .await?;
-                if !matches!(released.reply, ParticipantReply::Lifecycle(LifecycleReply::Released)) {
+                if !matches!(
+                    released.reply,
+                    ParticipantReply::Lifecycle(LifecycleReply::Released)
+                ) {
                     return Err(unknown());
                 }
             }
             if let Some(binding) = pending {
                 let cancelled = catalog
-                    .cancel_pending_lifecycle(authority, binding, settled.clone()).await?;
-                if !matches!(cancelled.reply, ParticipantReply::Lifecycle(LifecycleReply::Released)) {
+                    .cancel_pending_lifecycle(authority, binding, settled.clone())
+                    .await?;
+                if !matches!(
+                    cancelled.reply,
+                    ParticipantReply::Lifecycle(LifecycleReply::Released)
+                ) {
                     return Err(unknown());
                 }
             }
@@ -690,7 +805,11 @@ impl IndexBackend for RuntimeIndexes {
     }
 }
 
-fn metadata_digest(job: Uuid, digest: Digest, owner: MaintenanceOwnerRef) -> Result<Digest, ProtocolError> {
+fn metadata_digest(
+    job: Uuid,
+    digest: Digest,
+    owner: MaintenanceOwnerRef,
+) -> Result<Digest, ProtocolError> {
     serialized_digest(&(b"index-metadata/v1", job, digest, owner))
 }
 
@@ -701,8 +820,10 @@ fn check_ready_closure(
     manifest: ManifestRef,
 ) -> Result<(), ProtocolError> {
     let closure = proof.archive_evidence();
-    if closure.statement.kind != IndexClosedKind::Ready || closure.txn != txn
-        || closure.manifest != manifest || closure.commit_ts != commit_ts
+    if closure.statement.kind != IndexClosedKind::Ready
+        || closure.txn != txn
+        || closure.manifest != manifest
+        || closure.commit_ts != commit_ts
     {
         return Err(unknown());
     }
@@ -839,7 +960,10 @@ mod lifecycle_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{ColumnType, Query, Row, Scalar, TableDescriptor};
+    use crate::{
+        oltp_runtime::test_wire::{plan, rows as answered},
+        protocol::{ColumnType, Row, Scalar, TableDescriptor},
+    };
     use axum::{
         body::{Body, to_bytes},
         http::Request,
@@ -872,48 +996,91 @@ mod tests {
         );
         value["data"].clone()
     }
+    /// A question about the items, as a plan and as a plain filter and sort of the rows.
+    #[derive(Clone)]
+    pub(super) struct Question {
+        pub(super) condition: Value,
+        pub(super) matches: fn(&Row) -> bool,
+        /// By price, from the largest.
+        pub(super) by_price: bool,
+        pub(super) select: Option<&'static [&'static str]>,
+        pub(super) limit: Option<usize>,
+    }
+    const COLUMNS: [&str; 4] = ["id", "category", "price", "name"];
+    pub(super) fn price(row: &Row) -> f64 {
+        match row["price"] {
+            Scalar::Float64(price) => price,
+            _ => panic!("a price is a float"),
+        }
+    }
+    impl Question {
+        pub(super) fn plan(&self, table: Uuid) -> Value {
+            let mut steps = Vec::new();
+            if !self.condition.is_null() {
+                steps.push(json!({"do":"where","all":[self.condition]}));
+            }
+            if self.by_price {
+                steps.push(json!({"do":"sort","by":[["desc",["col",2]]]}));
+            }
+            if let Some(limit) = self.limit {
+                steps.push(json!({"do":"limit","rows":limit}));
+            }
+            if let Some(select) = self.select {
+                let columns: Vec<Value> = select
+                    .iter()
+                    .map(|name| {
+                        let at = COLUMNS.iter().position(|column| column == name).unwrap();
+                        json!([name, ["col", at]])
+                    })
+                    .collect();
+                steps.push(json!({"do":"select","columns":columns}));
+            }
+            plan(table, json!(steps))
+        }
+        fn answer(&self, rows: &[Row]) -> Vec<Row> {
+            let mut rows: Vec<Row> = rows.iter().filter(|r| (self.matches)(r)).cloned().collect();
+            let key = |row: &Row| match row["id"] {
+                Scalar::Int64(id) => id,
+                _ => panic!("a key is an int"),
+            };
+            rows.sort_by_key(key);
+            if self.by_price {
+                rows.sort_by(|a, b| price(b).partial_cmp(&price(a)).unwrap());
+            }
+            rows.truncate(self.limit.unwrap_or(usize::MAX));
+            if let Some(select) = self.select {
+                for row in &mut rows {
+                    row.retain(|name, _| select.contains(&name.as_str()));
+                }
+            }
+            rows
+        }
+    }
     pub(super) async fn check(
         app: &axum::Router,
         table: &TableDescriptor,
         rows: &[Row],
-        query: Query,
+        question: &Question,
     ) {
-        let actual = call(
-            app,
-            "query.collect",
-            json!({"table_id":table.id,"query":query}),
-        )
-        .await;
-        let mut expected: Vec<Row> = rows
-            .iter()
-            .filter(|r| crate::query_semantics::matches_filter(&query, r))
-            .cloned()
-            .collect();
-        expected.sort_by(|a, b| crate::query_semantics::compare_rows(table, &query, a, b));
-        let count = expected.len() as u64;
-        expected.truncate(query.limit_u64().unwrap_or(u64::MAX).min(usize::MAX as u64) as usize);
-        if let Some(select) = &query.select {
-            for row in &mut expected {
-                row.retain(|key, _| select.contains(key));
-            }
-        }
+        let plan = question.plan(table.id);
+        let expected = question.answer(rows);
         assert_eq!(
-            actual,
-            serde_json::to_value(expected).unwrap(),
-            "query {query:?}"
+            call(app, "query.count", plan.clone()).await,
+            json!(expected.len()),
+            "{plan}"
         );
         assert_eq!(
-            call(
-                app,
-                "query.count",
-                json!({"table_id":table.id,"query":query})
-            )
-            .await,
-            json!(count.min(query.limit_u64().unwrap_or(u64::MAX)))
+            answered(&call(app, "query.collect", plan.clone()).await),
+            json!(expected),
+            "{plan}"
         );
     }
     async fn reject_mixed_predicate(app: &axum::Router, table: Uuid) {
-        let body = serde_json::json!({"request_id":nabedra_rt::ids::uuid_v4(),"operation":"query.collect","payload":{"table_id":table,"query":{"select":null,"filter":{"column":"price","op":"gt","value":i64::MAX},"group_by":null,"aggregates":null,"order_by":null,"limit":null}}});
+        let payload = plan(
+            table,
+            json!([{"do":"where","all":[["gt",["col",2],["text","1"]]]}]),
+        );
+        let body = json!({"request_id":nabedra_rt::ids::uuid_v4(),"operation":"query.collect","payload":payload});
         let response = app
             .clone()
             .oneshot(
@@ -931,6 +1098,8 @@ mod tests {
             .unwrap();
         let error: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(error["error"]["code"], "validation_error");
+        let message = error["error"]["message"].as_str().unwrap();
+        assert!(message.contains("price"), "{message}");
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn runtime_online_index_public_query_oracle() {
@@ -938,7 +1107,7 @@ mod tests {
             let path=std::env::temp_dir().join(format!("nabedra-index-runtime-{}",nabedra_rt::ids::uuid_v4()));
             let runtime=WorkerRuntime::open(&path,"index-test","index-test",ExecutionConfig{max_pending_requests:32,max_queue_bytes_per_replica:8<<20,max_retained_result_bytes_per_worker:8<<20,..Default::default()},WorkerResources{max_threads:2,memory_limit_bytes:2<<30,..Default::default()}).await.unwrap();
             let app=runtime.application("index-test".into()).unwrap();
-            let descriptor=call(&app,"table.create",json!({"name":"items","schema":{"id":"int64","category":"int64","price":"float64","name":"utf8"},"key":"id","format":"parquet"})).await;
+            let descriptor=call(&app,"table.create",json!({"name":"items","columns":[["id","int"],["category","int"],["price","float"],["name","text"]],"key":"id","format":"parquet"})).await;
             let table:TableDescriptor=serde_json::from_value(descriptor).unwrap();
             assert_eq!(table.schema["price"],ColumnType::Float64);
             let mut rows=Vec::new();
@@ -947,27 +1116,28 @@ mod tests {
                 let row=Row::from([("id".into(),Scalar::Int64(id)),("category".into(),Scalar::Int64((i%2) as i64)),("price".into(),Scalar::Float64(price)),("name".into(),Scalar::Utf8(format!("row-{i}\0suffix")))]);
                 call(&app,"table.insert",json!({"table_id":table.id,"row":row})).await;rows.push(row);
             }
-            let queries:Vec<Query>=vec![
-                json!({"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":null}),
-                json!({"select":["id","name"],"filter":{"column":"category","op":"eq","value":1},"group_by":null,"aggregates":null,"order_by":{"column":"price","desc":true},"limit":4}),
-                json!({"select":["id","price"],"filter":{"op":"or","args":[{"column":"price","op":"eq","value":0.0},{"op":"not","arg":{"column":"category","op":"eq","value":0}}]},"group_by":null,"aggregates":null,"order_by":{"column":"price","desc":true},"limit":7}),
-                json!({"select":null,"filter":{"column":"price","op":"gt","value":2f64.powi(63)-1024.0},"group_by":null,"aggregates":null,"order_by":null,"limit":null}),
-                json!({"select":["id"],"filter":{"column":"price","op":"eq","value":-0.0},"group_by":null,"aggregates":null,"order_by":null,"limit":2}),
-                json!({"select":null,"filter":{"column":"category","op":"eq","value":999},"group_by":null,"aggregates":null,"order_by":null,"limit":null}),
-                json!({"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":{"column":"price","desc":true},"limit":0}),
-            ].into_iter().map(|q|serde_json::from_value(q).unwrap()).collect();
-            for query in &queries {check(&app,&table,&rows,query.clone()).await;}
+            let all=Question{condition:Value::Null,matches:|_|true,by_price:false,select:None,limit:None};
+            let queries=[
+                all.clone(),
+                Question{condition:json!(["eq",["col",1],["int","1"]]),matches:|r|r["category"]==Scalar::Int64(1),by_price:true,select:Some(&["id","name"]),limit:Some(4)},
+                Question{condition:json!(["or",["eq",["col",2],["float",0.0]],["not",["eq",["col",1],["int","0"]]]]),matches:|r|price(r)==0.0||r["category"]!=Scalar::Int64(0),by_price:true,select:Some(&["id","price"]),limit:Some(7)},
+                Question{condition:json!(["gt",["col",2],["float",2f64.powi(63)-1024.0]]),matches:|r|price(r)>2f64.powi(63)-1024.0,..all.clone()},
+                Question{condition:json!(["eq",["col",2],["float",-0.0]]),matches:|r|price(r)==0.0,select:Some(&["id"]),limit:Some(2),..all.clone()},
+                Question{condition:json!(["eq",["col",1],["int","999"]]),matches:|_|false,..all.clone()},
+                Question{by_price:true,limit:Some(0),..all},
+            ];
+            for query in &queries {check(&app,&table,&rows,query).await;}
             reject_mixed_predicate(&app,table.id).await;
             runtime.create_index(IndexDefinition{index_id:nabedra_rt::ids::uuid_v4(),table_id:table.id,name:Text::try_from("category_price").unwrap(),columns:Page::new(vec![Text::try_from("category").unwrap(),Text::try_from("price").unwrap()]).unwrap(),covering:Page::new(vec![Text::try_from("name").unwrap()]).unwrap()},nabedra_rt::ids::uuid_v4(),1).await.unwrap();
-            for query in &queries {check(&app,&table,&rows,query.clone()).await;}
+            for query in &queries {check(&app,&table,&rows,query).await;}
             reject_mixed_predicate(&app,table.id).await;
-            let explanation=call(&app,"query.explain",json!({"table_id":table.id,"query":queries[1]})).await;
+            let explanation=call(&app,"query.explain",queries[1].plan(table.id)).await;
             assert!(explanation.as_str().unwrap().contains("secondary category_price"));
             assert!(explanation.as_str().unwrap().contains("covering true"));
             call(&app,"table.update",json!({"table_id":table.id,"key":1,"values":{"category":1,"price":0.0,"name":"changed"}})).await;
             let row=rows.iter_mut().find(|r|r["id"]==Scalar::Int64(1)).unwrap();row.insert("category".into(),Scalar::Int64(1));row.insert("price".into(),Scalar::Float64(0.0));row.insert("name".into(),Scalar::Utf8("changed".into()));
             call(&app,"table.delete",json!({"table_id":table.id,"key":-2})).await;rows.retain(|r|r["id"]!=Scalar::Int64(-2));
-            for query in queries {check(&app,&table,&rows,query).await;}
+            for query in &queries {check(&app,&table,&rows,query).await;}
             runtime.drain().await.unwrap();drop(app);drop(runtime);std::fs::remove_dir_all(path).unwrap();
         }).await.expect("online index runtime watchdog");
     }

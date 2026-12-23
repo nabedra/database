@@ -1,4 +1,4 @@
-use crate::{PoolIdentity, types::WorkerIdentity};
+use crate::{POOL_FORMAT_VERSION, PoolIdentity, types::WorkerIdentity};
 use nabedra_protocol::protocol::{ErrorCode, Outcome, ProtocolError};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -71,10 +71,12 @@ impl PoolMountExpectation {
     }
 
     pub fn refuse_legacy_format(&self) -> Result<(), ProtocolError> {
-        if self.identity.engine == "oltp" && self.identity.pool_format_version == 1 {
+        if self.identity.engine == "oltp" && self.identity.pool_format_version < POOL_FORMAT_VERSION
+        {
             return Err(unsupported_pool_format(&format!(
-                "{}: pool_format_version 1",
-                self.mount_path.display()
+                "{}: pool_format_version {}",
+                self.mount_path.display(),
+                self.identity.pool_format_version
             )));
         }
         Ok(())
@@ -142,7 +144,7 @@ pub fn unsupported_pool_format(found: &str) -> ProtocolError {
     ProtocolError::new(
         ErrorCode::StorageUnavailable,
         format!(
-            "unsupported store format: {found}. For RocksDB-era OLTP pools, use the archive export and restore procedure in docs/oltp-rocksdb-upgrade.md"
+            "unsupported store format: {found}. Another version of the database wrote it, and this one can't read it. Make a new database and load the rows again"
         ),
         Outcome::NotApplied,
     )

@@ -1,7 +1,7 @@
 use super::*;
 use super::{index::IndexChoice, query_metrics::AccessKind};
 use crate::oltp::mvcc::{
-    catalog::decode_canonical,
+    catalog::{decode_canonical, primary},
     store::scan::{ScanDomain, ScanPage, ScanRequest},
 };
 use crate::{
@@ -9,24 +9,29 @@ use crate::{
         pool::{ByteClass, ScratchLease},
         read_attempt::ScheduledReadError,
     },
-    protocol::Query,
+    protocol::{PlanPayload, Scalar},
     query_semantics,
 };
-use nabedra_oltp_types::{authority::ReadScope, owned::OwnedCommand};
-use serde::{
-    Serialize,
-    ser::{SerializeMap, SerializeSeq},
-};
+use nabedra_oltp_types::{authority::ReadScope, owned::OwnedCommand, types::ReadTs};
+use nabedra_protocol::plan_query::{Part, Place};
+use serde::{Serialize, ser::SerializeSeq};
 use std::{
     cmp::Ordering,
     collections::{BTreeSet, BinaryHeap},
 };
+mod answer;
+pub(super) mod lower;
 mod routing;
 pub(super) mod schedule;
+use answer::{Answer, header_bytes, row_bytes};
+use lower::{RowQuery, TailStep, compare_by, lower};
 use routing::{
     PrimaryConstraint, PrimaryRange, RoutingCursor, checked_scope_increment, validate_route,
 };
 use schedule::QueryExecution;
+
+/// What a response holds besides its data.
+const BODY_BYTES: usize = protocol::MAX_BODY_BYTES - 128;
 
 enum QueryAccess {
     Empty,
@@ -36,7 +41,7 @@ enum QueryAccess {
     },
     Scan {
         bounds: PrimaryRange,
-        index: Option<IndexChoice>,
+        index: Option<Arc<IndexChoice>>,
     },
 }
 
@@ -55,16 +60,15 @@ impl QueryAccess {
     }
 }
 
-fn result_cap(query: &Query) -> usize {
-    query
-        .limit_u64()
-        .unwrap_or(u64::MAX)
-        .min((protocol::MAX_RESULT_ROWS + 1) as u64) as usize
-}
 struct OrderingContext {
     table: OwnedRecord<TableRecord>,
-    query: Arc<Query>,
+    query: Arc<RowQuery>,
     _owner: Arc<ScratchLease>,
+}
+impl OrderingContext {
+    fn key<'a>(&self, row: &'a Row) -> &'a Scalar {
+        &row[&self.table.descriptor.key]
+    }
 }
 enum RowView {
     Base(OwnedRecord<Row>),
@@ -81,6 +85,8 @@ impl std::ops::Deref for RowView {
 }
 struct Item {
     row: RowView,
+    /// Its values in the answer, encoded.
+    bytes: usize,
     order: Arc<OrderingContext>,
 }
 impl PartialEq for Item {
@@ -96,24 +102,117 @@ impl PartialOrd for Item {
 }
 impl Ord for Item {
     fn cmp(&self, o: &Self) -> Ordering {
-        query_semantics::compare_rows(
-            &self.order.table.descriptor,
-            &self.order.query,
-            &self.row,
-            &o.row,
-        )
+        compare_by(&self.order.query.order, &self.row, &o.row).then_with(|| {
+            query_semantics::compare(self.order.key(&self.row), self.order.key(&o.row))
+        })
     }
 }
-struct State {
+/// The last row that was already given or skipped.
+struct After {
+    key: Scalar,
+    /// None when the key alone is the order.
+    row: Option<RowView>,
+}
+/// One walk over the rows of a query, which keeps the first ones in its order.
+struct Pass {
     heap: BinaryHeap<Item>,
-    matched: u64,
+    /// Encoded bytes of the rows in the heap, and how many can be there.
+    bytes: usize,
+    budget: usize,
     cap: usize,
+    /// No row from this one on can be kept, because one before it didn't fit.
+    cut: Option<Item>,
+    /// The result goes on after `cap` rows, so whether there is another row matters.
+    goes_on: bool,
+    after: Option<Arc<After>>,
+    matched: u64,
+    /// In a count, the rows after which more change nothing.
+    enough: Option<u64>,
     count: bool,
     cover: Option<Arc<BTreeSet<String>>>,
-    access: AccessKind,
     visited_shards: u64,
     order: Arc<OrderingContext>,
     _container: Arc<ScratchLease>,
+}
+impl Pass {
+    fn accept(&mut self, row: RowView) -> Result<(), ProtocolError> {
+        let table = &self.order.table.descriptor;
+        if let Some(fields) = &self.cover {
+            if fields
+                .iter()
+                .any(|field| !row.contains_key(field) && !table.is_nullable(field))
+            {
+                return Err(failure(
+                    ErrorCode::StorageUnavailable,
+                    "incomplete covering index",
+                ));
+            }
+            for (column, value) in row.iter() {
+                let ty = table.schema.get(column).ok_or_else(not_found)?;
+                if !matches!(value, Scalar::Null) || !table.is_nullable(column) {
+                    protocol::validate_scalar(value, ty)?;
+                }
+            }
+        } else {
+            protocol::validate_row(&row, table, protocol::RowMode::Complete)?;
+        }
+        let query = &self.order.query;
+        if query
+            .filter
+            .as_ref()
+            .is_some_and(|filter| !filter.matches(&row))
+        {
+            return Ok(());
+        }
+        if let Some(after) = &self.after {
+            let order = after
+                .row
+                .as_ref()
+                .map_or(Ordering::Equal, |last| compare_by(&query.order, &row, last))
+                .then_with(|| query_semantics::compare(self.order.key(&row), &after.key));
+            if order != Ordering::Greater {
+                return Ok(());
+            }
+        }
+        self.matched = self
+            .matched
+            .checked_add(1)
+            .ok_or_else(|| failure(ErrorCode::LimitExceeded, "count exceeds u64 representation"))?;
+        if self.count {
+            return Ok(());
+        }
+        let item = Item {
+            bytes: row_bytes(&query.output, &row),
+            row,
+            order: self.order.clone(),
+        };
+        if self.cut.as_ref().is_some_and(|cut| item >= *cut) {
+            return Ok(());
+        }
+        self.bytes = self.bytes.saturating_add(item.bytes);
+        self.heap.push(item);
+        while self.heap.len() > self.cap || (self.bytes > self.budget && self.heap.len() > 1) {
+            let worst = self.heap.pop().expect("a heap over its size");
+            self.bytes = self.bytes.saturating_sub(worst.bytes);
+            self.cut = Some(worst);
+        }
+        Ok(())
+    }
+
+    fn counted(&self) -> bool {
+        self.count && self.enough.is_some_and(|enough| self.matched >= enough)
+    }
+
+    /// When rows come by key: no row after this key can change what the pass keeps.
+    fn last_key(&self) -> Option<&Scalar> {
+        match &self.cut {
+            Some(cut) => Some(self.order.key(&cut.row)),
+            None if !self.goes_on && self.heap.len() == self.cap => {
+                self.heap.peek().map(|worst| self.order.key(&worst.row))
+            }
+            None => None,
+        }
+    }
 }
 struct Cursor {
     key: MvccKey,
@@ -125,17 +224,30 @@ enum ScanShard {
     Continue(Arc<ParticipantHandle>, Cursor),
 }
 struct ScanInputs {
+    /// The moment the rows are read at.
     pin: PinnedCatalog,
+    /// The moment the request holds. A later part of a result reads an earlier one.
+    held: ReadTs,
     table_id: Uuid,
     binding: RequestBinding,
-    choice: Option<IndexChoice>,
+    choice: Option<Arc<IndexChoice>>,
     bounds: PrimaryRange,
+    /// Every shard gives its rows by key.
+    by_key: bool,
     execution: Arc<QueryExecution>,
 }
 struct ScannedPage {
     first: bool,
     participant: Arc<ParticipantHandle>,
     response: OwnedCommand<ScanPage>,
+}
+/// What the scan of a shard does after one of its pages.
+enum Onward {
+    Next(Cursor),
+    ShardDone,
+    /// Nor can a shard with later keys add anything.
+    RowsDone,
+    CountDone,
 }
 
 fn bound_label<T>(bound: &Option<(T, bool)>) -> &'static str {
@@ -146,26 +258,60 @@ fn bound_label<T>(bound: &Option<(T, bool)>) -> &'static str {
     }
 }
 
+fn not_a_next() -> ProtocolError {
+    failure(
+        ErrorCode::ValidationError,
+        "\"next\" is the text of the answer before it, and this isn't one",
+    )
+}
+
+/// A read of one table: at which moment, for which request, and how.
+pub(super) struct Reading {
+    pub(super) pin: PinnedCatalog,
+    pub(super) held: ReadTs,
+    pub(super) table: OwnedRecord<TableRecord>,
+    pub(super) binding: RequestBinding,
+}
+
 impl NativePlanner {
+    /// The moment a query reads: the one of its request, or that of the parts before it.
+    pub(super) fn query_pin(
+        pin: &PinnedCatalog,
+        query: &PlanPayload,
+    ) -> Result<PinnedCatalog, ProtocolError> {
+        let mut pin = pin.clone();
+        if let Some(part) = &query.part {
+            let read_ts = ReadTs::new(part.read_ts).map_err(|_| not_a_next())?;
+            if read_ts > pin.read_ts {
+                return Err(not_a_next());
+            }
+            pin.read_ts = read_ts;
+        }
+        Ok(pin)
+    }
+
+    async fn lowered(
+        &self,
+        table: &OwnedRecord<TableRecord>,
+        query: &PlanPayload,
+        owner: &Arc<ScratchLease>,
+    ) -> Result<Arc<RowQuery>, ProtocolError> {
+        let (plan, table) = (query.plan.clone(), table.clone());
+        self.cpu(owner.clone(), move || {
+            lower(plan.plan(), &table.descriptor).map(Arc::new)
+        })
+        .await
+    }
+
     async fn query_access(
         &self,
         pin: &PinnedCatalog,
         table: OwnedRecord<TableRecord>,
-        query: Arc<Query>,
+        query: Arc<RowQuery>,
         count: bool,
         owner: Arc<ScratchLease>,
     ) -> Result<QueryAccess, PlanError> {
-        let schema = table.clone();
-        let input = query.clone();
-        let constraint = self
-            .cpu(owner.clone(), move || {
-                Ok(PrimaryConstraint::from_query(
-                    &input,
-                    &schema.descriptor.key,
-                ))
-            })
-            .await?;
-        match constraint {
+        match PrimaryConstraint::of(&query, &table.descriptor.key) {
             PrimaryConstraint::Empty => Ok(QueryAccess::Empty),
             PrimaryConstraint::Point(key) => {
                 match self.catalog.route(pin, table.descriptor.id, &key).await? {
@@ -184,7 +330,8 @@ impl NativePlanner {
             PrimaryConstraint::Range(bounds) => {
                 let index = self
                     .choose_index(pin, table, query, count, bounds.bounded(), owner)
-                    .await?;
+                    .await?
+                    .map(Arc::new);
                 Ok(QueryAccess::Scan { bounds, index })
             }
         }
@@ -192,12 +339,12 @@ impl NativePlanner {
 
     pub(super) async fn explain(
         &self,
-        pin: &PinnedCatalog,
-        table: OwnedRecord<TableRecord>,
-        query: Query,
+        reading: Reading,
+        query: PlanPayload,
         owner: Arc<ScratchLease>,
     ) -> Result<ChargedBytes, PlanError> {
-        let query = Arc::new(query);
+        let Reading { pin, table, .. } = &reading;
+        let query = self.lowered(table, &query, &owner).await?;
         let access = self
             .query_access(pin, table.clone(), query.clone(), false, owner.clone())
             .await?;
@@ -206,7 +353,7 @@ impl NativePlanner {
         let mut last = None;
         let mut pages = 0;
         if let QueryAccess::Scan { bounds, .. } = &access {
-            let mut routes = RoutingCursor::open(&self.catalog, &table, pin, bounds).await?;
+            let mut routes = RoutingCursor::open(&self.catalog, table, pin, bounds).await?;
             while let Some((page, index)) = routes.next().await? {
                 let group = page.shards[index].group.group_id;
                 first.get_or_insert(group);
@@ -216,8 +363,10 @@ impl NativePlanner {
             pages = routes.pages_read;
         }
         let read_ts = pin.read_ts.get();
+        let table = table.clone();
         let shared = self.catalog.resources().clone();
         Ok(self.cpu(owner, move || {
+            use std::fmt::Write;
             let key = &table.descriptor.key;
             let (access, scope, merge, data_reads) = match access {
                 QueryAccess::Empty => ("empty result".into(), "shards 0".into(), "none".into(), false),
@@ -246,14 +395,31 @@ impl NativePlanner {
                         bound_label(&bounds.lower), bound_label(&bounds.upper),
                     );
                     if let (Some(first), Some(last)) = (first, last) {
-                        use std::fmt::Write;
                         let _ = write!(scope, "; first shard {first}; last shard {last}");
                     }
-                    let order = query.order_by.as_ref().map_or_else(
-                        || format!("primary key {key} ascending"),
-                        |order| format!("{} {}; primary-key ascending ties", order.column, if order.desc { "descending" } else { "ascending" }),
-                    );
-                    let merge = format!("bounded top-k ({} candidates); {order}", result_cap(&query));
+                    let candidates = query
+                        .limit
+                        .map_or(u64::MAX, |limit| limit.saturating_add(query.skip))
+                        .min(protocol::MAX_RESULT_ROWS as u64);
+                    let mut merge = format!("bounded top-k ({candidates} candidates); ");
+                    for order in &query.order {
+                        let _ = write!(
+                            merge,
+                            "{} {}{}, ",
+                            order.column,
+                            if order.descending { "descending" } else { "ascending" },
+                            if order.empty_first { " with empty first" } else { "" },
+                        );
+                    }
+                    if query.order.is_empty() {
+                        let _ = write!(merge, "primary key {key} ascending");
+                    } else {
+                        merge.truncate(merge.len() - 2);
+                        merge.push_str("; primary-key ascending ties");
+                    }
+                    if !query.tail.is_empty() {
+                        let _ = write!(merge, "; then {} steps in memory", query.tail.len());
+                    }
                     (access, scope, merge, shards > 0)
                 }
             };
@@ -263,93 +429,376 @@ impl NativePlanner {
                 "engine oltp; replicated MVCC\naccess {access}\nscope {scope}\nresidual {residual}\nmerge {merge}\nconsistency pinned timestamp {read_ts}; schema epoch {}; routing epoch {}; Catalog leader quorum/applied barrier{data}",
                 table.schema_epoch, table.routing_epoch,
             );
-            shared.encode(&explanation, protocol::MAX_BODY_BYTES - 128)
+            shared.encode(&explanation, BODY_BYTES)
         }).await?)
     }
 
-    pub(super) async fn query(
+    pub(super) async fn count(
         &self,
-        pin: &PinnedCatalog,
-        table: OwnedRecord<TableRecord>,
-        query: Query,
-        count: bool,
-        binding: RequestBinding,
+        reading: Reading,
+        query: PlanPayload,
         owner: Arc<ScratchLease>,
     ) -> Result<ChargedBytes, PlanError> {
-        let query = Arc::new(query);
-        let access = self
-            .query_access(pin, table.clone(), query.clone(), count, owner.clone())
-            .await?;
-        let kind = access.kind();
-        let cap = if matches!(access, QueryAccess::Point { .. }) {
-            1
+        let mut walk = self.walk(reading, &query, true, owner).await?;
+        let rows = if walk.query.tail.is_empty() {
+            let enough = walk
+                .query
+                .limit
+                .map(|limit| limit.saturating_add(walk.query.skip));
+            let pass = self.pass(&mut walk, None, 0, enough).await?;
+            pass.matched
+                .min(enough.unwrap_or(u64::MAX))
+                .saturating_sub(walk.query.skip)
         } else {
-            result_cap(&query)
+            self.after_tail(&mut walk).await?.len() as u64
         };
-        let shared = self.catalog.resources();
-        let container = Arc::new(shared.reserve_scratch(
-            ByteClass::Data,
-            if count {
-                4096
+        let shared = self.catalog.resources().clone();
+        let metrics = self.query_metrics.clone();
+        Ok(self
+            .cpu(walk.owner.clone(), move || {
+                let result = shared.encode(&rows, BODY_BYTES)?;
+                walk.record(&metrics, true);
+                Ok(result)
+            })
+            .await?)
+    }
+
+    /// One part of a result: as many rows as fit in an answer, and what asks for the rest.
+    pub(super) async fn collect(
+        &self,
+        reading: Reading,
+        query: PlanPayload,
+        owner: Arc<ScratchLease>,
+    ) -> Result<ChargedBytes, PlanError> {
+        let mut walk = self.walk(reading, &query, false, owner).await?;
+        let part = query.part.as_deref();
+        let limit = part.map_or(walk.query.limit, |part| part.left);
+        let mut given = 0;
+        let (rows, more) = if walk.query.tail.is_empty() {
+            let (after, skip) = match part.map(|part| &part.from) {
+                None => (None, walk.query.skip),
+                Some(Place::After(key)) => (Some(self.after(&walk, key).await?), 0),
+                Some(Place::Rows(_)) => return Err(not_a_next().into()),
+            };
+            self.rows(&mut walk, after, skip, limit).await?
+        } else {
+            given = match part.map(|part| &part.from) {
+                None => 0,
+                Some(Place::Rows(given)) => *given,
+                Some(Place::After(_)) => return Err(not_a_next().into()),
+            };
+            let mut rows = self.after_tail(&mut walk).await?;
+            let start = usize::try_from(given).unwrap_or(usize::MAX).min(rows.len());
+            rows.drain(..start);
+            (rows, false)
+        };
+        let shared = self.catalog.resources().clone();
+        let metrics = self.query_metrics.clone();
+        Ok(self
+            .cpu(walk.owner.clone(), move || {
+                let (mut rows, mut more) = (rows, more);
+                let tail = !walk.query.tail.is_empty();
+                let mut bytes = header_bytes(&walk.query.output)
+                    + rows.iter().map(|item| item.bytes).sum::<usize>();
+                let next = |last: &Item| {
+                    query.next_bytes()
+                        + match walk.order.key(&last.row) {
+                            Scalar::Utf8(key) if !tail => key.len().saturating_mul(2),
+                            _ => 0,
+                        }
+                };
+                // Where the last rows don't fit, the next part has them.
+                while rows.len() > 1
+                    && bytes
+                        + rows
+                            .last()
+                            .filter(|_| more || bytes > BODY_BYTES)
+                            .map_or(0, next)
+                        > BODY_BYTES
+                {
+                    bytes -= rows.pop().map_or(0, |item| item.bytes);
+                    more = true;
+                }
+                let next = match rows.last() {
+                    Some(last) if more => Some(
+                        query.next(&Part {
+                            read_ts: walk.reading.pin.read_ts.get(),
+                            left: limit
+                                .filter(|_| !tail)
+                                .map(|limit| limit.saturating_sub(rows.len() as u64)),
+                            from: if tail {
+                                Place::Rows(given + rows.len() as u64)
+                            } else {
+                                Place::After(walk.order.key(&last.row).clone())
+                            },
+                        })?,
+                    ),
+                    _ => None,
+                };
+                let result = shared.encode(
+                    &Answer {
+                        output: &walk.query.output,
+                        rows: &rows,
+                        next: next.as_deref(),
+                    },
+                    BODY_BYTES,
+                )?;
+                walk.record(&metrics, false);
+                Ok(result)
+            })
+            .await?)
+    }
+
+    async fn walk(
+        &self,
+        reading: Reading,
+        query: &PlanPayload,
+        count: bool,
+        owner: Arc<ScratchLease>,
+    ) -> Result<Walk, PlanError> {
+        let lowered = self.lowered(&reading.table, query, &owner).await?;
+        let access = self
+            .query_access(
+                &reading.pin,
+                reading.table.clone(),
+                lowered.clone(),
+                count && lowered.tail.is_empty(),
+                owner.clone(),
+            )
+            .await?;
+        let execution = match access {
+            QueryAccess::Scan { .. } => Some(
+                self.query_scheduler
+                    .begin(reading.binding, self.catalog.resources())?,
+            ),
+            _ => None,
+        };
+        // Rows that another step still changes don't have to fit in the answer.
+        let budget = if lowered.tail.is_empty() {
+            BODY_BYTES
+                .saturating_sub(header_bytes(&lowered.output))
+                .saturating_sub(query.next_bytes())
+        } else {
+            usize::MAX
+        };
+        Ok(Walk {
+            order: Arc::new(OrderingContext {
+                table: reading.table.clone(),
+                query: lowered.clone(),
+                _owner: owner.clone(),
+            }),
+            reading,
+            query: lowered,
+            access,
+            execution,
+            budget,
+            visited_shards: 0,
+            owner,
+        })
+    }
+
+    /// Where the part before this one ended.
+    async fn after(&self, walk: &Walk, key: &Scalar) -> Result<After, PlanError> {
+        let table = &walk.reading.table.descriptor;
+        protocol::validate_scalar(key, &table.schema[&table.key]).map_err(|_| not_a_next())?;
+        let row = if walk.query.order.is_empty() {
+            None
+        } else {
+            let (pin, key) = (&walk.reading.pin, crate::oltp::codec::scalar_key(key));
+            let (participant, _) = self.route(pin, table.id, &key, None).await?;
+            let (_, row) = self.row_on(pin, table.id, &key, &participant).await?;
+            Some(RowView::Base(row.ok_or_else(not_a_next)?))
+        };
+        Ok(After {
+            key: key.clone(),
+            row,
+        })
+    }
+
+    /// The first rows after `after` and `skip`, and whether there are more.
+    async fn rows(
+        &self,
+        walk: &mut Walk,
+        after: Option<After>,
+        mut skip: u64,
+        limit: Option<u64>,
+    ) -> Result<(Vec<Item>, bool), PlanError> {
+        let mut after = after.map(Arc::new);
+        loop {
+            let wanted = limit.unwrap_or(u64::MAX).saturating_add(skip);
+            if limit == Some(0) {
+                return Ok((Vec::new(), false));
+            }
+            let cap = wanted.min(protocol::MAX_RESULT_ROWS as u64) as usize;
+            let pass = self.pass(walk, after.take(), cap, Some(wanted)).await?;
+            let more = pass.cut.is_some() && (pass.heap.len() as u64) < wanted;
+            let few = pass.heap.len() <= 128;
+            let sorted = move || {
+                let mut rows = pass.heap.into_vec();
+                rows.sort_unstable();
+                Ok(rows)
+            };
+            // Moving a few rows to a query thread takes longer than sorting them.
+            let mut rows = if few {
+                sorted()?
             } else {
-                cap.checked_mul(std::mem::size_of::<Item>() * 2)
-                    .and_then(|n| n.checked_add(4096))
-                    .ok_or_else(not_found)?
-            },
-        )?);
-        let order = Arc::new(OrderingContext {
-            table: table.clone(),
-            query,
-            _owner: owner.clone(),
-        });
-        let mut heap = BinaryHeap::new();
-        if !count {
-            heap.try_reserve_exact(cap)
-                .map_err(|_| failure(ErrorCode::LimitExceeded, "top-k metadata exceeds memory"))?;
+                self.cpu(walk.owner.clone(), sorted).await?
+            };
+            if skip < rows.len() as u64 {
+                rows.drain(..skip as usize);
+                return Ok((rows, more));
+            }
+            if !more {
+                return Ok((Vec::new(), false));
+            }
+            // All of these are skipped, so go on behind them.
+            skip -= rows.len() as u64;
+            let last = rows.pop().ok_or_else(not_found)?;
+            after = Some(Arc::new(After {
+                key: walk.order.key(&last.row).clone(),
+                row: (!walk.query.order.is_empty()).then_some(last.row),
+            }));
         }
-        let mut state = State {
+    }
+
+    /// The result of a query whose first limit isn't its last step.
+    async fn after_tail(&self, walk: &mut Walk) -> Result<Vec<Item>, PlanError> {
+        let (skip, limit) = (walk.query.skip, walk.query.limit);
+        // One row more than fits tells a result that is just as large from a larger one.
+        let most = limit
+            .unwrap_or(u64::MAX)
+            .min(protocol::MAX_RESULT_ROWS as u64 + 1);
+        let (mut rows, mut more) = self.rows(walk, None, skip, Some(most)).await?;
+        while more {
+            let last = rows.last().ok_or_else(not_found)?;
+            let after = self.after(walk, &walk.order.key(&last.row).clone()).await?;
+            let left = most - rows.len() as u64;
+            let (mut next, further) = self.rows(walk, Some(after), 0, Some(left)).await?;
+            rows.append(&mut next);
+            more = further;
+        }
+        if rows.len() > protocol::MAX_RESULT_ROWS {
+            return Err(failure(
+                ErrorCode::LimitExceeded,
+                "a step after a limit of more than 10000 rows needs an OLAP table",
+            )
+            .into());
+        }
+        let query = walk.query.clone();
+        Ok(self
+            .cpu(walk.owner.clone(), move || {
+                for step in &query.tail {
+                    match step {
+                        TailStep::Where(condition) => {
+                            rows.retain(|item| condition.matches(&item.row));
+                        }
+                        TailStep::Sort(order) => {
+                            rows.sort_by(|a, b| compare_by(order, &a.row, &b.row));
+                        }
+                        TailStep::Limit { rows: most, skip } => {
+                            let bound = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
+                            rows.drain(..bound(*skip).min(rows.len()));
+                            rows.truncate(bound(*most));
+                        }
+                    }
+                }
+                Ok(rows)
+            })
+            .await?)
+    }
+
+    /// Walk the rows once. With `cap` 0 they are only counted, and `wanted` is when to stop.
+    async fn pass(
+        &self,
+        walk: &mut Walk,
+        after: Option<Arc<After>>,
+        cap: usize,
+        wanted: Option<u64>,
+    ) -> Result<Pass, PlanError> {
+        let count = cap == 0;
+        let shared = self.catalog.resources();
+        let reading = &walk.reading;
+        let table = &reading.table;
+        // A point has one row at most.
+        let room = match (count, &walk.access) {
+            (true, _) => 0,
+            (false, QueryAccess::Scan { .. }) => cap + 1,
+            (false, _) => 1,
+        };
+        let container = Arc::new(
+            shared.reserve_scratch(
+                ByteClass::Data,
+                room.checked_mul(std::mem::size_of::<Item>() * 2)
+                    .and_then(|n| n.checked_add(4096))
+                    .ok_or_else(not_found)?,
+            )?,
+        );
+        let mut heap = BinaryHeap::new();
+        heap.try_reserve_exact(room)
+            .map_err(|_| failure(ErrorCode::LimitExceeded, "top-k metadata exceeds memory"))?;
+        let mut state = Pass {
             heap,
-            matched: 0,
+            bytes: 0,
+            budget: walk.budget,
             cap,
+            cut: None,
+            goes_on: !count && wanted.is_none_or(|wanted| wanted > cap as u64),
+            after,
+            matched: 0,
+            enough: wanted.filter(|_| count),
             count,
             cover: None,
-            access: kind,
             visited_shards: 0,
-            order,
+            order: walk.order.clone(),
             _container: container,
         };
         #[cfg(any(test, feature = "test-hooks"))]
-        if count && crate::oltp::test_hooks::growth::count_overflow_requested(pin.read_ts.get()) {
+        if count && crate::oltp::test_hooks::growth::count_overflow_requested(reading.held.get()) {
             state.matched = u64::MAX - 1;
         }
-        let (bounds, choice) = match access {
-            QueryAccess::Empty => return self.finish_query(state, owner).await,
+        let (bounds, choice) = match &walk.access {
+            QueryAccess::Empty => return Ok(state),
             QueryAccess::Point { key, group } => {
-                let participant = self.resolver.participant(&group).await?;
+                let participant = self.resolver.participant(group).await?;
                 state.visited_shards = 1;
                 let (_, row) = self
-                    .row_on(pin, table.descriptor.id, &key, &participant)
+                    .row_on(&reading.pin, table.descriptor.id, key, &participant)
                     .await?;
                 if let Some(row) = row {
                     state = self
-                        .accept_row(state, RowView::Base(row), owner.clone())
+                        .accept_rows(state, vec![RowView::Base(row)], walk.owner.clone())
                         .await?;
                 }
-                return self.finish_query(state, owner).await;
+                walk.visited_shards = walk.visited_shards.saturating_add(1);
+                return Ok(state);
             }
             QueryAccess::Scan { bounds, index } => (bounds, index),
         };
         state.cover = choice.as_ref().and_then(|c| c.cover.clone());
         let has_base_lookup = choice.as_ref().is_some_and(|c| c.cover.is_none());
+        let mut bounds = bounds.clone();
+        if walk.query.order.is_empty()
+            && let Some(after) = &state.after
+        {
+            bounds.start_after(crate::oltp::codec::scalar_key(&after.key));
+            if bounds.has_no_keys() {
+                return Ok(state);
+            }
+        }
         let input = Arc::new(ScanInputs {
-            pin: pin.clone(),
+            pin: reading.pin.clone(),
+            held: reading.held,
             table_id: table.descriptor.id,
-            binding,
-            choice,
+            binding: reading.binding,
+            by_key: walk.query.order.is_empty()
+                && choice.as_ref().is_none_or(|choice| choice.complete),
+            choice: choice.clone(),
             bounds,
-            execution: self.query_scheduler.begin(binding, shared)?,
+            execution: walk.execution.clone().ok_or_else(not_found)?,
         });
-        let mut routes = RoutingCursor::open(&self.catalog, &table, pin, &input.bounds).await?;
+        let owner = &walk.owner;
+        let mut routes =
+            RoutingCursor::open(&self.catalog, table, &reading.pin, &input.bounds).await?;
         let mut pages = self.query_scheduler.pages(!has_base_lookup);
         let mut routes_done = false;
         let result = async {
@@ -368,23 +817,25 @@ impl NativePlanner {
                             state.visited_shards = checked_scope_increment(state.visited_shards)?;
                         }
                         let participant = page.participant.clone();
-                        let (next, cursor, stop) = self
+                        let (next, onward) = self
                             .reduce_page(state, page, &input, owner.clone())
                             .await?;
                         state = next;
-                        if stop {
-                            break;
-                        }
-                        if let Some(cursor) = cursor {
-                            #[cfg(any(test, feature = "test-hooks"))]
-                            crate::oltp::test_hooks::transaction_checkpoint(
-                                "scan-page",
-                                binding.request_id,
-                                &state.matched,
-                            ).await;
-                            pages.start(self.clone().scan_next(
-                                input.clone(), ScanShard::Continue(participant, cursor),
-                            ));
+                        match onward {
+                            Onward::Next(cursor) => {
+                                #[cfg(any(test, feature = "test-hooks"))]
+                                crate::oltp::test_hooks::transaction_checkpoint(
+                                    "scan-page",
+                                    input.binding.request_id,
+                                    &state.matched,
+                                ).await;
+                                pages.start(self.clone().scan_next(
+                                    input.clone(), ScanShard::Continue(participant, cursor),
+                                ));
+                            }
+                            Onward::ShardDone => {}
+                            Onward::RowsDone => routes_done = true,
+                            Onward::CountDone => break,
                         }
                     }
                 }
@@ -395,7 +846,9 @@ impl NativePlanner {
         // A blocked intent, limit, or failure stops new dispatch. Previously
         // dispatched pages still own their work through authenticated settlement.
         pages.settle().await;
-        self.finish_query(result?, owner).await
+        let state = result?;
+        walk.visited_shards = walk.visited_shards.saturating_add(state.visited_shards);
+        Ok(state)
     }
 
     async fn scan_next(
@@ -437,7 +890,7 @@ impl NativePlanner {
         let scope = ReadScope {
             request: input.binding,
             authority: input.pin.authority,
-            read_ts: input.pin.read_ts,
+            read_ts: input.held,
         };
         let mut max_bytes = 1 << 20;
         let response = loop {
@@ -455,7 +908,8 @@ impl NativePlanner {
                         table_id: input.table_id,
                     },
                 },
-                read_ts: input.pin.read_ts,
+                read_ts: input.held,
+                as_of: (input.pin.read_ts != input.held).then_some(input.pin.read_ts),
                 after: cursor.as_ref().map(|cursor| cursor.key.clone()),
                 after_owner: cursor.as_ref().map(|cursor| cursor.owner.clone()),
                 lower: if input.choice.is_none() {
@@ -497,13 +951,13 @@ impl NativePlanner {
 
     async fn reduce_page(
         &self,
-        mut state: State,
+        mut state: Pass,
         page: ScannedPage,
         input: &ScanInputs,
         owner: Arc<ScratchLease>,
-    ) -> Result<(State, Option<Cursor>, bool), PlanError> {
+    ) -> Result<(Pass, Onward), PlanError> {
         let (records, exhausted) = match page.response.payload()? {
-            ScanPage::Records { records, exhausted } => (records, exhausted),
+            ScanPage::Records { records, exhausted } => (records, *exhausted),
             ScanPage::Blocked { txn, manifest } => {
                 return Err(PlanError::Blocked(IntentRef {
                     txn: *txn,
@@ -511,9 +965,10 @@ impl NativePlanner {
                 }));
             }
         };
+        let mut rows = Vec::with_capacity(records.len());
         for record in records.iter() {
             let Some(value) = &record.value else { continue };
-            let row = if let Some(c) = &input.choice {
+            rows.push(if let Some(c) = &input.choice {
                 let payload: OwnedRecord<super::index::IndexPayload> =
                     decode_canonical(self.catalog.resources(), value.clone()).await?;
                 if c.cover.is_some() {
@@ -532,143 +987,70 @@ impl NativePlanner {
                         )
                         .into());
                     }
-                    RowView::Base(base.ok_or_else(not_found)?)
+                    // A row that is looked up may be the last one a count needs.
+                    let row = RowView::Base(base.ok_or_else(not_found)?);
+                    state = self.accept_rows(state, vec![row], owner.clone()).await?;
+                    if state.counted() {
+                        return Ok((state, Onward::CountDone));
+                    }
+                    continue;
                 }
             } else {
                 RowView::Base(decode_canonical(self.catalog.resources(), value.clone()).await?)
-            };
-            state = self.accept_row(state, row, owner.clone()).await?;
-            if state.count
-                && state
-                    .order
-                    .query
-                    .limit_u64()
-                    .is_some_and(|limit| state.matched >= limit)
-            {
-                return Ok((state, None, true));
+            });
+        }
+        if !rows.is_empty() {
+            state = self.accept_rows(state, rows, owner.clone()).await?;
+            if state.counted() {
+                return Ok((state, Onward::CountDone));
             }
         }
-        let cursor = if *exhausted {
-            None
-        } else {
-            let last = records.last().ok_or_else(not_found)?;
-            let charge = Arc::new(
-                self.catalog
-                    .resources()
-                    .reserve_scratch(ByteClass::Data, last.key.heap_bytes() + 512)?,
-            );
-            Some(
-                self.cpu(owner, move || {
-                    let ScanPage::Records { records, .. } = page.response.payload()? else {
-                        return Err(not_found());
-                    };
-                    Ok(Cursor {
-                        key: records.last().ok_or_else(not_found)?.key.clone(),
-                        owner: charge,
-                    })
+        if input.by_key
+            && let Some(MvccKey::Row { primary_key, .. } | MvccKey::IndexEntry { primary_key, .. }) =
+                records.last().map(|record| &record.key)
+            && state.last_key().is_some_and(|last| {
+                primary(primary_key, &crate::oltp::codec::scalar_key(last)) != Ordering::Less
+            })
+        {
+            return Ok((state, Onward::RowsDone));
+        }
+        if exhausted {
+            return Ok((state, Onward::ShardDone));
+        }
+        let last = records.last().ok_or_else(not_found)?;
+        let charge = Arc::new(
+            self.catalog
+                .resources()
+                .reserve_scratch(ByteClass::Data, last.key.heap_bytes() + 512)?,
+        );
+        let cursor = self
+            .cpu(owner, move || {
+                let ScanPage::Records { records, .. } = page.response.payload()? else {
+                    return Err(not_found());
+                };
+                Ok(Cursor {
+                    key: records.last().ok_or_else(not_found)?.key.clone(),
+                    owner: charge,
                 })
-                .await?,
-            )
-        };
-        Ok((state, cursor, false))
+            })
+            .await?;
+        Ok((state, Onward::Next(cursor)))
     }
-    async fn accept_row(
+    async fn accept_rows(
         &self,
-        mut state: State,
-        row: RowView,
+        mut state: Pass,
+        rows: Vec<RowView>,
         owner: Arc<ScratchLease>,
-    ) -> Result<State, PlanError> {
+    ) -> Result<Pass, PlanError> {
         Ok(self
             .cpu(owner, move || {
-                if let Some(fields) = &state.cover {
-                    if fields.iter().any(|field| !row.contains_key(field)) {
-                        return Err(failure(
-                            ErrorCode::StorageUnavailable,
-                            "incomplete covering index",
-                        ));
-                    }
-                    for (column, value) in row.iter() {
-                        let ty = state
-                            .order
-                            .table
-                            .descriptor
-                            .schema
-                            .get(column)
-                            .ok_or_else(not_found)?;
-                        protocol::validate_scalar(value, *ty)?;
-                    }
-                } else {
-                    protocol::validate_row(
-                        &row,
-                        &state.order.table.descriptor,
-                        protocol::RowMode::Complete,
-                    )?;
-                }
-                if query_semantics::matches_filter(&state.order.query, &row) {
-                    state.matched = state.matched.checked_add(1).ok_or_else(|| {
-                        failure(ErrorCode::LimitExceeded, "count exceeds u64 representation")
-                    })?;
-                    if !state.count {
-                        if state.cap > protocol::MAX_RESULT_ROWS
-                            && state.matched > protocol::MAX_RESULT_ROWS as u64
-                        {
-                            return Err(failure(
-                                ErrorCode::LimitExceeded,
-                                "result exceeds 10000 rows",
-                            ));
-                        }
-                        let item = Item {
-                            row,
-                            order: state.order.clone(),
-                        };
-                        if state.heap.len() < state.cap {
-                            state.heap.push(item)
-                        } else if state.heap.peek().is_some_and(|worst| item < *worst) {
-                            state.heap.pop();
-                            state.heap.push(item)
-                        }
+                for row in rows {
+                    state.accept(row)?;
+                    if state.counted() {
+                        break;
                     }
                 }
                 Ok(state)
-            })
-            .await?)
-    }
-    async fn finish_query(
-        &self,
-        state: State,
-        owner: Arc<ScratchLease>,
-    ) -> Result<ChargedBytes, PlanError> {
-        let shared = self.catalog.resources().clone();
-        let metrics = self.query_metrics.clone();
-        Ok(self
-            .cpu(owner, move || {
-                let result = if state.count {
-                    shared.encode(
-                        &state
-                            .matched
-                            .min(state.order.query.limit_u64().unwrap_or(u64::MAX)),
-                        protocol::MAX_BODY_BYTES - 128,
-                    )
-                } else {
-                    let _container = state._container;
-                    let mut rows = state.heap.into_vec();
-                    rows.sort_unstable();
-                    shared.encode(
-                        &Rows {
-                            rows: &rows,
-                            select: state.order.query.select.as_deref(),
-                        },
-                        protocol::MAX_BODY_BYTES - 128,
-                    )
-                }?;
-                metrics.record(
-                    &state.order.table.descriptor,
-                    &state.order.query,
-                    state.count,
-                    state.access,
-                    state.visited_shards,
-                );
-                Ok(result)
             })
             .await?)
     }
@@ -688,6 +1070,7 @@ impl NativePlanner {
                 .scan_page(ScanRequest {
                     domain: ScanDomain::CatalogNames,
                     read_ts: pin.read_ts,
+                    as_of: None,
                     after,
                     after_owner,
                     lower: None,
@@ -760,35 +1143,27 @@ impl NativePlanner {
             .await?)
     }
 }
-struct Rows<'a> {
-    rows: &'a [Item],
-    select: Option<&'a [String]>,
+/// A query on its way: what it reads, how, and what it has seen.
+struct Walk {
+    reading: Reading,
+    query: Arc<RowQuery>,
+    access: QueryAccess,
+    execution: Option<Arc<QueryExecution>>,
+    order: Arc<OrderingContext>,
+    /// Encoded bytes of the rows one part can have.
+    budget: usize,
+    visited_shards: u64,
+    owner: Arc<ScratchLease>,
 }
-impl Serialize for Rows<'_> {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let mut seq = s.serialize_seq(Some(self.rows.len()))?;
-        for item in self.rows {
-            seq.serialize_element(&Projection {
-                row: &item.row,
-                select: self.select,
-            })?;
-        }
-        seq.end()
-    }
-}
-struct Projection<'a> {
-    row: &'a Row,
-    select: Option<&'a [String]>,
-}
-impl Serialize for Projection<'_> {
-    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let mut map = s.serialize_map(None)?;
-        for (k, v) in self.row {
-            if self.select.is_none_or(|cols| cols.contains(k)) {
-                map.serialize_entry(k, v)?;
-            }
-        }
-        map.end()
+impl Walk {
+    fn record(&self, metrics: &query_metrics::QueryMetrics, count: bool) {
+        metrics.record(
+            &self.reading.table.descriptor,
+            &self.query,
+            count,
+            self.access.kind(),
+            self.visited_shards,
+        );
     }
 }
 struct TableList<'a>(&'a [OwnedRecord<TableRecord>]);

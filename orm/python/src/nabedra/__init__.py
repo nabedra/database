@@ -1,13 +1,13 @@
-"""Nabedra Database public types, errors, table handles and query builders."""
+"""Nabedra Database models, queries, errors and clients."""
 from .errors import (
     AuthenticationError,
     ConflictError,
-    JoinUnsupportedError,
     LimitExceededError,
     NabedraError,
     NotFoundError,
     OverloadedError,
     ProtocolError,
+    QueryError,
     StorageError,
     StreamAbandonedError,
     StreamExpiredError,
@@ -16,21 +16,24 @@ from .errors import (
     UnknownOutcomeError,
     ValidationError,
 )
-from .validation import AggregateRow, Key, Row, Scalar, Schema
-from .expr import Expr, col
-from . import agg
-from .query import Query
+from .columns import (
+    Column, Condition, Expression, Ordering, Untyped, Value, When, buckets, col, concat, count, dense_rank, greatest,
+    least, rank, row_number, when,
+)
+from .models import Model, Row, column
+from .query import JoinKind, Query, SaveMode
 from .stream import BatchStream, StreamSnapshot
-from .table import Table
+from .table import BadRows, FileFormat, Loaded, Table, TableInfo
 from .client import Database, DB, RequestReceipt, TableMembership
 from .cache import Cache
 from .cluster import Cluster
 
 __all__ = [
-    "Scalar", "Key", "Row", "AggregateRow", "Schema",
-    "Cache", "Database", "DB", "RequestReceipt", "Cluster", "Expr", "col", "agg", "Query", "Table",
-    "TableMembership",
-    "JoinUnsupportedError",
+    "Model", "Column", "column", "col", "Database", "Table", "Query", "Row", "Value",
+    "count", "when", "rank", "dense_rank", "row_number", "buckets", "concat", "greatest", "least",
+    "Condition", "Expression", "Ordering", "Untyped", "When", "Loaded", "TableInfo", "QueryError",
+    "BadRows", "FileFormat", "JoinKind", "SaveMode",
+    "Cache", "DB", "RequestReceipt", "Cluster", "TableMembership",
     "NabedraError", "ValidationError", "AuthenticationError", "NotFoundError",
     "ConflictError", "LimitExceededError", "OverloadedError", "StorageError",
     "TransportError", "ProtocolError", "UnknownOutcomeError",

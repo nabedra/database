@@ -20,7 +20,7 @@ import time
 import uuid
 from pathlib import Path
 
-from acceptance_nodes import announcement, exact, write, send
+from acceptance_nodes import announcement, exact, plan, write, send
 from acceptance_scheduler import Cluster, Evidence, wait_for
 
 
@@ -145,12 +145,12 @@ def run(binary):
                 assert all(p.result()[0] == 200 for p in probes), [p.result() for p in probes]
                 assert all(p.result()[0] == 200 for p in lives), [p.result() for p in lives]
             status, result = cluster.operation('table.create', {
-                'name': 'items', 'schema': {'id': 'int64'}, 'key': 'id', 'format': 'parquet'})
+                'name': 'items', 'columns': [['id', 'int']], 'key': 'id', 'format': 'parquet'})
             assert status == 200, result
             table = result['data']['id']
             status, _ = cluster.operation('table.insert', {'table_id': table, 'row': {'id': 1}})
             assert status == 200
-            query = {'table_id': table, 'query': {'select': None, 'filter': None, 'group_by': None, 'aggregates': None, 'order_by': None, 'limit': None}}
+            query = plan(table)
             # Wrong identity with --cold-start, while the real cluster serves.
             other = dict(config, cluster_id=str(uuid.uuid4()))
             write(cluster.root / 'other.json', other)
@@ -159,7 +159,7 @@ def run(binary):
             assert code == 'incompatible_cluster', code
             assert document(cluster, 'scheduler/catalog.json')['fence'] == fence
             status, count = cluster.operation('query.count', query)
-            assert status == 200 and count['data'] == '1', count
+            assert status == 200 and count['data'] == 1, count
             evidence.append('S02: a wrong-identity cold start is refused as incompatible_cluster and never fences the live catalog')
             # Full stop. Nothing holds the previous run's queue any more, and an
             # unrelated server now answers 200 on every route at the old worker address.
@@ -187,7 +187,7 @@ def run(binary):
             cluster.start_worker(40, 1)
             wait_for(lambda: ready(cluster)[0] == 200, 'readiness did not follow the new coordinator', 60)
             status, count = cluster.operation('query.count', query)
-            assert status == 200 and count['data'] == '1', count
+            assert status == 200 and count['data'] == 1, count
             evidence.append('S01/DR-5: the cold start reports ready only when its coordinator answers, then serves the row')
             # A standalone database: a catalog and no cluster control root.
             standalone = dict(config, storage=another_prefix(cluster, 'native/'))
@@ -231,7 +231,7 @@ def run(binary):
             after = objects(cluster, 'scheduler/')
             assert after == before, {k for k in {*before, *after} if before.get(k) != after.get(k)}
             status, count = cluster.operation('query.count', query)
-            assert status == 200 and count['data'] == '1', count
+            assert status == 200 and count['data'] == 1, count
             evidence.append('S02: the same cluster UUID with changed credentials is refused as incompatible_cluster')
             impostor.shutdown()
             print(json.dumps({'binary_sha256': evidence.binary_sha256, 'passed': evidence, 'provider_evidence': False}, indent=2))

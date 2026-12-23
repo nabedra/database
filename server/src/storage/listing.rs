@@ -4,11 +4,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
+pub(super) const TABLES_PREFIX: &str = "tables/";
 pub(super) const TABLE_HEAD_PREFIX: &str = "table-control/heads/";
 pub(super) const NAMESPACE_PAGES_PREFIX: &str = "table-control/namespace-pages/";
 pub(super) const NAMESPACE_PINS_PREFIX: &str = "table-control/namespace-pins/";
 pub(super) const NAMESPACE_CURSORS_PREFIX: &str = "table-control/namespace-cursors/";
-pub(super) const JOIN_PIN_INTENTS_PREFIX: &str = "table-control/join-pin-intents/";
+
 pub const MAX_LIST_PAGE: usize = 1000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +40,9 @@ pub struct VersionCursor {
 pub struct VersionPage {
     /// Includes delete markers. Each entry has an explicit version ID.
     pub versions: Vec<ObjectVersion>,
+    /// When each was written, in milliseconds since 1970. Empty when the store doesn't say.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modified_ms: Vec<u64>,
     pub next: Option<VersionCursor>,
 }
 
@@ -69,16 +73,14 @@ pub(super) fn check_list_prefix(
     let relative = prefix
         .strip_prefix(namespace.as_str())
         .ok_or(StorageError::InvalidPath)?;
-    if (!versions && matches!(relative, TABLE_HEAD_PREFIX | JOIN_PIN_INTENTS_PREFIX))
+    if (!versions && relative == TABLE_HEAD_PREFIX)
+        || versions && relative == TABLES_PREFIX
         || relative == NAMESPACE_PINS_PREFIX
         || versions && matches!(relative, NAMESPACE_PAGES_PREFIX | NAMESPACE_CURSORS_PREFIX)
     {
         return Ok(());
     }
-    if versions
-        && (relative.starts_with(NAMESPACE_PINS_PREFIX)
-            || relative.starts_with(JOIN_PIN_INTENTS_PREFIX))
-    {
+    if versions && relative.starts_with(NAMESPACE_PINS_PREFIX) {
         return ObjectKey::parse_relative(relative).map(drop);
     }
     check_data_prefix(relative)
@@ -108,7 +110,6 @@ pub(super) fn check_delete_version(
         NAMESPACE_PAGES_PREFIX,
         NAMESPACE_PINS_PREFIX,
         NAMESPACE_CURSORS_PREFIX,
-        JOIN_PIN_INTENTS_PREFIX,
     ]
     .into_iter()
     .any(|prefix| relative.starts_with(prefix))
@@ -162,7 +163,10 @@ pub(super) fn validate_version_page(
     limit: usize,
     page: &VersionPage,
 ) -> Result<(), StorageError> {
-    if page.versions.len() > limit || page.versions.is_empty() && page.next.is_some() {
+    if page.versions.len() > limit
+        || page.versions.is_empty() && page.next.is_some()
+        || !page.modified_ms.is_empty() && page.modified_ms.len() != page.versions.len()
+    {
         return Err(StorageError::InvalidCatalog);
     }
     check_cursor(prefix, page.next.as_ref()).map_err(|_| StorageError::InvalidCatalog)?;

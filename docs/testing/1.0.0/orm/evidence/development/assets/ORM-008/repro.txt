@@ -1,0 +1,75 @@
+== outside the 60: repro.py and repro.ts
+repro.py:11: error: Item "int" of "str | int | float | Decimal | bool | date | datetime | bytes | list[Value] | dict[str, Value] | None" has no attribute "upper"  [union-attr]
+repro.py:11: error: Item "float" of "str | int | float | Decimal | bool | date | datetime | bytes | list[Value] | dict[str, Value] | None" has no attribute "upper"  [union-attr]
+repro.py:11: error: Item "Decimal" of "str | int | float | Decimal | bool | date | datetime | bytes | list[Value] | dict[str, Value] | None" has no attribute "upper"  [union-attr]
+repro.py:11: error: Item "bool" of "str | int | float | Decimal | bool | date | datetime | bytes | list[Value] | dict[str, Value] | None" has no attribute "upper"  [union-attr]
+repro.py:11: error: Item "date" of "str | int | float | Decimal | bool | date | datetime | bytes | list[Value] | dict[str, Value] | None" has no attribute "upper"  [union-attr]
+repro.py:11: error: Item "datetime" of "str | int | float | Decimal | bool | date | datetime | bytes | list[Value] | dict[str, Value] | None" has no attribute "upper"  [union-attr]
+repro.py:11: error: Item "list[Value]" of "str | int | float | Decimal | bool | date | datetime | bytes | list[Value] | dict[str, Value] | None" has no attribute "upper"  [union-attr]
+repro.py:11: error: Item "dict[str, Value]" of "str | int | float | Decimal | bool | date | datetime | bytes | list[Value] | dict[str, Value] | None" has no attribute "upper"  [union-attr]
+repro.py:11: error: Item "None" of "str | int | float | Decimal | bool | date | datetime | bytes | list[Value] | dict[str, Value] | None" has no attribute "upper"  [union-attr]
+repro.py:12: error: No overload variant of "__add__" of "list" matches argument type "Decimal"  [operator]
+repro.py:12: note: Possible overload variants:
+repro.py:12: note:     def __add__(self, list[Value], /) -> list[Value]
+repro.py:12: note:     def [_S] __add__(self, list[_S], /) -> list[_S | str | int | float | Decimal | <6 more items> | None]
+repro.py:12: error: Unsupported operand types for + ("dict[str, Value]" and "Decimal")  [operator]
+repro.py:12: error: Unsupported operand types for + ("None" and "Decimal")  [operator]
+repro.py:12: note: Left operand is of type "str | int | float | Decimal | bool | date | datetime | bytes | list[Value] | dict[str, Value] | None"
+repro.py:12: error: Unsupported operand types for + ("str" and "Decimal")  [operator]
+repro.py:12: error: Unsupported operand types for + ("float" and "Decimal")  [operator]
+repro.py:12: error: Unsupported operand types for + ("date" and "Decimal")  [operator]
+repro.py:12: error: Unsupported operand types for + ("datetime" and "Decimal")  [operator]
+repro.py:12: error: Unsupported operand types for + ("bytes" and "Decimal")  [operator]
+repro.py:13: error: No overload variant of "__add__" of "list" matches argument type "int"  [operator]
+repro.py:13: note: Possible overload variants:
+repro.py:13: note:     def __add__(self, list[Value], /) -> list[Value]
+repro.py:13: note:     def [_S] __add__(self, list[_S], /) -> list[_S | str | int | float | Decimal | <6 more items> | None]
+repro.py:13: error: Unsupported operand types for + ("dict[str, Value]" and "int")  [operator]
+repro.py:13: error: Unsupported operand types for + ("None" and "int")  [operator]
+repro.py:13: note: Left operand is of type "str | int | float | Decimal | bool | date | datetime | bytes | list[Value] | dict[str, Value] | None"
+repro.py:13: error: Unsupported operand types for + ("str" and "int")  [operator]
+repro.py:13: error: Unsupported operand types for + ("date" and "int")  [operator]
+repro.py:13: error: Unsupported operand types for + ("datetime" and "int")  [operator]
+repro.py:13: error: Unsupported operand types for + ("bytes" and "int")  [operator]
+Found 24 errors in 1 file (checked 1 source file)
+/home/dev/scratch/check-orm-types/work/repro/repro.py
+  /home/dev/scratch/check-orm-types/work/repro/repro.py:11:23 - error: Cannot access attribute "upper" for class "int"
+    Attribute "upper" is unknown (reportAttributeAccessIssue)
+  /home/dev/scratch/check-orm-types/work/repro/repro.py:11:23 - error: Cannot access attribute "upper" for class "float"
+    Attribute "upper" is unknown (reportAttributeAccessIssue)
+  /home/dev/scratch/check-orm-types/work/repro/repro.py:11:23 - error: Cannot access attribute "upper" for class "Decimal"
+    Attribute "upper" is unknown (reportAttributeAccessIssue)
+  /home/dev/scratch/check-orm-types/work/repro/repro.py:11:23 - error: Cannot access attribute "upper" for class "bool"
+    Attribute "upper" is unknown (reportAttributeAccessIssue)
+  /home/dev/scratch/check-orm-types/work/repro/repro.py:11:23 - error: Cannot access attribute "upper" for class "date"
+    Attribute "upper" is unknown (reportAttributeAccessIssue)
+  /home/dev/scratch/check-orm-types/work/repro/repro.py:11:23 - error: Cannot access attribute "upper" for class "datetime"
+    Attribute "upper" is unknown (reportAttributeAccessIssue)
+  /home/dev/scratch/check-orm-types/work/repro/repro.py:11:23 - error: Cannot access attribute "upper" for class "list[Value]"
+    Attribute "upper" is unknown (reportAttributeAccessIssue)
+  /home/dev/scratch/check-orm-types/work/repro/repro.py:11:23 - error: Cannot access attribute "upper" for class "dict[str, Value]"
+    Attribute "upper" is unknown (reportAttributeAccessIssue)
+  /home/dev/scratch/check-orm-types/work/repro/repro.py:11:23 - error: "upper" is not a known attribute of "None" (reportOptionalMemberAccess)
+  /home/dev/scratch/check-orm-types/work/repro/repro.py:12:11 - error: Operator "+" not supported for types "Value" and "Decimal"
+    Operator "+" not supported for types "str" and "Decimal" when expected type is "object"
+    Operator "+" not supported for types "float" and "Decimal" when expected type is "object"
+    Operator "+" not supported for types "date" and "Decimal" when expected type is "object"
+    Operator "+" not supported for types "datetime" and "Decimal" when expected type is "object"
+    Operator "+" not supported for types "bytes" and "Decimal" when expected type is "object"
+    Operator "+" not supported for types "list[Value]" and "Decimal" when expected type is "object"
+    Operator "+" not supported for types "dict[str, Value]" and "Decimal" when expected type is "object"
+    Operator "+" not supported for types "None" and "Decimal" when expected type is "object" (reportOperatorIssue)
+  /home/dev/scratch/check-orm-types/work/repro/repro.py:13:11 - error: Operator "+" not supported for types "Value" and "Literal[1]"
+    Operator "+" not supported for types "str" and "Literal[1]" when expected type is "object"
+    Operator "+" not supported for types "date" and "Literal[1]" when expected type is "object"
+    Operator "+" not supported for types "datetime" and "Literal[1]" when expected type is "object"
+    Operator "+" not supported for types "bytes" and "Literal[1]" when expected type is "object"
+    Operator "+" not supported for types "list[Value]" and "Literal[1]" when expected type is "object"
+    Operator "+" not supported for types "dict[str, Value]" and "Literal[1]" when expected type is "object"
+    Operator "+" not supported for types "None" and "Literal[1]" when expected type is "object" (reportOperatorIssue)
+11 errors, 0 warnings, 0 informations
+repro.ts(10,9): error TS2322: Type 'boolean | null' is not assignable to type 'boolean'.
+  Type 'null' is not assignable to type 'boolean'.
+repro.ts(14,9): error TS2322: Type 'boolean | null' is not assignable to type 'boolean'.
+  Type 'null' is not assignable to type 'boolean'.
+repro.ts(24,15): error TS18047: 'row.parts' is possibly 'null'.

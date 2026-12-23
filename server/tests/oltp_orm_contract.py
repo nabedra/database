@@ -12,11 +12,11 @@ import sys
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'orm/python/src'))
-from nabedra import AuthenticationError, ConflictError, Database, NotFoundError, col
+from nabedra import AuthenticationError, Column, ConflictError, Database, Model, NotFoundError
 
 OPERATIONS = (
     'table.create', 'table.describe', 'table.list', 'table.insert', 'table.insert_many',
-    'table.get', 'table.update', 'table.upsert', 'table.delete', 'table.drop',
+    'table.get', 'table.update', 'table.upsert', 'table.delete', 'table.add_column', 'table.drop',
     'query.collect', 'query.count', 'query.explain',
 )
 
@@ -38,41 +38,46 @@ def exercise(url, token, database, *, ca_file=None, unauthorized_database=None, 
     owned = []
     observations = dict(operations=list(OPERATIONS), scales=[])
     try:
-        schema = {'id': str, 'age': int, 'score': float, 'active': bool}
-        users = db.create_table(prefix, schema, key='id')
+        class User(Model, table=prefix, key='id'):
+            id: Column[str]
+            age: Column[int]
+            score: Column[float]
+            active: Column[bool]
+
+        users = db.create_table(User)
         owned.append(users)
-        assert str(uuid.UUID(users.id)) == users.id
-        assert users.format == 'parquet' and users.schema == schema and users.key == 'id'
-        assert db.table(prefix).id == users.id
-        assert next(t for t in db.tables() if t.name == prefix).id == users.id
-        assert Database(**options, mode='oltp').table(prefix).id == users.id
-        alice = {'id': 'alice', 'age': 24, 'score': -0.0, 'active': True}
-        bob = {'id': 'bob', 'age': 17, 'score': 0.5, 'active': False}
-        carol = {'id': 'carol', 'age': 24, 'score': 1.5, 'active': True}
+        described = users.describe()
+        assert str(uuid.UUID(described.id)) == described.id and described.name == prefix and described.key == 'id'
+        assert described.columns == {'id': 'text', 'age': 'int', 'score': 'float', 'active': 'bool'}
+        assert db.table(prefix).describe() == described
+        assert next(table for table in db.tables() if table.name == prefix).describe() == described
+        assert Database(**options, mode='oltp').table(User).describe() == described
+        alice = User(id='alice', age=24, score=-0.0, active=True)
+        bob = User(id='bob', age=17, score=0.5, active=False)
+        carol = User(id='carol', age=24, score=1.5, active=True)
         assert users.insert(alice) is None
         submitted = users.insert_many([bob, carol])
         assert type(submitted) is int and submitted == 2
         assert users.insert_many([]) == 0
         assert users.get('alice') == alice and users.get('missing') is None
-        decoded = users.get('alice')
-        assert [type(decoded[key]) for key in schema] == [str, int, float, bool]
-        selected = users.where((col('age') >= 18) & ~(col('active') == False))
-        rows = selected.order_by('age', desc=True).select('id').limit(2).collect()
-        assert rows == [{'id': 'alice'}, {'id': 'carol'}]
+        assert [type(value) for value in vars(users.get('alice')).values()] == [str, int, float, bool]
+        selected = users.where((User.age >= 18) & ~(User.active == False))
+        rows = selected.order_by(User.age.desc(), User.id).select(User.id).limit(2).collect()
+        assert [vars(row) for row in rows] == [{'id': 'alice'}, {'id': 'carol'}]
         assert selected.limit(1).count() == 1
         assert type(selected.count()) is int
         assert isinstance(selected.explain(), str) and selected.explain()
         assert users.update('bob', {'age': 18, 'active': True}) is True
         assert users.update('missing', {'age': 1}) is False
-        assert users.upsert({**alice, 'age': 25}) is None
-        assert users.get('alice')['age'] == 25
+        assert users.upsert(User(id='alice', age=25, score=-0.0, active=True)) is None
+        assert users.get('alice').age == 25
         assert users.delete('missing') is False
         assert users.delete('carol') is True
         observations['conflict'] = rejected(ConflictError, lambda: users.insert_many([
-            {'id': 'new', 'age': 30, 'score': 2.0, 'active': True}, alice]))
-        assert users.get('new') is None and users.get('alice')['age'] == 25
+            User(id='new', age=30, score=2.0, active=True), alice]))
+        assert users.get('new') is None and users.get('alice').age == 25
         identity = str(uuid.uuid4())
-        payload = {'table_id': users.id, 'row': {'id': 'receipt', 'age': 42, 'score': 2.5, 'active': True}}
+        payload = {'table_id': described.id, 'row': {'id': 'receipt', 'age': 42, 'score': 2.5, 'active': True}}
         receipt = db.submit('table.upsert', payload, request_id=identity).wait(timeout=20)
         assert receipt.request_id == identity and receipt.state == 'succeeded' and receipt.result is None
         assert db.receipt(receipt.run_id, identity).wait(timeout=20).result is None
@@ -80,31 +85,43 @@ def exercise(url, token, database, *, ca_file=None, unauthorized_database=None, 
         assert replay.request_id == identity and replay.result is None
         rejected(ConflictError, lambda: db.submit('table.upsert', {
             **payload, 'row': {**payload['row'], 'age': 43}}, request_id=identity))
-        assert users.get('receipt') == payload['row']
+        assert vars(users.get('receipt')) == payload['row']
         observations['unauthorized'] = rejected(AuthenticationError, lambda: Database(
             **{**options, 'token': 'invalid-' + uuid.uuid4().hex}).tables())
         if unauthorized_database:
             observations['database_scope'] = rejected(AuthenticationError, lambda: Database(
                 **{**options, 'database': unauthorized_database}).tables())
-        observations['ordered_rows'] = users.query().collect()
+        class Noted(User, table=prefix, key='id'):
+            note: Column[str | None]
+
+        noted = Database(**options).table(Noted)
+        noted.add_column(Noted.note)
+        assert noted.describe().columns == {**described.columns, 'note': 'text?'}
+        assert noted.get('alice').note is None and noted.where(Noted.note.is_null()).count() == users.count()
+        assert noted.update('alice', {'note': 'first'}) is True
+        assert noted.get('alice').note == 'first' and noted.where(Noted.note == 'first').count() == 1
+        observations['ordered_rows'] = [vars(row) for row in users.order_by(User.id).collect()]
         for size in scales:
-            table = db.create_table(prefix + '_' + str(size), {'id': int, 'value': str}, key='id')
+            class Batch(Model, table=f'{prefix}_{size}', key='id'):
+                id: Column[int]
+                value: Column[str]
+
+            table = db.create_table(Batch)
             owned.append(table)
-            data = [{'id': i, 'value': f'row-{i}-é'} for i in range(size)]
+            data = [Batch(id=i, value=f'row-{i}-é') for i in range(size)]
             count = table.insert_many(data)
             assert type(count) is int and count == size
-            assert table.query().count() == size
+            assert table.count() == size
             assert table.get(size - 1) == data[-1]
-            assert table.where(col('id') >= max(0, size - 3)).collect() == data[-3:]
-            assert table.query().limit(1).count() == 1
+            assert table.where(Batch.id >= max(0, size - 3)).order_by(Batch.id).collect() == data[-3:]
+            assert table.limit(1).count() == 1
             observations['scales'].append(size)
             table.drop()
-        original_id = users.id
         users.drop()
         observations['stale_handle'] = rejected(NotFoundError, lambda: users.get('alice'))
-        replacement = db.create_table(prefix, schema, key='id')
+        replacement = db.create_table(User)
         owned.append(replacement)
-        assert replacement.id != original_id
+        assert replacement.describe().id != described.id
         return observations
     finally:
         original_failure = sys.exc_info()[0] is not None

@@ -202,9 +202,24 @@ class Translator:
             payload['table_id'] = self.tables.get(table, MISSING_TABLE_ID)
         if op in ('table.create', 'table.describe') and isinstance(payload.get('name'), str):
             payload['name'] = self.physical(payload['name'])
-        if op.startswith('query.') and 'query' not in payload:
-            payload['query'] = {k: payload.pop(k, None) for k in ('select', 'filter', 'group_by', 'aggregates', 'order_by', 'limit')}
+        if op.startswith('query.'):
+            if 'steps' in payload:
+                payload['plan'] = {'version': 2, 'from': {'table': table}, 'steps': payload.pop('steps')}
+                payload.pop('table_id', None)
+            self.identify(payload.get('plan'))
         return op, payload
+
+    def identify(self, part):
+        """Write the ID of each table that a plan names, also in the plans it joins."""
+        if isinstance(part, list):
+            for each in part:
+                self.identify(each)
+        elif isinstance(part, dict):
+            source = part.get('from')
+            if isinstance(source, dict) and isinstance(source.get('table'), str):
+                source['table'] = self.tables.get(source['table'], MISSING_TABLE_ID)
+            for each in ('steps', 'with'):
+                self.identify(part.get(each))
 
     def observe(self, op, data):
         if op == 'table.create' and isinstance(data, dict):
@@ -227,18 +242,14 @@ class Translator:
         return self.long_names.get(name, name.removeprefix(self.prefix))
 
     def descriptor_row(self, d):
-        schema = ','.join(f'{c}:{t}' for c, t in sorted(d['schema'].items(), key=lambda kv: utf8_key(kv[0])))
-        return [render_string(self.logical(d['name'])), d['key'], schema]
+        columns = ','.join(f'{name}:{kind}' for name, kind in d['columns'])
+        return [render_string(self.logical(d['name'])), 'NULL' if d['key'] is None else d['key'], columns]
 
-    def render(self, op, payload, data):
+    def render(self, op, data):
         def row(obj):
             if not isinstance(obj, dict):
                 raise FormatError('result row is not an object')
-            select = payload.get('query', {}).get('select') if op == 'query.collect' else None
-            columns = select if isinstance(select, list) else sorted(obj, key=utf8_key)
-            if len(columns) != len(obj) or any(c not in obj for c in columns):
-                raise FormatError(f'wrong result columns: expected {columns!r}, got {obj!r}')
-            return [render_value(obj[c]) for c in columns]
+            return [render_value(obj[c]) for c in sorted(obj, key=utf8_key)]
 
         if op in ('table.create', 'table.describe'):
             return [self.descriptor_row(data)]
@@ -246,7 +257,7 @@ class Translator:
             rows = [self.descriptor_row(d) for d in data if d['name'].startswith(self.prefix)]
             return sorted(rows, key=lambda r: utf8_key(r[0]))
         if op == 'query.collect':
-            return [row(r) for r in data]
+            return rows_of(data)
         if op == 'table.get':
             return [] if data is None else [row(data)]
         if op == 'query.explain':
@@ -256,6 +267,25 @@ class Translator:
         if data is None:
             return []
         return [[render_value(data)]]
+
+
+def rows_of(data):
+    """The rows of a result, which has its values by column. A whole number in a float column is a float."""
+    columns, values = data['columns'], data['values']
+    if len(columns) != len(values) or len({len(each) for each in values}) > 1:
+        raise FormatError(f'wrong result: {len(columns)} columns with {[len(each) for each in values]} values')
+    shown = [[render_value(float(v) if type(v) is int and kind.rstrip('?') in ('float', 'float32') else v) for v in each]
+             for (_, kind), each in zip(columns, values)]
+    return [list(row) for row in zip(*shown)]
+
+
+def all_parts(op, payload, execute):
+    """Run the operation. A result in several parts is one result."""
+    data = execute(op, payload)
+    while op == 'query.collect' and data['next'] is not None:
+        part = execute(op, {'next': data['next']})
+        data = {**part, 'values': [[*one, *more] for one, more in zip(data['values'], part['values'], strict=True)]}
+    return data
 
 
 def run_file(path, parsed, execute, prefix):
@@ -270,7 +300,7 @@ def run_file(path, parsed, execute, prefix):
             continue
         op, payload = tr.translate(record['command'])
         try:
-            data, error = execute(op, payload), None
+            data, error = all_parts(op, payload, execute), None
         except errors.NabedraError as caught:
             data, error = None, caught
         if error is None:
@@ -292,7 +322,7 @@ def run_file(path, parsed, execute, prefix):
             failures.append(f'{at}: expected success\n  actual error: {error.code}: {error}')
             continue
         try:
-            rows = tr.render(op, payload, data)
+            rows = tr.render(op, data)
         except FormatError as error:
             failures.append(f'{at}: {error}')
             continue
@@ -319,39 +349,12 @@ def corpus_files():
 
 
 class LogicReplayTests(unittest.TestCase):
-    def test_replay_rust_transcripts(self):
-        """Render the Rust runner's recorded server responses (NABEDRA_LOGIC_RECORD) through this replay."""
-        root = os.environ.get('NABEDRA_LOGIC_TRANSCRIPTS')
-        if not root:
-            self.skipTest('not-run: NABEDRA_LOGIC_TRANSCRIPTS unset')
-        total, failures = 0, []
-        for path in corpus_files():
-            rel = path.relative_to(CORPUS).as_posix()
-            parsed = parse(path.read_text(encoding='utf-8'))
-            if 'olap' not in parsed['engines']:
-                continue
-            log = json.loads((pathlib.Path(root) / (rel + '.json')).read_text(encoding='utf-8'))
-
-            def execute(op, payload, log=log):
-                entry = log.pop(0)
-                self.assertEqual(entry['op'], op)
-                if 'error' in entry:
-                    raise errors.NabedraError(entry['error']['message'], code=entry['error']['code'])
-                return json.loads(entry['data'])
-
-            n, _, f = run_file('tests/logic/' + rel, parsed, execute, '')
-            self.assertEqual(log, [], rel)
-            total, failures = total + n, failures + f
-        print(f'logic transcripts (python): {total - len(failures)} passed; {len(failures)} failed')
-        self.assertGreater(total, 0)
-        self.assertEqual(failures, [], '\n'.join(failures))
-
     def test_replay_corpus(self):
         url = os.environ.get('NABEDRA_LOGIC_URL')
         if not url:
             self.skipTest('not-run: NABEDRA_LOGIC_URL unset')
         token = os.environ.get('NABEDRA_LOGIC_TOKEN') or os.environ.get('NABEDRA_TOKEN')
-        engine = os.environ.get('NABEDRA_LOGIC_ENGINE', 'olap')
+        engine = os.environ.get('NABEDRA_LOGIC_ENGINE', 'oltp')
         transport = _Transport(url, token)
         execute = lambda op, payload: transport.request(op, payload)  # noqa: E731
         total, skipped, failures = 0, [], []

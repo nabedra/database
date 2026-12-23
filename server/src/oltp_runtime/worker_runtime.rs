@@ -4,8 +4,8 @@ mod admission_cleanup;
 pub(crate) mod archive;
 mod automatic_split;
 pub(super) mod cold_history;
-pub(crate) mod direct_capability;
 mod deployment;
+pub(crate) mod direct_capability;
 mod direct_gateway;
 mod index_admin;
 mod index_backend;
@@ -711,7 +711,11 @@ impl WorkerRuntime {
                     Ok(Some(_)) => return Ok(None),
                     // The API enrollment was verified before routing. The
                     // internal Status role can retire with the old owner.
-                    Ok(None) | Err(ProtocolError { code: ErrorCode::Unauthorized, .. }) => {
+                    Ok(None)
+                    | Err(ProtocolError {
+                        code: ErrorCode::Unauthorized,
+                        ..
+                    }) => {
                         return Err(unknown());
                     }
                     Err(error) => return Err(error),
@@ -1294,11 +1298,6 @@ impl WorkerRuntime {
                 let budget = crate::oltp::mvcc::request_decode_budget(body.as_ref())?
                     .checked_mul(4)
                     .and_then(|n| n.checked_add(64 << 10))
-                    .and_then(|n| {
-                        super::worker_endpoint::request_raw_clone_bytes(body.as_ref())
-                            .ok()
-                            .and_then(|extra| n.checked_add(extra))
-                    })
                     .ok_or_else(unknown)?;
                 let owner = Arc::new(resources.reserve_scratch(ByteClass::Data, budget)?);
                 let request = protocol::parse_oltp_request(body.as_ref())?;
@@ -1491,11 +1490,12 @@ impl WorkerRuntime {
                 point,
             );
             let result = match &split_retry {
-                Some((deadline, error)) => match nabedra_rt::time::timeout_at(*deadline, planning).await
-                {
-                    Ok(result) => result,
-                    Err(_) => break Err(PlanError::Protocol(error.clone())),
-                },
+                Some((deadline, error)) => {
+                    match nabedra_rt::time::timeout_at(*deadline, planning).await {
+                        Ok(result) => result,
+                        Err(_) => break Err(PlanError::Protocol(error.clone())),
+                    }
+                }
                 None => planning.await,
             };
             let error = match result {
@@ -1564,12 +1564,10 @@ impl WorkerRuntime {
                 }
                 other => break Err(other),
             }
-            if txn.attempt > 1
-                && {
-                    let since = *blocked_since.get_or_insert_with(nabedra_rt::time::now);
-                    nabedra_rt::time::elapsed(since) >= RETRY_PROGRESS_TIMEOUT
-                }
-            {
+            if txn.attempt > 1 && {
+                let since = *blocked_since.get_or_insert_with(nabedra_rt::time::now);
+                nabedra_rt::time::elapsed(since) >= RETRY_PROGRESS_TIMEOUT
+            } {
                 return Err(unknown());
             }
             nabedra_rt::time::sleep(std::time::Duration::from_millis(2)).await;
@@ -2462,9 +2460,7 @@ impl crate::oltp_replication::queue_access::NeverAcceptedAdmission for VerifiedN
     fn view(&self) -> AuthorityView {
         self.view
     }
-    fn reservation(
-        &self,
-    ) -> crate::oltp_replication::authority::status::IdentityReservation {
+    fn reservation(&self) -> crate::oltp_replication::authority::status::IdentityReservation {
         self.reservation
     }
     fn identity(&self) -> &PinIdentity {

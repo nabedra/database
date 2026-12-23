@@ -753,6 +753,7 @@ mod tests {
             assert!(after.is_none());
             let versions = self.versions.lock().unwrap();
             Ok(VersionPage {
+                modified_ms: Vec::new(),
                 versions: versions
                     .iter()
                     .take(limit)

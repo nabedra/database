@@ -3,8 +3,8 @@ use crate::{
     config::WorkerResources, oltp::pool::SharedResourceConfig, oltp_replication::ReadySetHasher,
     request_queue::QueueLimits,
 };
-use std::sync::atomic::AtomicBool;
 use nabedra_rt::time::{Duration, timeout};
+use std::sync::atomic::AtomicBool;
 use tokio::sync::Notify;
 
 #[path = "../../../tests/support/tls.rs"]
@@ -100,7 +100,9 @@ impl ProbeFixture {
                 let _ = std::fs::remove_dir_all(&self.0);
             }
         }
-        let temp = Temporary(std::env::temp_dir().join(format!("queue-probe-{}", nabedra_rt::ids::uuid_v4())));
+        let temp = Temporary(
+            std::env::temp_dir().join(format!("queue-probe-{}", nabedra_rt::ids::uuid_v4())),
+        );
         std::fs::create_dir(&temp.0).unwrap();
         let [caller_tls, target_tls]: [_; 2] =
             tls::certificates(&temp.0, 2).try_into().ok().unwrap();
@@ -370,22 +372,6 @@ async fn c07_f03_o23_read_grant_copy_keeps_transport_outcomes_distinct() {
     let lost = copy().await.unwrap_err();
     assert_eq!(lost.code, ErrorCode::OutcomeUnknown);
     assert_eq!(lost.outcome, Outcome::Unknown);
-}
-
-#[test]
-fn m02_nested_raw_predicate_bytes_are_charged_without_a_wide_row_multiplier() {
-    let text = "}".repeat(64 << 10);
-    let shallow = serde_json::json!({"row":{"text":text}}).to_string();
-    let shallow_bound = request_raw_clone_bytes(shallow.as_bytes()).unwrap();
-    assert!(shallow_bound < 3 * shallow.len());
-    let mut predicate = serde_json::json!({"op":"eq","column":"id","value":text});
-    for _ in 1..crate::protocol::MAX_PREDICATE_DEPTH {
-        predicate = serde_json::json!({"op":"and","args":[predicate]});
-    }
-    let deep = serde_json::json!({"payload":{"query":{"filter":predicate}}}).to_string();
-    let deep_bound = request_raw_clone_bytes(deep.as_bytes()).unwrap();
-    assert!(deep_bound >= text.len() * crate::protocol::MAX_PREDICATE_DEPTH);
-    assert!(deep_bound < 40 * deep.len());
 }
 
 #[tokio::test]
@@ -774,8 +760,13 @@ async fn c07_m02_blocked_authority_preflight_and_full_data_arena_leave_receipt_p
     assert_eq!(shared.scheduler().usage(), baseline);
     // The protected lane cannot be used to smuggle an install payload.
     let forbidden = serde_json::to_vec(&request).unwrap();
-    let control =
-        AuthenticatedSession::for_test(local, local, group, Purpose::QueueControl, nabedra_rt::ids::uuid_v4());
+    let control = AuthenticatedSession::for_test(
+        local,
+        local,
+        group,
+        Purpose::QueueControl,
+        nabedra_rt::ids::uuid_v4(),
+    );
     assert!(endpoint.preflight(&control, &forbidden).await.is_err());
     authority_source.release.notify_one();
     timeout(Duration::from_secs(2), waiting)

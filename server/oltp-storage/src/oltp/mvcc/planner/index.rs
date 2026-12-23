@@ -1,6 +1,9 @@
-use super::*;
+use super::{
+    query::lower::{Comparison, RowQuery, TailStep},
+    *,
+};
 use crate::oltp::mvcc::index::{
-    IndexDefinition, IndexNameRecord, IndexPage, IndexPhase, IndexRecord, IndexRoot,
+    IndexDefinition, IndexNameRecord, IndexPage, IndexPhase, IndexRecord, IndexRoot, IndexValue,
 };
 use crate::oltp::pool::ScratchLease;
 use serde::{Deserialize, Serialize};
@@ -452,9 +455,9 @@ impl NativePlanner {
 
 pub(super) struct IndexChoice {
     pub record: OwnedRecord<IndexRecord>,
-    pub equality: Page<crate::oltp::mvcc::index::IndexValue>,
-    pub lower: Option<(crate::oltp::mvcc::index::IndexValue, bool)>,
-    pub upper: Option<(crate::oltp::mvcc::index::IndexValue, bool)>,
+    pub equality: Page<IndexValue>,
+    pub lower: Option<(IndexValue, bool)>,
+    pub upper: Option<(IndexValue, bool)>,
     pub cover: Option<Arc<BTreeSet<String>>>,
     pub complete: bool,
     score: usize,
@@ -470,7 +473,7 @@ impl NativePlanner {
         &self,
         pin: &PinnedCatalog,
         table: OwnedRecord<TableRecord>,
-        query: Arc<crate::protocol::Query>,
+        query: Arc<RowQuery>,
         count: bool,
         primary_range: bool,
         owner: Arc<ScratchLease>,
@@ -488,17 +491,7 @@ impl NativePlanner {
         let Some(first_page) = root.and_then(|r| r.first_page) else {
             return Ok(None);
         };
-        let schema = table.clone();
-        let request = query.clone();
-        let required = self
-            .cpu(owner.clone(), move || {
-                Ok(Arc::new(required_columns(
-                    &schema.descriptor,
-                    &request,
-                    count,
-                )))
-            })
-            .await?;
+        let required = Arc::new(required_columns(&table.descriptor, &query, count));
         let mut next = Some(first_page);
         let mut best: Option<IndexChoice> = None;
         while let Some(page_id) = next {
@@ -548,39 +541,24 @@ impl NativePlanner {
                     .cpu(owner.clone(), move || {
                         record.definition.validate(&captured.descriptor)?;
                         let physical = record.definition.physical_columns(&captured.descriptor);
-                        let mut comparisons = Vec::new();
-                        if let Some(p) = &request.filter {
-                            conjuncts(p, &mut comparisons)
-                        }
                         let mut equality = Vec::new();
                         let (mut lower, mut upper) = (None, None);
                         for column in physical {
-                            if let Some(eq) = comparisons.iter().find(|p| {
-                                p.column == column.as_str()
-                                    && p.op == protocol::ComparisonOp::Eq
-                                    && exact_index_scalar(
-                                        captured.descriptor.schema[column.as_str()],
-                                        &p.value,
-                                    )
-                            }) {
-                                equality.push(crate::oltp::mvcc::index::IndexValue::from_scalar(
-                                    &eq.value,
-                                )?);
+                            let tests = request
+                                .tests
+                                .iter()
+                                .filter(|test| test.column == column.as_str());
+                            if let Some(eq) =
+                                tests.clone().find(|test| test.comparison == Comparison::Eq)
+                            {
+                                equality.push(IndexValue::from_scalar(&eq.value)?);
                                 continue;
                             }
-                            for p in comparisons.iter().filter(|p| {
-                                p.column == column.as_str()
-                                    && exact_index_scalar(
-                                        captured.descriptor.schema[column.as_str()],
-                                        &p.value,
-                                    )
-                            }) {
-                                use protocol::ComparisonOp::*;
-                                let candidate =
-                                    crate::oltp::mvcc::index::IndexValue::from_scalar(&p.value)?;
-                                match p.op {
-                                    Gt | Ge => {
-                                        let inclusive = p.op == Ge;
+                            for test in tests {
+                                let candidate = IndexValue::from_scalar(&test.value)?;
+                                match test.comparison {
+                                    Comparison::Gt | Comparison::Ge => {
+                                        let inclusive = test.comparison == Comparison::Ge;
                                         if lower.as_ref().is_none_or(|(old, inc)| {
                                             candidate > *old
                                                 || (candidate == *old && *inc && !inclusive)
@@ -588,8 +566,8 @@ impl NativePlanner {
                                             lower = Some((candidate, inclusive));
                                         }
                                     }
-                                    Lt | Le => {
-                                        let inclusive = p.op == Le;
+                                    Comparison::Lt | Comparison::Le => {
+                                        let inclusive = test.comparison == Comparison::Le;
                                         if upper.as_ref().is_none_or(|(old, inc)| {
                                             candidate < *old
                                                 || (candidate == *old && *inc && !inclusive)
@@ -597,8 +575,15 @@ impl NativePlanner {
                                             upper = Some((candidate, inclusive));
                                         }
                                     }
-                                    _ => {}
+                                    Comparison::Eq | Comparison::Ne => {}
                                 }
+                            }
+                            // Empty values come last, and no comparison holds for them.
+                            if lower.is_some()
+                                && upper.is_none()
+                                && captured.descriptor.is_nullable(column.as_str())
+                            {
+                                upper = Some((IndexValue::Null, false));
                             }
                             break;
                         }
@@ -645,55 +630,21 @@ impl NativePlanner {
         Ok(best)
     }
 }
-fn conjuncts<'a>(predicate: &'a protocol::Predicate, out: &mut Vec<&'a protocol::Comparison>) {
-    match predicate {
-        protocol::Predicate::Comparison(p) => out.push(p),
-        protocol::Predicate::Logical(protocol::LogicalPredicate::And { args }) => {
-            for p in args {
-                conjuncts(p, out)
-            }
-        }
-        _ => {}
-    }
-}
-fn required_columns(
-    table: &TableDescriptor,
-    query: &protocol::Query,
-    count: bool,
-) -> BTreeSet<String> {
-    fn predicate(p: &protocol::Predicate, fields: &mut BTreeSet<String>) {
-        match p {
-            protocol::Predicate::Comparison(p) => {
-                fields.insert(p.column.clone());
-            }
-            protocol::Predicate::Null(p) => {
-                fields.insert(p.column().to_owned());
-            }
-            protocol::Predicate::Logical(
-                protocol::LogicalPredicate::And { args } | protocol::LogicalPredicate::Or { args },
-            ) => {
-                for p in args {
-                    predicate(p, fields)
-                }
-            }
-            protocol::Predicate::Logical(protocol::LogicalPredicate::Not { arg }) => {
-                predicate(arg, fields)
-            }
-        }
-    }
-    let mut fields = BTreeSet::new();
-    fields.insert(table.key.clone());
+fn required_columns(table: &TableDescriptor, query: &RowQuery, count: bool) -> BTreeSet<String> {
+    let mut fields = BTreeSet::from([table.key.clone()]);
     if !count {
-        match &query.select {
-            Some(cols) => fields.extend(cols.iter().cloned()),
-            None => fields.extend(table.schema.keys().cloned()),
-        }
-        if let Some(order) = &query.order_by {
-            fields.insert(order.column.clone());
-        }
+        fields.extend(query.output.iter().map(|output| output.column.clone()));
+        fields.extend(query.order.iter().map(|order| order.column.clone()));
     }
     if let Some(filter) = &query.filter {
-        predicate(filter, &mut fields)
+        filter.columns(&mut fields);
+    }
+    for step in &query.tail {
+        match step {
+            TailStep::Where(condition) => condition.columns(&mut fields),
+            TailStep::Sort(order) => fields.extend(order.iter().map(|order| order.column.clone())),
+            TailStep::Limit { .. } => {}
+        }
     }
     fields
 }
@@ -705,17 +656,4 @@ impl NativePlanner {
     ) -> Result<Arc<ParticipantHandle>, ProtocolError> {
         self.resolver.participant(group).await
     }
-}
-
-/// Mixed integer/float predicates retain the shared exact comparator as a
-/// residual. Seeking a differently tagged or rounded scalar could exclude a
-/// valid boundary, including float(2^63) > int64::MAX.
-fn exact_index_scalar(kind: protocol::ColumnType, scalar: &protocol::Scalar) -> bool {
-    matches!(
-        (kind, scalar),
-        (protocol::ColumnType::Int64, protocol::Scalar::Int64(_))
-            | (protocol::ColumnType::Float64, protocol::Scalar::Float64(_))
-            | (protocol::ColumnType::Bool, protocol::Scalar::Bool(_))
-            | (protocol::ColumnType::Utf8, protocol::Scalar::Utf8(_))
-    )
 }

@@ -19,6 +19,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'orm/python/src'))
 from nabedra import Database, NabedraError
+from oltp_tables import open_table
 
 
 def decode(value):
@@ -78,7 +79,7 @@ def main():
     program = json.loads(args.program.read_text())
     db = Database(url=args.url, token=os.environ['NABEDRA_TEST_TOKEN'], database=args.database,
                   ca_file=args.ca_file, timeout=30)
-    table = db.table(args.table)
+    table = open_table(db, args.table)
     print(json.dumps({'ready': True}), flush=True)
     results = []
     for section in program['sections']:

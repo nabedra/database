@@ -25,6 +25,10 @@ pub(crate) fn pin_ended() -> crate::protocol::ProtocolError {
         crate::protocol::Outcome::NotApplied,
     )
 }
+/// Another attempt with the same pins can't answer.
+pub(crate) fn is_pin_ended(error: &crate::protocol::ProtocolError) -> bool {
+    error.message == PIN_ENDED
+}
 impl std::fmt::Display for StorageError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {

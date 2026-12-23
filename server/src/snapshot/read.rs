@@ -2,12 +2,17 @@ use super::{
     budget::{self, Decoded},
     check_envelope, footer, key_ref, limit, logical_field, range_contains, row_base, scalar,
     stored, stored_validation,
+    sums::Sums,
 };
 use crate::{
-    protocol::{self, ColumnId, ColumnType, ProtocolError, Row, TableDescriptor},
+    columns::{
+        self,
+        pieces::{self, Pieces},
+    },
+    protocol::{self, ColumnId, ProtocolError, Row, TableDescriptor},
     storage::PartitionFile,
 };
-use arrow_array::{RecordBatch, RecordBatchOptions, new_null_array};
+use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions, new_null_array};
 use arrow_schema::Schema;
 use bytes::Bytes;
 use parquet::{
@@ -15,11 +20,11 @@ use parquet::{
         ProjectionMask,
         arrow_reader::{
             ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReader,
-            ParquetRecordBatchReaderBuilder,
+            ParquetRecordBatchReaderBuilder, RowSelection, statistics::StatisticsConverter,
         },
     },
-    basic::{Compression, Type},
-    file::metadata::{ParquetMetaData, ParquetMetaDataReader},
+    basic::{Compression, ConvertedType, LogicalType, Type},
+    file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -30,10 +35,26 @@ use std::{
 const PROJECTED_BATCH_ROWS: usize = 64;
 const FULL_BATCH_ROWS: usize = 1024;
 
+/// A column of the file: a live one, or one the table has dropped since.
 struct Physical<'a> {
     name: &'a str,
-    ty: ColumnType,
     nullable: bool,
+    leaves: Range<usize>,
+}
+
+/// Values of one plain kind. A column of a list or a record type has one for each of its fields.
+struct Leaf {
+    kind: Kind,
+    max_def: i16,
+    max_rep: i16,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Text,
+    Bytes,
+    Bool,
+    Fixed(usize),
 }
 
 pub(super) struct Shard {
@@ -54,7 +75,7 @@ impl Shard {
     ) -> Result<Self, ProtocolError> {
         table.validate().map_err(stored_validation)?;
         let footer = check_envelope(&bytes)?;
-        let shape = footer::validate(footer, protocol::MAX_SCHEMA_COLUMNS)?;
+        let shape = footer::validate(footer, protocol::MAX_SCHEMA_LEAVES)?;
         let resident = budget::metadata(footer.len(), shape.columns, shape.groups)?;
         charge(Decoded::new(resident, 0, 0)?, bytes.len())?;
         let data_end = bytes.len() - 8 - footer.len();
@@ -69,11 +90,12 @@ impl Shard {
         if expected_rows.is_some_and(|expected| expected != count as u64) {
             return Err(stored());
         }
-        let (physical, logical_to_physical) = bind_columns(table, &metadata)?;
+        let (physical, leaves, logical_to_physical) = bind_columns(table, &metadata)?;
         let payload = preflight(
             &bytes[..data_end],
             &metadata,
             &physical,
+            &leaves,
             count,
             &mut decoded,
         )?;
@@ -81,9 +103,11 @@ impl Shard {
         let options = ArrowReaderOptions::new().with_skip_arrow_metadata(true);
         let metadata =
             ArrowReaderMetadata::try_new(metadata.clone(), options).map_err(|_| stored())?;
-        // Never allow a logical annotation to select a different Arrow decoder.
-        for (field, col) in metadata.schema().fields().iter().zip(&physical) {
-            if field.data_type() != &super::data_type(col.ty) || field.is_nullable() != col.nullable
+        // The file's own types decide how Arrow reads it, so they have to be the table's, inside lists
+        // and records too. A column that the table has dropped is never read.
+        for (index, ty) in logical_to_physical.iter().zip(table.schema.values()) {
+            if let Some(index) = index
+                && metadata.schema().field(*index).data_type() != &columns::data_type(ty)
             {
                 return Err(stored());
             }
@@ -155,14 +179,14 @@ impl Shard {
             self.bytes.clone(),
             self.metadata.clone(),
         );
-        let mask = ProjectionMask::leaves(builder.parquet_schema(), physical.iter().copied());
+        let mask = ProjectionMask::roots(builder.parquet_schema(), physical.iter().copied());
         let schema = Arc::new(Schema::new(
             table
                 .schema
                 .iter()
                 .enumerate()
                 .filter(|(index, _)| columns.contains(index))
-                .map(|(_, (name, ty))| logical_field(table, name, *ty))
+                .map(|(_, (name, ty))| logical_field(table, name, ty))
                 .collect::<Vec<_>>(),
         ));
         let mapping = columns
@@ -201,50 +225,75 @@ fn charge(decoded: Decoded, encoded: usize) -> Result<(), ProtocolError> {
     crate::scheduling::check_task_memory(bytes as u64)
 }
 
+type Bound<'a> = (Vec<Physical<'a>>, Vec<Leaf>, Vec<Option<usize>>);
+
 fn bind_columns<'a>(
     table: &TableDescriptor,
     metadata: &'a ParquetMetaData,
-) -> Result<(Vec<Physical<'a>>, Vec<Option<usize>>), ProtocolError> {
+) -> Result<Bound<'a>, ProtocolError> {
     let descriptor = metadata.file_metadata().schema_descr();
     let mut by_id = BTreeMap::<ColumnId, usize>::new();
     let mut by_name = BTreeMap::new();
     let stable = !table.column_ids.is_empty();
-    let mut physical = Vec::new();
-    for (index, col) in descriptor.columns().iter().enumerate() {
+    let leaves = descriptor
+        .columns()
+        .iter()
+        .map(|col| {
+            let kind = match col.physical_type() {
+                Type::BYTE_ARRAY
+                    if matches!(col.logical_type_ref(), Some(LogicalType::String))
+                        || col.converted_type() == ConvertedType::UTF8 =>
+                {
+                    Kind::Text
+                }
+                Type::BYTE_ARRAY => Kind::Bytes,
+                Type::BOOLEAN => Kind::Bool,
+                Type::INT32 | Type::FLOAT => Kind::Fixed(4),
+                Type::INT64 | Type::DOUBLE => Kind::Fixed(8),
+                Type::FIXED_LEN_BYTE_ARRAY => {
+                    Kind::Fixed(usize::try_from(col.type_length()).map_err(|_| stored())?)
+                }
+                Type::INT96 => return Err(stored()),
+            };
+            Ok(Leaf {
+                kind,
+                max_def: col.max_def_level(),
+                max_rep: col.max_rep_level(),
+            })
+        })
+        .collect::<Result<Vec<_>, ProtocolError>>()?;
+    let mut physical: Vec<Physical<'a>> = Vec::new();
+    for index in 0..leaves.len() {
+        let root = descriptor.get_column_root_idx(index);
+        if let Some(column) = physical.get_mut(root) {
+            column.leaves.end = index + 1;
+            continue;
+        }
+        let column = descriptor.get_column_root(index);
         let name = if stable {
-            let (id, name) = col
+            let (id, name) = column
                 .name()
                 .strip_prefix('#')
                 .and_then(|s| s.split_once(':'))
                 .ok_or_else(stored)?;
             let id: ColumnId = id.parse().map_err(|_| stored())?;
-            if super::physical_name_for_id(id, name) != col.name()
-                || by_id.insert(id, index).is_some()
+            if super::physical_name_for_id(id, name) != column.name()
+                || by_id.insert(id, root).is_some()
             {
                 return Err(stored());
             }
             name
         } else {
-            if by_name.insert(col.name(), index).is_some() {
+            if by_name.insert(column.name(), root).is_some() {
                 return Err(stored());
             }
-            col.name()
+            column.name()
         };
         protocol::validate_identifier(name).map_err(stored_validation)?;
-        let ty = match col.physical_type() {
-            Type::BYTE_ARRAY => ColumnType::Utf8,
-            Type::INT64 => ColumnType::Int64,
-            Type::DOUBLE => ColumnType::Float64,
-            Type::BOOLEAN => ColumnType::Bool,
-            _ => return Err(stored()),
-        };
-        if col.max_rep_level() != 0 || !matches!(col.max_def_level(), 0 | 1) {
-            return Err(stored());
-        }
         physical.push(Physical {
             name,
-            ty,
-            nullable: col.max_def_level() == 1,
+            nullable: column.is_optional(),
+            leaves: index..index + 1,
         });
     }
     if !stable && by_name.len() != table.schema.len() {
@@ -253,25 +302,23 @@ fn bind_columns<'a>(
 
     let mapping = table
         .schema
-        .iter()
-        .map(|(name, ty)| {
+        .keys()
+        .map(|name| {
             let index = if stable {
                 by_id.get(&table.column_ids[name])
             } else {
                 by_name.get(name.as_str())
             }
             .copied();
-            let nullable = table.nullable_columns.contains(name);
+            let nullable = table.is_nullable(name);
             match index {
-                Some(i) if physical[i].ty == *ty && (!physical[i].nullable || nullable) => {
-                    Ok(index)
-                }
+                Some(i) if !physical[i].nullable || nullable => Ok(index),
                 None if stable && nullable => Ok(None),
                 _ => Err(stored()),
             }
         })
         .collect::<Result<Vec<_>, _>>()?;
-    Ok((physical, mapping))
+    Ok((physical, leaves, mapping))
 }
 
 pub(crate) struct ShardBatches {
@@ -307,6 +354,302 @@ impl Iterator for ShardBatches {
     }
 }
 
+/// A shard whose digest or checksums say that it is as this server wrote it, read by column. It trusts
+/// that, so it doesn't walk through every page first.
+#[derive(Clone)]
+pub(crate) struct ColumnFile {
+    pieces: Pieces,
+    metadata: ArrowReaderMetadata,
+    logical_to_physical: Vec<Option<usize>>,
+    rows: usize,
+    sums: Option<Sums>,
+}
+
+/// What the end of a file says.
+pub(crate) enum Ending {
+    /// These bytes have to come first.
+    Needs(Range<u64>),
+    /// It has no checksums, so only all of it can be checked.
+    Whole,
+    File(Box<ColumnFile>),
+}
+
+impl ColumnFile {
+    /// All of a file whose digest was checked.
+    pub(crate) fn open(
+        table: &TableDescriptor,
+        bytes: Bytes,
+        expected_rows: u64,
+    ) -> Result<Self, ProtocolError> {
+        let footer = check_envelope(&bytes)?;
+        footer::validate(footer, protocol::MAX_SCHEMA_LEAVES)?;
+        let metadata = ParquetMetaDataReader::new()
+            .with_page_index_policy(PageIndexPolicy::Optional)
+            .parse_and_finish(&bytes)
+            .map_err(|_| stored())?;
+        Self::bind(table, Pieces::whole(bytes), metadata, expected_rows, None)
+    }
+
+    /// A file of which some bytes came, among them its last ones.
+    pub(crate) fn from_end(
+        table: &TableDescriptor,
+        pieces: &Pieces,
+        expected_rows: u64,
+    ) -> Result<Ending, ProtocolError> {
+        let length = pieces.length();
+        let last = length.checked_sub(8).filter(|at| *at >= 4);
+        let last = last.ok_or_else(stored)?;
+        let Some(end) = pieces.get(last..length) else {
+            return Ok(Ending::Needs(last..length));
+        };
+        let size = u32::from_le_bytes([end[0], end[1], end[2], end[3]]) as u64;
+        if &end[4..] != b"PAR1" || size > last - 4 {
+            return Err(stored());
+        }
+        if size > super::MAX_FOOTER_BYTES as u64 {
+            return Err(limit());
+        }
+        let Some(footer) = pieces.get(last - size..last) else {
+            return Ok(Ending::Needs(last - size..last));
+        };
+        footer::validate(&footer, protocol::MAX_SCHEMA_LEAVES)?;
+        let metadata = ParquetMetaDataReader::decode_metadata(&footer).map_err(|_| stored())?;
+        let Some(sums) = Sums::of(&metadata) else {
+            return Ok(Ending::Whole);
+        };
+        if sums.end() > last - size {
+            return Err(stored());
+        }
+        let Some(tail) = pieces.get(sums.end()..length) else {
+            return Ok(Ending::Needs(sums.end()..length));
+        };
+        if !Sums::is_tail(&tail) {
+            return Err(stored());
+        }
+        let mut reader = ParquetMetaDataReader::new_with_metadata(metadata)
+            .with_page_index_policy(PageIndexPolicy::Optional);
+        let read = reader.read_page_indexes(pieces);
+        let metadata = read.and_then(|()| reader.finish()).map_err(|_| stored())?;
+        let file = Self::bind(table, pieces.clone(), metadata, expected_rows, Some(sums))?;
+        Ok(Ending::File(Box::new(file)))
+    }
+
+    fn bind(
+        table: &TableDescriptor,
+        pieces: Pieces,
+        metadata: ParquetMetaData,
+        expected_rows: u64,
+        sums: Option<Sums>,
+    ) -> Result<Self, ProtocolError> {
+        if metadata.file_metadata().num_rows() as u64 != expected_rows {
+            return Err(stored());
+        }
+        let (_, _, logical_to_physical) = bind_columns(table, &metadata)?;
+        let options = ArrowReaderOptions::new().with_skip_arrow_metadata(true);
+        let metadata =
+            ArrowReaderMetadata::try_new(Arc::new(metadata), options).map_err(|_| stored())?;
+        for (index, ty) in logical_to_physical.iter().zip(table.schema.values()) {
+            if let Some(index) = index
+                && metadata.schema().field(*index).data_type() != &columns::data_type(ty)
+            {
+                return Err(stored());
+            }
+        }
+        Ok(Self {
+            rows: usize::try_from(expected_rows).map_err(|_| stored())?,
+            pieces,
+            metadata,
+            logical_to_physical,
+            sums,
+        })
+    }
+
+    /// The same file with more of its bytes, which are checked.
+    pub(crate) fn with(&self, more: &Pieces) -> Result<Self, ProtocolError> {
+        let mut file = self.clone();
+        for (start, bytes) in more.parts() {
+            if !self
+                .sums
+                .as_ref()
+                .is_some_and(|sums| sums.matches(*start, bytes))
+            {
+                return Err(stored());
+            }
+            file.pieces.add(*start, bytes.clone());
+        }
+        Ok(file)
+    }
+
+    pub(crate) fn pieces(&self) -> &Pieces {
+        &self.pieces
+    }
+
+    /// What to ask the bucket for to read these columns of these rows.
+    pub(crate) fn requests(&self, columns: &[usize], rows: &[Range<usize>]) -> Vec<Range<u64>> {
+        let Some(sums) = &self.sums else {
+            return Vec::new();
+        };
+        let roots: BTreeSet<_> = columns
+            .iter()
+            .filter_map(|column| self.logical_to_physical[*column])
+            .collect();
+        let descriptor = self.metadata.parquet_schema();
+        let leaves = (0..descriptor.num_columns())
+            .filter(|leaf| roots.contains(&descriptor.get_column_root_idx(*leaf)));
+        let leaves: Vec<_> = leaves.collect();
+        let metadata = self.metadata.metadata();
+        let mut wanted = Vec::new();
+        let mut first = 0;
+        for (at, group) in metadata.row_groups().iter().enumerate() {
+            let count = group.num_rows() as usize;
+            let own = first..first + count;
+            first = own.end;
+            if !meet(&own, rows) {
+                continue;
+            }
+            for leaf in &leaves {
+                let (start, length) = group.column(*leaf).byte_range();
+                let pages = metadata
+                    .page_index()
+                    .and_then(|index| index.offset_index(at, *leaf));
+                let Some(pages) = pages else {
+                    wanted.push(start..start + length);
+                    continue;
+                };
+                let pages = pages.page_locations();
+                for (place, page) in pages.iter().enumerate() {
+                    let next = pages.get(place + 1);
+                    let from = own.start + page.first_row_index as usize;
+                    let to = next.map_or(own.end, |next| own.start + next.first_row_index as usize);
+                    if meet(&(from..to), rows) {
+                        let start = page.offset as u64;
+                        wanted.push(start..start + page.compressed_page_size as u64);
+                    }
+                }
+            }
+        }
+        let wanted = pieces::requests(wanted, super::sums::BLOCK_BYTES, sums.end());
+        self.pieces.missing(&wanted)
+    }
+
+    /// The smallest and the largest value of a column, for each row group. Empty where the file
+    /// doesn't say.
+    pub(crate) fn bounds(&self, column: usize) -> Option<(ArrayRef, ArrayRef)> {
+        let statistics = self.statistics(column)?;
+        let groups = self.metadata.metadata().row_groups();
+        Some((
+            statistics.row_group_mins(groups).ok()?,
+            statistics.row_group_maxes(groups).ok()?,
+        ))
+    }
+
+    fn statistics(&self, column: usize) -> Option<StatisticsConverter<'_>> {
+        let physical = (*self.logical_to_physical.get(column)?)?;
+        StatisticsConverter::try_new(
+            self.metadata.schema().field(physical).name(),
+            self.metadata.schema(),
+            self.metadata.parquet_schema(),
+        )
+        .ok()
+    }
+
+    /// The same for each page of these columns, with the rows of each page. Nothing when the file
+    /// doesn't say, or when the pages of the columns have different rows.
+    pub(crate) fn page_bounds(&self, columns: &[usize]) -> Option<PageBounds> {
+        let metadata = self.metadata.metadata();
+        let index = metadata.page_index()?;
+        let groups: Vec<_> = (0..metadata.num_row_groups()).collect();
+        let mut rows: Option<Vec<Range<usize>>> = None;
+        let mut bounds = Vec::new();
+        for column in columns {
+            let statistics = self.statistics(*column)?;
+            let leaf = statistics.parquet_column_index()?;
+            let mut own = Vec::new();
+            let mut first = 0;
+            for group in &groups {
+                let end = first + metadata.row_group(*group).num_rows() as usize;
+                index.column_index(*group, leaf)?;
+                let pages = index.offset_index(*group, leaf)?.page_locations();
+                for (place, page) in pages.iter().enumerate() {
+                    let next = pages.get(place + 1);
+                    own.push(
+                        first + page.first_row_index as usize
+                            ..next.map_or(end, |next| first + next.first_row_index as usize),
+                    );
+                }
+                first = end;
+            }
+            if rows.as_ref().is_some_and(|rows| *rows != own) {
+                return None;
+            }
+            rows = Some(own);
+            bounds.push((
+                statistics.data_page_mins(index.as_ref(), &groups).ok()?,
+                statistics.data_page_maxes(index.as_ref(), &groups).ok()?,
+            ));
+        }
+        Some((rows?, bounds))
+    }
+
+    pub(crate) fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// Some columns, in ascending order, of some rows, whose bytes have come.
+    pub(crate) fn batches(
+        self,
+        table: &TableDescriptor,
+        columns: &[usize],
+        rows: &[Range<usize>],
+    ) -> Result<ShardBatches, ProtocolError> {
+        const BATCH_ROWS: usize = 8192;
+        let physical: BTreeSet<_> = columns
+            .iter()
+            .filter_map(|column| self.logical_to_physical[*column])
+            .collect();
+        let builder =
+            ParquetRecordBatchReaderBuilder::new_with_metadata(self.pieces, self.metadata);
+        let mask = ProjectionMask::roots(builder.parquet_schema(), physical.iter().copied());
+        let schema = Arc::new(Schema::new(
+            columns
+                .iter()
+                .map(|column| {
+                    let (name, ty) = table.schema.iter().nth(*column).ok_or_else(stored)?;
+                    Ok(logical_field(table, name, ty))
+                })
+                .collect::<Result<Vec<_>, ProtocolError>>()?,
+        ));
+        let mapping = columns
+            .iter()
+            .map(|column| {
+                self.logical_to_physical[*column].map(|index| physical.range(..index).count())
+            })
+            .collect();
+        let mut builder = builder.with_projection(mask).with_batch_size(BATCH_ROWS);
+        if rows != std::slice::from_ref(&(0..self.rows)) {
+            builder = builder.with_row_selection(RowSelection::from_consecutive_ranges(
+                rows.iter().filter(|range| !range.is_empty()).cloned(),
+                self.rows,
+            ));
+        }
+        Ok(ShardBatches {
+            reader: builder.build().map_err(|_| stored())?,
+            schema,
+            mapping,
+        })
+    }
+}
+
+/// The rows of each page, and the smallest and largest value of each column in it.
+pub(crate) type PageBounds = (Vec<Range<usize>>, Vec<(ArrayRef, ArrayRef)>);
+
+/// Whether some of the rows are in one of the ranges.
+fn meet(own: &Range<usize>, ranges: &[Range<usize>]) -> bool {
+    ranges
+        .iter()
+        .any(|range| range.start.max(own.start) < range.end.min(own.end))
+}
+
 pub(crate) fn partition_batches(
     table: &TableDescriptor,
     bytes: Bytes,
@@ -324,8 +667,9 @@ pub(super) fn decode(
     part: Option<&PartitionFile>,
 ) -> Result<Vec<Row>, ProtocolError> {
     let shard = if let Some(part) = part {
-        let key_type = *table.schema.get(&table.key).ok_or_else(stored)?;
-        part.range.validate(key_type).map_err(|_| stored())?;
+        part.range
+            .validate(table.key_type())
+            .map_err(|_| stored())?;
         let shard = Shard::open_partition(table, bytes, part.row_count)?;
         shard.verify_file(part)?;
         shard
@@ -345,7 +689,7 @@ pub(super) fn decode(
                 .schema
                 .iter()
                 .zip(batch.columns())
-                .map(|((name, ty), array)| Ok((name.clone(), scalar(array, *ty, index)?)))
+                .map(|((name, ty), array)| Ok((name.clone(), scalar(array, ty, index)?)))
                 .collect::<Result<Row, ProtocolError>>()?;
             if let Some(part) = part {
                 let key = key_ref(table, &row);
@@ -378,6 +722,7 @@ fn preflight(
     bytes: &[u8],
     metadata: &ParquetMetaData,
     physical: &[Physical<'_>],
+    leaves: &[Leaf],
     count: usize,
     decoded: &mut Decoded,
 ) -> Result<usize, ProtocolError> {
@@ -392,12 +737,13 @@ fn preflight(
         if rows == 0 || total_rows > count {
             return Err(stored());
         }
-        for (col, meta) in physical.iter().zip(group.columns()) {
+        for (leaf, meta) in leaves.iter().zip(group.columns()) {
             if meta.uncompressed_size() > super::MAX_DECODED_PARTITION_BYTES as i64 {
                 return Err(limit());
             }
             if meta.compression() != Compression::UNCOMPRESSED
-                || meta.num_values() != group.num_rows()
+                || meta.num_values() < group.num_rows()
+                || (leaf.max_rep == 0 && meta.num_values() != group.num_rows())
                 || meta.dictionary_page_offset().is_some()
                 || meta.uncompressed_size() != meta.compressed_size()
                 || meta.file_path().is_some()
@@ -412,7 +758,9 @@ fn preflight(
             }
             last_end = end;
             let mut chunk = bytes.get(start..end).ok_or_else(stored)?;
-            let mut left = rows;
+            let values = usize::try_from(meta.num_values()).map_err(|_| stored())?;
+            decoded.add_items(values - rows)?;
+            let (mut left, mut started) = (values, 0);
             while !chunk.is_empty() {
                 let (n, mut page, rest) = footer::data_page(chunk)?;
                 chunk = rest;
@@ -420,23 +768,23 @@ fn preflight(
                     return Err(stored());
                 }
                 left -= n;
-                let valid = if col.nullable {
-                    let (length, rest) = page.split_first_chunk::<4>().ok_or_else(stored)?;
-                    let (levels, data) = rest
-                        .split_at_checked(u32::from_le_bytes(*length) as usize)
-                        .ok_or_else(stored)?;
-                    page = data;
-                    count_present(levels, n)?
-                } else {
-                    n
+                // A value that repeats nothing starts a row.
+                started += match leaf.max_rep {
+                    0 => n,
+                    max => count_levels(levels(&mut page)?, n, max, 0)?,
                 };
-                let bytes = plain_payload(page, col.ty, valid)?;
-                if col.ty == ColumnType::Utf8 {
+                let valid = match leaf.max_def {
+                    0 => n,
+                    1 => count_present(levels(&mut page)?, n)?,
+                    max => count_levels(levels(&mut page)?, n, max, max)?,
+                };
+                let bytes = plain_payload(page, leaf.kind, valid)?;
+                if matches!(leaf.kind, Kind::Text | Kind::Bytes) {
                     decoded.add_strings(bytes)?;
                 }
                 payload = payload.checked_add(bytes).ok_or_else(limit)?;
             }
-            if left != 0 {
+            if left != 0 || started != rows {
                 return Err(stored());
             }
         }
@@ -447,28 +795,93 @@ fn preflight(
     Ok(payload)
 }
 
+/// Take the levels in front of a page's values, which say how long they are.
+fn levels<'a>(page: &mut &'a [u8]) -> Result<&'a [u8], ProtocolError> {
+    let (length, rest) = page.split_first_chunk::<4>().ok_or_else(stored)?;
+    let (levels, values) = rest
+        .split_at_checked(u32::from_le_bytes(*length) as usize)
+        .ok_or_else(stored)?;
+    *page = values;
+    Ok(levels)
+}
+
+/// The length of a run and whether it is packed.
+fn run_header(input: &mut &[u8]) -> Result<(usize, bool), ProtocolError> {
+    let mut header = 0u32;
+    for shift in (0..35).step_by(7) {
+        let (&byte, rest) = input.split_first().ok_or_else(stored)?;
+        *input = rest;
+        if shift == 28 && byte > 15 {
+            return Err(stored());
+        }
+        header |= u32::from(byte & 127) << shift;
+        if byte & 128 == 0 {
+            break;
+        }
+    }
+    match (header >> 1) as usize {
+        0 => Err(stored()),
+        run => Ok((run, header & 1 == 1)),
+    }
+}
+
+/// How many of `n` levels are `wanted`. Lists and records have levels of more than one bit.
+fn count_levels(mut input: &[u8], n: usize, max: i16, wanted: i16) -> Result<usize, ProtocolError> {
+    let bits = (16 - max.leading_zeros()) as usize;
+    let (max, wanted) = (max as u32, wanted as u32);
+    let (mut found, mut left) = (0, n);
+    while left != 0 {
+        let (run, packed) = run_header(&mut input)?;
+        if !packed {
+            let (value, rest) = input
+                .split_at_checked(bits.div_ceil(8))
+                .ok_or_else(stored)?;
+            input = rest;
+            let value = value
+                .iter()
+                .rev()
+                .fold(0, |value, byte| value << 8 | u32::from(*byte));
+            if value > max || run > left {
+                return Err(stored());
+            }
+            found += run * usize::from(value == wanted);
+            left -= run;
+            continue;
+        }
+        if run > left.div_ceil(8) {
+            return Err(stored());
+        }
+        let (groups, rest) = input.split_at_checked(run * bits).ok_or_else(stored)?;
+        input = rest;
+        let (mut window, mut held) = (0u32, 0);
+        for &byte in groups {
+            window |= u32::from(byte) << held;
+            held += 8;
+            while held >= bits && left != 0 {
+                let value = window & ((1 << bits) - 1);
+                if value > max {
+                    return Err(stored());
+                }
+                found += usize::from(value == wanted);
+                window >>= bits;
+                held -= bits;
+                left -= 1;
+            }
+        }
+    }
+    if !input.is_empty() {
+        return Err(stored());
+    }
+    Ok(found)
+}
+
 /// Definition levels are a one-bit hybrid of RLE and packed groups of eight.
 /// Only the final packed run can include up to seven padding bits.
 fn count_present(mut input: &[u8], mut rows: usize) -> Result<usize, ProtocolError> {
     let mut present = 0;
     while rows != 0 {
-        let mut header = 0u32;
-        for shift in (0..35).step_by(7) {
-            let (&byte, rest) = input.split_first().ok_or_else(stored)?;
-            input = rest;
-            if shift == 28 && byte > 15 {
-                return Err(stored());
-            }
-            header |= u32::from(byte & 127) << shift;
-            if byte & 128 == 0 {
-                break;
-            }
-        }
-        let run = (header >> 1) as usize;
-        if run == 0 {
-            return Err(stored());
-        }
-        if header & 1 == 0 {
+        let (run, packed) = run_header(&mut input)?;
+        if !packed {
             let (&value, rest) = input.split_first().ok_or_else(stored)?;
             if value > 1 || run > rows {
                 return Err(stored());
@@ -495,45 +908,36 @@ fn count_present(mut input: &[u8], mut rows: usize) -> Result<usize, ProtocolErr
     Ok(present)
 }
 
-fn plain_payload(mut buf: &[u8], ty: ColumnType, n: usize) -> Result<usize, ProtocolError> {
-    match ty {
-        ColumnType::Utf8 => {
+fn plain_payload(mut buf: &[u8], kind: Kind, n: usize) -> Result<usize, ProtocolError> {
+    let bytes = match kind {
+        Kind::Text | Kind::Bytes => {
             let mut size = 0usize;
             for _ in 0..n {
                 let (length, rest) = buf.split_first_chunk::<4>().ok_or_else(stored)?;
                 let (value, tail) = rest
                     .split_at_checked(u32::from_le_bytes(*length) as usize)
                     .ok_or_else(stored)?;
-                std::str::from_utf8(value).map_err(|_| stored())?;
+                if kind == Kind::Text {
+                    std::str::from_utf8(value).map_err(|_| stored())?;
+                }
                 size += value.len();
                 buf = tail;
             }
             if !buf.is_empty() {
                 return Err(stored());
             }
-            Ok(size)
+            return Ok(size);
         }
-        ColumnType::Int64 | ColumnType::Float64 => {
-            let bytes = n.checked_mul(8).ok_or_else(limit)?;
-            if buf.len() != bytes {
-                return Err(stored());
-            }
-            if ty == ColumnType::Float64
-                && buf
-                    .as_chunks::<8>()
-                    .0
-                    .iter()
-                    .any(|b| !f64::from_le_bytes(*b).is_finite())
-            {
-                return Err(stored());
-            }
-            Ok(bytes)
-        }
-        ColumnType::Bool => {
+        Kind::Fixed(width) => n.checked_mul(width).ok_or_else(limit)?,
+        Kind::Bool => {
             if buf.len() != n.div_ceil(8) {
                 return Err(stored());
             }
-            Ok(n)
+            return Ok(n);
         }
+    };
+    if buf.len() != bytes {
+        return Err(stored());
     }
+    Ok(bytes)
 }

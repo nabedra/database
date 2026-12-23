@@ -1,13 +1,13 @@
 #![allow(clippy::disallowed_methods)] // integration tests drive real processes and real time; the phase 7 seam covers server/src
 use nabedra_database_server::{
     commit::{Coordinator, PendingObject},
-    protocol::{ColumnType, ErrorCode, Key, Outcome, TableFormat},
+    protocol::{ColumnType, ErrorCode, Key, Outcome, Schema, TableFormat},
     storage::*,
 };
 #[path = "support/storage.rs"]
 mod fake;
 use fake::{Fake, ReadGate};
-use std::{collections::BTreeMap, sync::Arc, task::Poll};
+use std::{sync::Arc, task::Poll};
 use uuid::Uuid;
 
 async fn coordinator() -> Coordinator<Fake> {
@@ -21,7 +21,7 @@ fn create(candidate: &mut Catalog) {
         "users".into(),
         CatalogEntry {
             id,
-            schema: BTreeMap::from([("id".into(), ColumnType::Utf8)]),
+            schema: Schema::from([("id".into(), ColumnType::Utf8)]),
             key: "id".into(),
             format: TableFormat::Parquet,
             data: nabedra_database_server::storage::TableData::Legacy {

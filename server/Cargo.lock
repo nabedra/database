@@ -1893,6 +1893,7 @@ dependencies = [
  "num-bigint",
  "parquet",
  "regex",
+ "serde",
  "serde_json",
  "sha2 0.11.1",
 ]
@@ -1902,17 +1903,21 @@ name = "nabedra-database"
 version = "0.5.1"
 dependencies = [
  "arrow-array",
+ "arrow-buffer",
  "arrow-ipc",
  "arrow-schema",
+ "arrow-select",
  "aws-config",
  "aws-sdk-s3",
  "aws-smithy-http-client",
  "aws-types",
  "axum",
  "axum-server",
+ "base64",
  "bytes",
  "clap",
  "clock-bound-client",
+ "crc32fast",
  "futures-util",
  "hashbrown",
  "http-body",
@@ -1921,8 +1926,10 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "libc",
+ "memchr",
  "mime",
  "nabedra-check",
+ "nabedra-columnar",
  "nabedra-kv",
  "nabedra-oltp-replication",
  "nabedra-oltp-storage",
@@ -1950,6 +1957,7 @@ dependencies = [
  "tower-service",
  "tracing",
  "tracing-subscriber",
+ "twox-hash",
  "uuid",
 ]
 
@@ -2030,6 +2038,7 @@ dependencies = [
 name = "nabedra-protocol"
 version = "0.5.1"
 dependencies = [
+ "base64",
  "num-bigint",
  "serde",
  "serde_json",

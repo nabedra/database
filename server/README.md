@@ -105,11 +105,10 @@ OLTP doesn't need S3 or AWS credentials. Building it needs Rust and a C
 compiler, which `ring` (the TLS crypto library) uses. You don't need a C++
 compiler, CMake or libclang.
 
-OLTP data uses pool format 2, which keeps the store under `<pool>/kv`. Data
-directories from releases before `nabedra-kv` (format 1, or RocksDB files)
-won't open. The server refuses them with an error that names the path and
-leaves them unchanged, and there is no in-place migration, so start those
-workers on empty volumes.
+OLTP data uses pool format 3, which keeps the store under `<pool>/kv`. Data
+directories from versions before 0.6 won't open. The server refuses them with
+an error that names the path and leaves them unchanged, and there is no
+migration, so start those workers on empty volumes.
 
 A standalone OLTP server has one worker and one data directory:
 

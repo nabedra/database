@@ -421,7 +421,7 @@ async fn exercise_shared_worker(two_workers: bool, partition_outage: bool) {
             .unwrap()
     });
     let request_id = id(100);
-    let body=serde_json::to_vec(&json!({"request_id":request_id,"operation":"table.create","payload":{"name":"same","schema":{"id":"int64","value":"utf8"},"key":"id","format":"parquet"}})).unwrap();
+    let body=serde_json::to_vec(&json!({"request_id":request_id,"operation":"table.create","payload":{"name":"same","columns":[["id", "int"], ["value", "text"]],"key":"id","format":"parquet"}})).unwrap();
 
     let tenants = [&a, &b];
     let table_id = Box::pin(check_metadata(

@@ -2,7 +2,8 @@
 //!
 //! Real here: SWIM's core, [`Lead`] with its lease, its losses and its clean-up, the control root,
 //! the catalog with its fence, the pins and the reads that follow them, and the commit protocol of a
-//! table. Every machine is a node of the simulated world with a clock of its own, so a freeze stops
+//! table. A query reads one table or two at one moment, some results are read on in pages, and a save
+//! writes what a long query of one or two tables gives. Every machine is a node of the simulated world with a clock of its own, so a freeze stops
 //! it between any two steps, with a request to the bucket under way or not.
 //!
 //! Played by the harness: the network, the clients, the offer of work to a machine, and the rows of
@@ -30,13 +31,17 @@ use crate::{
     node::{
         auth::verify_enrollment,
         http::{Result, unavailable},
-        queue_runtime::{QueueCapture, capture_request, members, now_ms, release_settled_capture},
+        queue_runtime::{
+            QueueCapture, capture_request, members, now_ms, pin_at_one_moment, plan_tables,
+            release_pin, release_settled_capture,
+        },
     },
-    protocol::{ColumnType, ErrorCode, Key, Operation, parse_request},
+    protocol::{ErrorCode, Key, KeyType, Operation, parse_request},
     storage::{
-        CatalogFence, Decision, Download, EXTEND_BELOW_MS, HistoryBudget, IndexedShard, KeyRange,
-        Namespace, ObjectHash, ObjectKey, ObjectStore, PartitionFile, PreparedTablePublication,
-        PublicationOutcome, Storage, StorageError, TableHeadState, TableSnapshot, WriteCondition,
+        CatalogFence, Decision, Download, EXTEND_BELOW_MS, HeldPin, HistoryBudget, IndexedShard,
+        KeyRange, Namespace, ObjectHash, ObjectKey, ObjectStore, PartitionFile,
+        PreparedTablePublication, PublicationOutcome, ReaderPin, Storage, StorageError,
+        TableHeadState, TableSnapshot, WriteCondition,
         sim::{Fault, SimObjectStore},
     },
 };
@@ -71,6 +76,12 @@ const AGREE_WITHIN: Duration = Duration::from_secs(30);
 const CLOCK_MS: u64 = 2_000;
 const IDLE: Duration = Duration::from_secs(1_800);
 const REQUESTS_AN_HOUR: u64 = 60;
+/// How long the pages of a result are kept. The server keeps them for 30 minutes.
+const PAGES_MS: u64 = 300_000;
+const EVERYTHING: KeyRange = KeyRange {
+    lower: None,
+    upper: None,
+};
 /// Longer than any query of the workload takes, with all its retries.
 const EVERYTHING_ANSWERED: Duration = Duration::from_secs(2_400);
 
@@ -198,6 +209,9 @@ struct Truth {
     /// The rows of every version that was ever planned, by the root of its index.
     versions: BTreeMap<[u8; 32], BTreeSet<u64>>,
     acknowledged: BTreeMap<Uuid, BTreeSet<u64>>,
+    /// When each insert was first sent, and when it was acknowledged.
+    sent_at: BTreeMap<u64, tokio::time::Instant>,
+    done_at: BTreeMap<u64, tokio::time::Instant>,
     /// Inserts that the database said will never happen.
     refused: BTreeSet<u64>,
     dropping: BTreeSet<Uuid>,
@@ -209,6 +223,11 @@ struct Truth {
     thawed_at: BTreeMap<usize, tokio::time::Instant>,
     reads: usize,
     writes: Vec<Duration>,
+    /// How long the saves took that were made, and those that began again because a pin ended.
+    saves: Vec<Duration>,
+    saves_again: u64,
+    /// Results whose pages were read to the end after the query was over.
+    pages: u64,
     pins_ended: u64,
     missing: u64,
     dead_ms: u64,
@@ -487,10 +506,8 @@ impl Others for Arc<View> {
 /// The answer to a client.
 #[derive(Debug, Clone)]
 enum Answer {
-    Rows {
-        root: [u8; 32],
-        rows: Vec<u64>,
-    },
+    /// The version and the rows of each table that it read.
+    Rows(Vec<Seen>),
     Done {
         table: Uuid,
         status: u16,
@@ -500,6 +517,9 @@ enum Answer {
     /// The query could not extend its pin.
     PinEnded,
 }
+
+/// A version of a table, by the root of its index, and its rows in order.
+type Seen = ([u8; 32], Vec<u64>);
 
 /// One process: its API, its worker and SWIM.
 struct Machine {
@@ -860,49 +880,85 @@ impl Machine {
             Err(error) => return Err(error),
         };
         match capture {
-            QueueCapture::Reader {
-                table,
-                pin,
-                ends_at,
-                ..
-            } => {
-                let pins = |truth: &mut Truth| {
-                    truth.pins.insert(pin, (table, BTreeSet::new()));
+            QueueCapture::Reader { tables } => {
+                let held: Vec<_> = tables.iter().map(|table| table.held()).collect();
+                let pins: Vec<_> = held.iter().map(Kept::new).collect();
+                self.reads(&held);
+                let query = async {
+                    let rows = self.query(root, fence, &pins, pace).await?;
+                    Ok(match rows {
+                        Some(rows) => {
+                            if ids::random_u64() % 4 == 0 {
+                                self.clone().turn_pages(fence, &held, pace).await;
+                            }
+                            Answer::Rows(rows)
+                        }
+                        None => Answer::PinEnded,
+                    })
                 };
-                pins(&mut self.cluster.truth.lock().unwrap());
-                let end = AtomicU64::new(ends_at);
-                self.queries.fetch_add(1, Ordering::Relaxed);
-                let query = self.query(root, fence, (table, pin, &end), pace);
                 let answer = tokio::select! {
                     answer = query => answer,
-                    () = self.keep(table, pin, &end) => unreachable!(),
+                    () = self.keep(&pins) => unreachable!(),
                 };
-                self.queries.fetch_sub(1, Ordering::Relaxed);
-                self.cluster.truth.lock().unwrap().pins.remove(&pin);
-                release_settled_capture(&self.storage, Some(capture), fence).await;
+                self.read(&held);
+                let capture = Some(QueueCapture::Reader { tables });
+                release_settled_capture(&self.storage, capture, fence).await;
                 answer
             }
-            _ => self.change(&body, fence).await,
+            _ => self.change(root, &body, fence, pace).await,
         }
     }
+    /// From now on until `read` nobody else may let go of these pins.
+    fn reads(&self, held: &[HeldPin]) {
+        self.queries.fetch_add(1, Ordering::Relaxed);
+        let mut truth = self.cluster.truth.lock().unwrap();
+        for held in held {
+            truth.pins.insert(held.pin, (held.table, BTreeSet::new()));
+        }
+    }
+    fn read(&self, held: &[HeldPin]) {
+        let mut truth = self.cluster.truth.lock().unwrap();
+        for held in held {
+            truth.pins.remove(&held.pin);
+        }
+        self.queries.fetch_sub(1, Ordering::Relaxed);
+    }
     /// As the coordinator does it for every read it has accepted.
-    async fn keep(&self, table: Uuid, pin: Uuid, end: &AtomicU64) {
+    async fn keep(&self, pins: &[Kept]) {
         loop {
             time::sleep(secs(5)).await;
-            if end.load(Ordering::Relaxed) < now_ms() + EXTEND_BELOW_MS
-                && let Ok(next) = self.storage.extend_reader_pin(table, pin).await
-            {
-                end.store(next, Ordering::Relaxed);
+            for Kept { table, pin, end } in pins {
+                if end.load(Ordering::Relaxed) < now_ms() + EXTEND_BELOW_MS
+                    && let Ok(next) = self.storage.extend_reader_pin(*table, *pin).await
+                {
+                    end.store(next, Ordering::Relaxed);
+                }
             }
         }
     }
+    /// The rows of all the tables, or nothing if one of the pins ended.
     async fn query(
         &self,
         root: &Control,
         fence: CatalogFence,
-        (table, pin, end): (Uuid, Uuid, &AtomicU64),
+        pins: &[Kept],
         pace: Duration,
-    ) -> Result<Answer> {
+    ) -> Result<Option<Vec<Seen>>> {
+        let tables = pins.iter().map(|pin| self.table(root, fence, pin, pace));
+        let tables = futures_util::future::try_join_all(tables).await?;
+        Ok(tables.into_iter().collect())
+    }
+    async fn table(
+        &self,
+        root: &Control,
+        fence: CatalogFence,
+        &Kept {
+            table,
+            pin,
+            ref end,
+        }: &Kept,
+        pace: Duration,
+    ) -> Result<Option<Seen>> {
         let parts = 1 + ids::random_u64() as usize % 3;
         let rows = futures_util::future::try_join_all((0..parts).map(|part| async move {
             loop {
@@ -947,16 +1003,72 @@ impl Machine {
         }))
         .await?;
         let Some(rows) = rows.into_iter().collect::<Option<Vec<_>>>() else {
-            return Ok(Answer::PinEnded);
+            return Ok(None);
         };
         let pinned = self.storage.load_reader_pin(table, pin).await;
         let root = pinned.map_err(|_| unavailable())?.snapshot().index.root;
         let mut rows: Vec<u64> = rows.into_iter().flatten().collect();
         rows.sort_unstable();
-        Ok(Answer::Rows {
-            root: *root.as_bytes(),
-            rows,
-        })
+        Ok(Some((*root.as_bytes(), rows)))
+    }
+
+    /// The client reads the result on in pages. As `continue_result` does it: the reader that the
+    /// query began goes on after it, with pins that keep the same files until a fixed end.
+    async fn turn_pages(self: Arc<Self>, fence: CatalogFence, held: &[HeldPin], pace: Duration) {
+        let load = held
+            .iter()
+            .map(|held| self.storage.load_reader_pin(held.table, held.pin));
+        let Ok(pins) = futures_util::future::try_join_all(load).await else {
+            return;
+        };
+        let reads = self.storage.following(&pins);
+        let end = now_ms() + PAGES_MS;
+        let mut kept = Vec::new();
+        for pin in &pins {
+            match self.storage.pin_stream_of(pin, fence, end).await {
+                Ok(pin) => kept.push(pin),
+                // Those before it stay until they end.
+                Err(_) => return,
+            }
+        }
+        reads.follow(&kept);
+        let held: Vec<_> = kept.iter().filter_map(ReaderPin::held).collect();
+        self.reads(&held);
+        let world = self.cluster.world.clone();
+        world.spawn_node(node(self.n), async move {
+            for pin in &kept {
+                let table = pin.snapshot().descriptor.id;
+                let read = self.rows(&reads, pin, (0, 1), pace.max(secs(2))).await;
+                match read {
+                    Ok(rows) => {
+                        let mut truth = self.cluster.truth.lock().unwrap();
+                        truth.pages += 1;
+                        let root = pin.snapshot().index.root;
+                        let version = truth.versions.get(root.as_bytes());
+                        let right = version.is_some_and(|version| version.iter().eq(&rows));
+                        drop(truth);
+                        if !right {
+                            self.cluster
+                                .problem("(1) the pages of a result equal no version".into());
+                        }
+                    }
+                    Err(error) => self.missed(&reads, pin.pin_id(), error),
+                }
+                release_pin(&self.storage, table, pin.pin_id()).await;
+            }
+            self.read(&held);
+        });
+    }
+    /// A read failed. Before its pin has ended no file may be gone.
+    fn missed(&self, reads: &Storage<Bucket>, pin: Uuid, error: StorageError) {
+        let gone = matches!(error, StorageError::NotFound | StorageError::InvalidCatalog);
+        let mut truth = self.cluster.truth.lock().unwrap();
+        if gone && !reads.pin_ended() && truth.pins.contains_key(&pin) {
+            truth.missing += 1;
+            drop(truth);
+            self.cluster
+                .problem(format!("(3) a query found a file missing: {error}"));
+        }
     }
     /// One part of a query, on whichever machine got it. Nothing if the pin is not there any more.
     async fn scan(
@@ -980,52 +1092,47 @@ impl Machine {
             if let Some((_, readers)) = self.cluster.truth.lock().unwrap().pins.get_mut(&pin_id) {
                 readers.insert(self.n);
             }
-            let reads = self.storage.following(&pin);
-            let read = async {
-                let head = &pin.snapshot().index;
-                let index = reads
-                    .open_range_index(table, head, ColumnType::Int64)
-                    .await?;
-                let everything = KeyRange {
-                    lower: None,
-                    upper: None,
-                };
-                let mut shards = index.cursor(&everything)?;
-                let mut rows = Vec::new();
-                let mut at = 0;
-                while let Some(found) = shards.next().await? {
-                    if at % parts == part {
-                        time::sleep(pace).await;
-                        rows.extend(rows_of(&reads, table, &found.shard).await?);
-                    }
-                    at += 1;
-                }
-                Ok(Some(rows))
-            };
-            let rows = read.await;
-            if matches!(
-                rows,
-                Err(StorageError::NotFound | StorageError::InvalidCatalog)
-            ) && !reads.pin_ended()
-                && self
-                    .cluster
-                    .truth
-                    .lock()
-                    .unwrap()
-                    .pins
-                    .contains_key(&pin_id)
-            {
-                self.cluster.truth.lock().unwrap().missing += 1;
-                self.cluster
-                    .problem(format!("(3) a query found a file missing: {rows:?}"));
+            let reads = self.storage.following(std::slice::from_ref(&pin));
+            let rows = self.rows(&reads, &pin, (part, parts), pace).await;
+            if let Err(error) = rows {
+                self.missed(&reads, pin_id, error);
             }
-            rows
+            rows.map(Some)
         };
         read.await
     }
+    /// The rows of every partition that belongs to this part.
+    async fn rows(
+        &self,
+        reads: &Storage<Bucket>,
+        pin: &ReaderPin,
+        (part, parts): (usize, usize),
+        pace: Duration,
+    ) -> std::result::Result<Vec<u64>, StorageError> {
+        let table = pin.snapshot().descriptor.id;
+        let head = &pin.snapshot().index;
+        let index = reads.open_range_index(table, head, KeyType::Int64).await?;
+        let mut shards = index.cursor(&EVERYTHING)?;
+        let mut rows = Vec::new();
+        let mut at = 0;
+        while let Some(found) = shards.next().await? {
+            if at % parts == part {
+                time::sleep(pace).await;
+                rows.extend(rows_of(reads, table, &found.shard).await?);
+            }
+            at += 1;
+        }
+        Ok(rows)
+    }
 
     /// Makes a change of a table at this fence, or finds that it was made.
-    async fn change(&self, body: &[u8], fence: CatalogFence) -> Result<Answer> {
+    async fn change(
+        &self,
+        root: &Control,
+        body: &[u8],
+        fence: CatalogFence,
+        pace: Duration,
+    ) -> Result<Answer> {
         let failed = |_: StorageError| unavailable();
         let storage = &self.storage;
         let request = parse_request(body)?;
@@ -1034,6 +1141,7 @@ impl Machine {
             .await
             .map_err(failed)?;
         let table = binding.table_id();
+        let mut saved = None;
         for _ in 0..5 {
             if let Some(found) = super::olap::replay(storage, &binding).await? {
                 return Ok(Answer::Done {
@@ -1043,7 +1151,7 @@ impl Machine {
             }
             if let Operation::Create(payload) = &request.operation {
                 let descriptor = create_descriptor(table, payload)?;
-                let index = storage.build_range_index(table, ColumnType::Int64, &[]);
+                let index = storage.build_range_index(table, KeyType::Int64, &[]);
                 let index = index.await.map_err(failed)?;
                 self.cluster
                     .truth
@@ -1056,6 +1164,7 @@ impl Machine {
                     last_column_id: descriptor.schema.len() as u64,
                     descriptor,
                     index,
+                    loaded: Vec::new(),
                 };
                 let decision = decision(None, request.request_id, body, answer.body);
                 match storage
@@ -1084,6 +1193,15 @@ impl Machine {
             if base.fence() != fence {
                 return Err(unavailable());
             }
+            if let Operation::Save(payload) = &request.operation
+                && saved.is_none()
+            {
+                let tables = plan_tables(payload.plan.plan());
+                match self.collect_to_save(root, fence, &tables, pace).await? {
+                    Some(rows) => saved = Some(rows),
+                    None => return Ok(Answer::Refused),
+                }
+            }
             let answer = json!({"request_id": request.request_id, "data": {}}).to_string();
             let drops = matches!(request.operation, Operation::Drop(_));
             let decision = decision(
@@ -1094,6 +1212,10 @@ impl Machine {
             );
             let prepared = if drops {
                 PreparedTablePublication::prepare_drop(base, fence, binding.clone(), decision)
+            } else if let Some(rows) = &saved {
+                let next = self.replace(base.snapshot(), decision.id, rows).await;
+                let next = next.map_err(failed)?;
+                PreparedTablePublication::prepare(base, fence, binding.clone(), next, decision)
             } else {
                 let row = serde_json::from_slice::<Value>(body).unwrap()["payload"]["row"]["id"]
                     .as_u64()
@@ -1119,6 +1241,110 @@ impl Machine {
         }
         Err(unavailable())
     }
+    /// What a save writes, as the engine does it: it pins its tables itself and extends the pins for as
+    /// long as it reads. Nothing if one of them is dropped.
+    async fn collect_to_save(
+        &self,
+        root: &Control,
+        fence: CatalogFence,
+        tables: &[Uuid],
+        pace: Duration,
+    ) -> Result<Option<BTreeSet<u64>>> {
+        let pins = pin_at_one_moment(&self.storage, tables, |table| {
+            self.storage.pin_table_reader(table, fence, ids::uuid_v4())
+        });
+        let pins = match pins.await {
+            Ok(pins) => pins,
+            Err(error) if error.code == ErrorCode::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let held: Vec<_> = pins.iter().filter_map(ReaderPin::held).collect();
+        let kept: Vec<_> = held.iter().map(Kept::new).collect();
+        self.reads(&held);
+        let read = self.query(root, fence, &kept, pace);
+        let read = self.storage.while_extending(&pins, read).await;
+        self.read(&held);
+        for held in &held {
+            release_pin(&self.storage, held.table, held.pin).await;
+        }
+        let mut truth = self.cluster.truth.lock().unwrap();
+        let Some(tables) = read? else {
+            // It begins again with new pins when the client asks again.
+            truth.saves_again += 1;
+            return Err(unavailable());
+        };
+        let wrong = tables.iter().any(|(root, rows)| {
+            let version = truth.versions.get(root);
+            !version.is_some_and(|version| version.iter().eq(rows))
+        });
+        drop(truth);
+        if wrong {
+            self.cluster
+                .problem("(1) a save read what equals no version of the table".into());
+        }
+        Ok(Some(
+            tables.into_iter().flat_map(|(_, rows)| rows).collect(),
+        ))
+    }
+    /// The next version has these rows and no other.
+    async fn replace(
+        &self,
+        base: &TableSnapshot,
+        commit: Uuid,
+        rows: &BTreeSet<u64>,
+    ) -> std::result::Result<TableSnapshot, StorageError> {
+        let table = base.descriptor.id;
+        let all: Vec<_> = rows.iter().copied().collect();
+        let mut shards = Vec::new();
+        let mut lower = None;
+        for (ordinal, some) in all.chunks(6).enumerate() {
+            let next = all.get(6 * (ordinal + 1));
+            let upper = next.map(|row| Key::Int64(*row as i64));
+            let range = KeyRange {
+                lower: lower.take(),
+                upper: upper.clone(),
+            };
+            lower = upper;
+            let shard = self.partition(table, commit, ordinal, range, some).await?;
+            rows_of(&self.storage, table, &shard).await?;
+            shards.push(shard);
+        }
+        let index = self
+            .storage
+            .build_range_index(table, KeyType::Int64, &shards)
+            .await?;
+        let mut truth = self.cluster.truth.lock().unwrap();
+        truth.versions.insert(*index.root.as_bytes(), rows.clone());
+        Ok(TableSnapshot {
+            index,
+            ..base.clone()
+        })
+    }
+    async fn partition(
+        &self,
+        table: Uuid,
+        commit: Uuid,
+        ordinal: usize,
+        range: KeyRange,
+        rows: &[u64],
+    ) -> std::result::Result<IndexedShard, StorageError> {
+        let key = ObjectKey::partition(table, commit, ordinal as u32);
+        let bytes = serde_json::to_vec(rows).unwrap();
+        let shard = IndexedShard {
+            file: PartitionFile {
+                object: key.as_str().into(),
+                range,
+                row_count: rows.len() as u64,
+                byte_size: bytes.len() as u64,
+                payload_bytes: 8 * rows.len() as u64,
+            },
+            object_sha256: ObjectHash::digest(&bytes),
+        };
+        match self.storage.put(&key, bytes, WriteCondition::Create).await {
+            Ok(_) | Err(StorageError::Ambiguous) => Ok(shard),
+            Err(error) => Err(error),
+        }
+    }
     /// The next version: the partition that the row belongs to is written again with it.
     async fn insert(
         &self,
@@ -1133,7 +1359,7 @@ impl Machine {
         };
         let index = self
             .storage
-            .open_range_index(table, &base.index, ColumnType::Int64)
+            .open_range_index(table, &base.index, KeyType::Int64)
             .await?;
         let mut cursor = index.cursor(&everything)?;
         let mut shards = Vec::new();
@@ -1169,22 +1395,8 @@ impl Machine {
             None => vec![(rows, range.lower, range.upper)],
         };
         for (ordinal, (rows, lower, upper)) in pieces.into_iter().enumerate() {
-            let key = ObjectKey::partition(table, commit, ordinal as u32);
-            let bytes = serde_json::to_vec(&rows).unwrap();
-            let shard = IndexedShard {
-                file: PartitionFile {
-                    object: key.as_str().into(),
-                    range: KeyRange { lower, upper },
-                    row_count: rows.len() as u64,
-                    byte_size: bytes.len() as u64,
-                    payload_bytes: 8 * rows.len() as u64,
-                },
-                object_sha256: ObjectHash::digest(&bytes),
-            };
-            match self.storage.put(&key, bytes, WriteCondition::Create).await {
-                Ok(_) | Err(StorageError::Ambiguous) => {}
-                Err(error) => return Err(error),
-            }
+            let range = KeyRange { lower, upper };
+            let shard = self.partition(table, commit, ordinal, range, &rows).await?;
             shards.insert(at + ordinal, shard);
         }
         for shard in shards.iter().skip(at).take(2) {
@@ -1193,7 +1405,7 @@ impl Machine {
         }
         let next = self
             .storage
-            .build_range_index(table, ColumnType::Int64, &shards)
+            .build_range_index(table, KeyType::Int64, &shards)
             .await?;
         let mut truth = self.cluster.truth.lock().unwrap();
         let mut rows = truth.versions[base.index.root.as_bytes()].clone();
@@ -1203,6 +1415,22 @@ impl Machine {
             index: next,
             ..base.clone()
         })
+    }
+}
+
+/// A pin that a query holds, and until when it is extended.
+struct Kept {
+    table: Uuid,
+    pin: Uuid,
+    end: AtomicU64,
+}
+impl Kept {
+    fn new(held: &HeldPin) -> Self {
+        Self {
+            table: held.table,
+            pin: held.pin,
+            end: AtomicU64::new(held.end),
+        }
     }
 }
 
@@ -1288,6 +1516,8 @@ fn first_root() -> Control {
 /// One client: a request after another, each until it knows how it ended.
 struct Client {
     cluster: Arc<Cluster>,
+    /// Where its saves go. Nobody else changes this table.
+    saves: Option<(String, Uuid)>,
     /// Its place on the network.
     at: usize,
     random: SplitMix64,
@@ -1346,41 +1576,43 @@ impl Client {
         let began = time::now();
         let answer = self.ask(body, pace).await;
         let mut truth = self.cluster.truth.lock().unwrap();
-        if operation == "query.collect" {
-            truth.reads += 1;
-        } else {
-            truth.writes.push(time::elapsed(began));
+        match operation {
+            "query.collect" => truth.reads += 1,
+            "query.save" => truth.saves.push(time::elapsed(began)),
+            _ => truth.writes.push(time::elapsed(began)),
         }
         drop(truth);
         answer
     }
 
-    async fn create(&mut self) {
+    async fn create(&mut self) -> Option<(String, Uuid)> {
         let k = self.cluster.next.fetch_add(1, Ordering::Relaxed);
         let name = format!("t{k}");
         let payload =
-            json!({"name": name, "schema": {"id": "int64"}, "key": "id", "format": "parquet"});
+            json!({"name": name, "columns": [["id", "int"]], "key": "id", "format": "parquet"});
         match self.send("table.create", payload, Duration::ZERO).await {
-            Answer::Done { table, status: 200 } => {
-                self.cluster.tables.lock().unwrap().push((name, table));
-            }
+            Answer::Done { table, status: 200 } => return Some((name, table)),
             // Its machine lost the lead before it was made. The next one has another name.
             Answer::Refused => {}
             other => self
                 .cluster
                 .problem(format!("a create ended with {other:?}")),
         }
+        None
     }
     async fn insert(&mut self, table: Uuid) {
         let k = self.cluster.next.fetch_add(1, Ordering::Relaxed);
         // Unique, and all over the range of the keys.
         let row = k.wrapping_mul(0x9E37_79B1) % (1 << 32);
         let payload = json!({"table_id": table, "row": {"id": row}});
+        let sent = time::now();
+        self.cluster.truth.lock().unwrap().sent_at.insert(row, sent);
         let answer = self.send("table.insert", payload, Duration::ZERO).await;
         let mut truth = self.cluster.truth.lock().unwrap();
         match answer {
             Answer::Done { status: 200, .. } => {
                 truth.acknowledged.entry(table).or_default().insert(row);
+                truth.done_at.insert(row, time::now());
             }
             Answer::Refused => {
                 truth.refused.insert(row);
@@ -1410,40 +1642,52 @@ impl Client {
             }
         }
     }
-    async fn collect(&mut self, table: Uuid, pace: Duration) {
-        let before = {
-            let truth = self.cluster.truth.lock().unwrap();
-            truth.acknowledged.get(&table).cloned().unwrap_or_default()
-        };
-        let payload = json!({"table_id": table, "query": {"select": null, "filter": null, "group_by": null, "aggregates": null, "order_by": null, "limit": null}});
+    /// What the database has said is in these tables.
+    fn acknowledged(&self, tables: &[Uuid]) -> Vec<BTreeSet<u64>> {
+        let truth = self.cluster.truth.lock().unwrap();
+        tables
+            .iter()
+            .map(|table| truth.acknowledged.get(table).cloned().unwrap_or_default())
+            .collect()
+    }
+    /// All the rows of some tables, which have at least the ones in `before`.
+    async fn collect(&mut self, tables: &[Uuid], before: Vec<BTreeSet<u64>>, pace: Duration) {
+        let payload = json!({"plan": all_rows(tables)});
         let answer = self.send("query.collect", payload, pace).await;
         let mut truth = self.cluster.truth.lock().unwrap();
         let wrong = match answer {
-            Answer::Rows { root, rows } => {
-                let version = truth.versions.get(&root);
-                let is_version = version.is_some_and(|version| version.iter().eq(rows.iter()));
-                let old = before.iter().find(|row| rows.binary_search(row).is_err());
-                let refused = rows.iter().find(|row| truth.refused.contains(row));
-                if !is_version {
-                    Some("(1) an answer equals no version of the table".to_owned())
-                } else if let Some(row) = old {
-                    Some(format!(
-                        "(2) an answer misses the insert {row}, acknowledged before"
-                    ))
-                } else {
-                    refused.map(|row| format!("(2) an answer has the refused insert {row}"))
-                }
-            }
+            Answer::Rows(seen) => wrong_rows(&truth, tables, &before, &seen),
             Answer::PinEnded => {
                 truth.pins_ended += 1;
                 None
             }
-            Answer::Refused if truth.dropping.contains(&table) => None,
+            Answer::Refused if tables.iter().any(|table| truth.dropping.contains(table)) => None,
             other => Some(format!("a query ended with {other:?}")),
         };
         drop(truth);
         if let Some(wrong) = wrong {
             self.cluster.problem(wrong);
+        }
+    }
+    /// Puts the rows of some tables in the client's own one, and looks whether they are there.
+    async fn save(&mut self, tables: &[Uuid], pace: Duration) {
+        if self.saves.is_none() {
+            self.saves = self.create().await;
+        }
+        let Some((name, into)) = self.saves.clone() else {
+            return;
+        };
+        let before = self.acknowledged(tables).into_iter().flatten().collect();
+        let payload =
+            json!({"plan": all_rows(tables), "name": name, "mode": "replace", "job": null});
+        match self.send("query.save", payload, pace).await {
+            Answer::Done { status: 200, .. } => {
+                let quick = ms(between(&mut self.random, 0, 100));
+                self.collect(&[into], vec![before], quick).await;
+            }
+            // One of the tables was dropped.
+            Answer::Refused => {}
+            other => self.cluster.problem(format!("a save ended with {other:?}")),
         }
     }
 
@@ -1452,7 +1696,9 @@ impl Client {
             let tables = self.cluster.tables.lock().unwrap().clone();
             let roll = self.random.next_u64() % 100;
             if tables.is_empty() || (tables.len() < 6 && roll < 5) {
-                self.create().await;
+                if let Some(table) = self.create().await {
+                    self.cluster.tables.lock().unwrap().push(table);
+                }
                 continue;
             }
             let at = self.pick(tables.len());
@@ -1474,7 +1720,17 @@ impl Client {
                         1..4 => ms(between(&mut self.random, 200, 5_000)),
                         _ => ms(between(&mut self.random, 0, 100)),
                     };
-                    self.collect(table, pace).await;
+                    let mut read = vec![table];
+                    let other = tables[self.pick(tables.len())].1;
+                    if other != table && self.random.next_u64() % 2 == 0 {
+                        read.push(other);
+                    }
+                    if roll < 65 {
+                        self.save(&read, pace).await;
+                    } else {
+                        let before = self.acknowledged(&read);
+                        self.collect(&read, before, pace).await;
+                    }
                 }
             }
             time::sleep(ms(between(&mut self.random, 0, 1_500))).await;
@@ -1482,11 +1738,68 @@ impl Client {
     }
 }
 
+/// A plan that gives all the rows of these tables.
+fn all_rows(tables: &[Uuid]) -> Value {
+    let more = tables[1..]
+        .iter()
+        .map(|table| json!({"do": "union", "with": {"from": {"table": table}, "steps": []}}));
+    json!({"version": nabedra_protocol::plan::PLAN_VERSION, "from": {"table": tables[0]},
+        "steps": more.collect::<Vec<_>>()})
+}
+
+/// What is wrong with an answer, if anything is.
+fn wrong_rows(
+    truth: &Truth,
+    tables: &[Uuid],
+    before: &[BTreeSet<u64>],
+    seen: &[Seen],
+) -> Option<String> {
+    if seen.len() != tables.len() {
+        return Some(format!(
+            "{} tables gave {} answers",
+            tables.len(),
+            seen.len()
+        ));
+    }
+    let has = |rows: &[u64], row: &u64| rows.binary_search(row).is_ok();
+    for ((root, rows), before) in seen.iter().zip(before) {
+        let version = truth.versions.get(root);
+        if !version.is_some_and(|version| version.iter().eq(rows)) {
+            return Some("(1) an answer equals no version of the table".into());
+        }
+        if let Some(row) = before.iter().find(|row| !has(rows, row)) {
+            return Some(format!(
+                "(2) an answer misses the insert {row}, acknowledged before"
+            ));
+        }
+        if let Some(row) = rows.iter().find(|row| truth.refused.contains(row)) {
+            return Some(format!("(2) an answer has the refused insert {row}"));
+        }
+    }
+    // What was acknowledged before the newest row of the answer was sent belongs to its moment too.
+    let all = seen.iter().flat_map(|(_, rows)| rows);
+    let newest = all.filter_map(|row| truth.sent_at.get(row)).max()?;
+    for (table, (_, rows)) in tables.iter().zip(seen) {
+        let done = truth.acknowledged.get(table).into_iter().flatten();
+        let older = done.filter(|row| truth.done_at.get(row).is_some_and(|done| done < newest));
+        if let Some(row) = older.into_iter().find(|row| !has(rows, row)) {
+            return Some(format!(
+                "(1) the tables of an answer are of different moments: the insert {row} is missing"
+            ));
+        }
+    }
+    None
+}
+
 #[derive(Default, Debug)]
 struct Report {
     machines: usize,
     reads: usize,
     writes: usize,
+    saves: usize,
+    longest_save: Duration,
+    saves_again: u64,
+    pages: u64,
     pins_ended: u64,
     missing: u64,
     dropped: usize,
@@ -1611,6 +1924,7 @@ async fn history(world: Arc<World>, seed: u64, build: Build) -> Report {
         .map(|k| {
             let client = Client {
                 cluster: cluster.clone(),
+                saves: None,
                 at: count + k,
                 random: SplitMix64::new(seed.wrapping_mul(31) ^ k as u64),
             };
@@ -1648,6 +1962,10 @@ async fn history(world: Arc<World>, seed: u64, build: Build) -> Report {
         machines: count,
         reads: truth.reads,
         writes: truth.writes.len(),
+        saves: truth.saves.len(),
+        longest_save: truth.saves.iter().max().copied().unwrap_or_default(),
+        saves_again: truth.saves_again,
+        pages: truth.pages,
         pins_ended: truth.pins_ended,
         missing: truth.missing,
         dropped: truth.dropped.len(),
@@ -1734,7 +2052,7 @@ async fn settled(cluster: &Arc<Cluster>, direct: &Storage<Bucket>) {
         }
         let head = direct.load_table_head(table).await.unwrap();
         let index = direct
-            .open_range_index(table, &head.snapshot().index, ColumnType::Int64)
+            .open_range_index(table, &head.snapshot().index, KeyType::Int64)
             .await
             .unwrap();
         let everything = KeyRange {
@@ -1876,13 +2194,18 @@ fn being_wrong_about_who_is_alive_costs_time_only() {
     let most = |f: fn(&Report) -> u64| reports.values().map(f).max().unwrap_or(0);
     let sum = |f: fn(&Report) -> u64| reports.values().map(f).sum::<u64>();
     println!(
-        "{runs} seeds from {first} in {:?}: {} queries, {} changes, {} tables dropped, {} queries \
-         ended with their pin, a dead machine got its last work after at most {} ms, agreed after \
+        "{runs} seeds from {first} in {:?}: {} queries, {} changes, {} saves of which {} began again, \
+         the longest took {} ms, {} results read in pages, {} tables dropped, {} queries ended \
+         with their pin, a dead machine got its last work after at most {} ms, agreed after \
          at most {} ms, the slowest change took {} ms, an idle machine asks at most {} times an hour, \
          {} idle clusters wrote because of a wrong suspicion, at most {} times",
         start.elapsed(),
         sum(|r| r.reads as u64),
         sum(|r| r.writes as u64),
+        sum(|r| r.saves as u64),
+        sum(|r| r.saves_again),
+        most(|r| r.longest_save.as_millis() as u64),
+        sum(|r| r.pages),
         sum(|r| r.dropped as u64),
         sum(|r| r.pins_ended),
         most(|r| r.dead_ms),

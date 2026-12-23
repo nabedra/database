@@ -377,6 +377,17 @@ impl WorkerPool {
         self.enqueue_reserved(reservation, sender, stopped, work)
             .await
     }
+    /// Runs `work` on another thread if one is free now and no other request comes first. Says
+    /// whether it will run. The one that asks can go on alone, so nothing waits here.
+    pub fn try_help(&self, request_id: u64, work: impl FnOnce() + Send + 'static) -> bool {
+        let submitted = self.submit_request(request_id, 1, 0, move |_, _| {
+            work();
+            Ok(())
+        });
+        let polled = std::pin::pin!(tokio::task::unconstrained(submitted))
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+        matches!(polled, std::task::Poll::Ready(Ok(_)))
+    }
     pub async fn submit_precharged<T, F>(
         &self,
         request_id: u64,

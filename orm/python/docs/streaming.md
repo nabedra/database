@@ -2,19 +2,28 @@
 
 `Query.stream()` fetches batches in ascending primary-key order from a pinned OLAP snapshot. Each batch contains up to `batch_rows` matching rows. By default, the worker uses available RAM and compute to prepare the next batch while your application processes the current one.
 
-Connect to the OLAP server directly for row streams and shared snapshots.
-The application gateway forwards operations and receipts. Use `collect()`
-for aggregate results.
+To go through an answer once, `for row in query` is simpler and also reads it part
+by part. Streams are for batches of one size, for lookahead while you train, and
+for sharing one moment between processes. Connect to the OLAP server directly for
+them: the application gateway forwards operations and receipts. A query with totals
+needs `for` or `collect()`.
 
 ```python
-from nabedra import Database, col
+from nabedra import Column, Database, Model
+
+class Example(Model, table="training_examples", key="id"):
+    id: Column[int]
+    split: Column[str]
+    weight: Column[float]
+    x1: Column[float]
+    x2: Column[float]
+    label: Column[int]
 
 db = Database("https://nabedra.example", database="ml", mode="olap")
 query = (
-    db.table("training_examples")
-    .query()
-    .where((col("split") == "train") & (col("weight") > 0.0))
-    .select("x1", "x2", "label")
+    db.table(Example)
+    .where(Example.split == "train", Example.weight > 0)
+    .select(Example.x1, Example.x2, Example.label)
 )
 
 with query.stream(batch_rows=64) as batches:
@@ -75,7 +84,7 @@ def train_batches(batches, device):
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 for epoch in range(num_epochs):
-    with query.stream(batch_rows=64, format="arrow", drop_last=True) as batches:
+    with query.stream_arrow(batch_rows=64, drop_last=True) as batches:
         train_batches(batches, device)
 ```
 
@@ -100,9 +109,8 @@ for epoch in range(num_epochs):
             snapshot_ids[0] = snapshot.id
         dist.broadcast_object_list(snapshot_ids, src=0)
 
-        with query.stream(
+        with query.stream_arrow(
             batch_rows=64,
-            format="arrow",
             drop_last=True,
             snapshot=snapshot_ids[0],
             shard=rank,
@@ -114,4 +122,4 @@ for epoch in range(num_epochs):
 
 The barrier keeps the shared snapshot open until every rank has closed its stream. Shards cover disjoint physical row ranges. Filters can leave ranks with different numbers of batches, even with `drop_last=True`. Run this loop with equal step counts across ranks or an explicit uneven-input policy supported by your model's collectives. Omit `Query.limit()` for a multi-shard scan. For reproducible shuffle, prepare a shuffled dataset version upstream.
 
-Streaming avoids the single-response row cap of `collect()`. A stream traverses a pinned table snapshot across shards, each with a 64 MiB decoded memory budget.
+`stream()` gives lists of rows, and `stream_arrow()` Arrow record batches. A stream traverses a pinned table snapshot across shards, each with a 64 MiB decoded memory budget.

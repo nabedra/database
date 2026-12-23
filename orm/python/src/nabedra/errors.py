@@ -33,6 +33,16 @@ class ValidationError(NabedraError):
     _default_outcome = "not_applied"
 
 
+class QueryError(ValidationError):
+    """The query is wrong. Raised while it is built, on the line that is wrong, before anything is sent.
+
+    filename and lineno are that line. The message says what to write instead.
+    """
+
+    filename: str | None = None
+    lineno: int | None = None
+
+
 class AuthenticationError(NabedraError):
     code = "unauthorized"
     _default_outcome = "not_applied"
@@ -82,12 +92,6 @@ class StreamUnsupportedError(NabedraError):
     code = "unsupported_operation"
     _default_outcome = "not_applied"
 
-
-class JoinUnsupportedError(NabedraError):
-    """The endpoint does not expose the requested native join operation."""
-
-    code = "unsupported_operation"
-    _default_outcome = "not_applied"
 
 
 class StreamExpiredError(NabedraError):

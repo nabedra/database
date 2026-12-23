@@ -1,0 +1,3 @@
+cut	reject
+other_size	reject
+text	accept

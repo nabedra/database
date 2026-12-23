@@ -1,26 +1,43 @@
 # name: errors/malformed
 
 statement ok
-{"op":"table.create","name":"t","schema":{"id":"int64","v":"utf8"},"key":"id","format":"parquet"}
+{"op":"table.create","name":"t","columns":[["id","int"],["v","text"]],"key":"id","format":"parquet"}
 
-# The query object needs all six keys.
-statement error validation_error
-{"op":"query.collect","table":"t","query":{"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null}}
-
-statement error validation_error
-{"op":"query.collect","table":"t","query":{"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":null,"offset":1}}
+statement error "columns"
+{"op":"table.create","name":"u","schema":{"id":"int64"},"key":"id","format":"parquet"}
 
 statement error validation_error
-{"op":"query.collect","table":"t","query":[null,null,null,null,null,null]}
+{"op":"query.collect","plan":null}
 
 statement error validation_error
-{"op":"query.count","table":"t","query":null}
+{"op":"query.collect","plan":[]}
+
+statement error validation_error
+{"op":"query.collect","plan":{"version":1,"from":{"table":"t"},"steps":[]}}
+
+statement error validation_error
+{"op":"query.collect","plan":{"version":2,"from":{"table":"t"}}}
+
+statement error validation_error
+{"op":"query.collect","plan":{"version":2,"from":{"table":"t"},"steps":[],"hint":1}}
+
+statement error validation_error
+{"op":"query.count","table":"t","steps":null}
+
+statement error step 1 (limit)
+{"op":"query.count","table":"t","steps":[{"do":"limit","rows":1,"offset":1}]}
 
 statement error validation_error
 {"op":"table.insert","table":"t","row":[1,"a"]}
 
 statement error validation_error
-{"op":"table.insert","table":"t","rows":[{"id":1,"v":"a"}]}
+{"op":"table.insert","table":"t"}
+
+statement error validation_error
+{"op":"table.insert_many","table":"t","columns":["id","v"],"values":[[1]]}
+
+statement error validation_error
+{"op":"table.insert_many","table":"t","columns":["id","v"],"values":[[1,2],["a"]]}
 
 statement error validation_error
 {"op":"table.list","extra":true}
@@ -29,6 +46,6 @@ statement error validation_error
 {"op":"table.describe"}
 
 query nosort
-{"op":"query.count","table":"t"}
+{"op":"query.count","table":"t","steps":[]}
 ----
 0

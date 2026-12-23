@@ -2,24 +2,35 @@ import { hasFields, isJsonObject, parseJson, type JsonObject } from "./transport
 
 export const maxBody = 8 * 1024 * 1024
 export const mutations = new Set([
-  "table.create", "table.drop", "table.insert", "table.insert_many", "table.update", "table.upsert", "table.delete",
+  "table.create", "table.drop", "table.add_column", "table.drop_column", "table.insert", "table.insert_many", "table.update",
+  "table.upsert", "table.delete", "table.load", "query.save",
 ])
 
 const fieldsByOperation: ReadonlyMap<string, readonly string[]> = new Map([
-  ["table.create", ["name", "schema", "key", "format"]],
+  ["table.create", ["name", "columns", "key", "format"]],
   ["table.describe", ["name"]],
   ["table.describe_id", ["table_id"]],
   ["table.list", []],
   ["table.drop", ["table_id"]],
+  ["table.add_column", ["table_id", "column"]],
+  ["table.drop_column", ["table_id", "column"]],
   ["table.insert", ["table_id", "row"]],
-  ["table.insert_many", ["table_id", "rows"]],
+  ["table.insert_many", ["table_id", "columns", "values"]],
   ["table.get", ["table_id", "key"]],
   ["table.update", ["table_id", "key", "values"]],
   ["table.upsert", ["table_id", "row"]],
   ["table.delete", ["table_id", "key"]],
-  ["query.collect", ["table_id", "query"]],
-  ["query.count", ["table_id", "query"]],
-  ["query.explain", ["table_id", "query"]],
+  ["table.load", ["table_id", "files", "format", "bad_rows"]],
+  ["files.describe", ["files", "format"]],
+  ["table.export", ["table_id", "path"]],
+  ["query.collect", ["plan"]],
+  ["query.count", ["plan"]],
+  ["query.explain", ["plan"]],
+  ["query.save", ["plan", "name", "mode", "job"]],
+])
+const fieldsByStep: ReadonlyMap<unknown, readonly string[]> = new Map([
+  ["where", ["all"]], ["select", ["columns"]], ["join", ["with", "on", "how"]], ["sort", ["by"]], ["limit", ["rows", "skip", "per"]],
+  ["distinct", []], ["union", ["with"]], ["explode", ["column"]],
 ])
 
 export type GatewayValue = string | number | bigint | boolean | null
@@ -53,34 +64,63 @@ function scalar(value: unknown): void {
   requireProtocol(typeof value === "string" || typeof value === "boolean" || Number.isFinite(value))
 }
 
+function text(value: unknown): asserts value is string {
+  requireProtocol(typeof value === "string" && value.length > 0 && value.length <= 65_536)
+}
+
+/** A value of a table. Lists and records hold others, and load() has limited how deep. */
+function cell(value: unknown): void {
+  if (Array.isArray(value)) value.forEach(cell)
+  else if (isJsonObject(value)) row(value)
+  else if (value !== null) scalar(value)
+}
+
 function row(value: unknown): void {
   requireProtocol(isJsonObject(value) && Object.keys(value).length <= 128)
   for (const [key, item] of Object.entries(value)) {
     identifier(key)
-    scalar(item)
+    cell(item)
   }
 }
 
-function predicate(value: unknown, depth: number): void {
-  requireProtocol(depth <= 32 && isJsonObject(value))
-  const { op } = value
-  switch (op) {
-    case "and":
-    case "or":
-      fields(value, ["op", "args"])
-      requireProtocol(Array.isArray(value.args) && value.args.length >= 1)
-      for (const arg of value.args) predicate(arg, depth + 1)
-      return
-    case "not":
-      fields(value, ["op", "arg"])
-      predicate(value.arg, depth + 1)
-      return
-    default:
-      fields(value, ["op", "column", "value"])
-      requireProtocol(op === "eq" || op === "ne" || op === "gt" || op === "ge" || op === "lt" || op === "le")
-      identifier(value.column)
-      scalar(value.value)
-      requireProtocol(typeof value.value !== "boolean" || op === "eq" || op === "ne")
+function names(value: unknown): asserts value is string[] {
+  requireProtocol(Array.isArray(value) && value.length > 0 && value.length <= 128)
+  value.forEach(identifier)
+  requireProtocol(new Set(value).size === value.length)
+}
+
+function typed(value: unknown): asserts value is [string, string] {
+  requireProtocol(Array.isArray(value) && value.length === 2)
+  identifier(value[0])
+  text(value[1])
+}
+
+function files(value: JsonObject, badRows: readonly unknown[]): void {
+  text(value.files)
+  requireProtocol(["parquet", "csv", "json"].includes(value.format as string) && badRows.includes(value.bad_rows))
+}
+
+/** Where a plan reads and its steps. The server checks the expressions. */
+function source({ from, steps }: JsonObject): void {
+  requireProtocol(isJsonObject(from))
+  if (Object.hasOwn(from, "table")) {
+    fields(from, ["table"])
+    identity(from.table)
+  } else {
+    fields(from, ["files", "format", "columns", "bad_rows"])
+    files(from, ["stop", "skip", "keep"])
+    requireProtocol(isJsonObject(from.columns))
+  }
+  requireProtocol(Array.isArray(steps) && steps.length <= 1024)
+  for (const step of steps as unknown[]) {
+    requireProtocol(isJsonObject(step))
+    const { do: name, ...rest } = step
+    const known = fieldsByStep.get(name)
+    requireProtocol(known !== undefined && Object.keys(rest).every(key => known.includes(key)))
+    if (known.includes("with")) {
+      fields(rest.with, ["from", "steps"])
+      source(rest.with)
+    }
   }
 }
 
@@ -93,67 +133,60 @@ export function operationPayload(name: unknown, value: unknown): asserts value i
     if (cursor !== null && cursor !== undefined) identity(cursor)
     return
   }
+  if (name === "query.collect" && isJsonObject(value)) {
+    if (Object.hasOwn(value, "next")) {
+      fields(value, ["next"])
+      text(value.next)
+      return
+    }
+    if (Object.hasOwn(value, "format")) {
+      requireProtocol(value.format === "arrow")
+      const { format: _, ...rest } = value
+      value = rest
+    }
+  }
   const expected = fieldsByOperation.get(name)
   requireProtocol(expected)
   fields(value, expected)
   if (Object.hasOwn(value, "table_id")) identity(value.table_id)
   if (Object.hasOwn(value, "name")) identifier(value.name)
+  if (Object.hasOwn(value, "plan")) {
+    fields(value.plan, ["version", "from", "steps"])
+    requireProtocol(value.plan.version === 2n)
+    source(value.plan)
+  }
+  if (Object.hasOwn(value, "row")) row(value.row)
   if (name === "table.create") {
-    const { schema, key } = value
-    requireProtocol(isJsonObject(schema))
-    const columns = Object.entries(schema)
-    requireProtocol(columns.length > 0 && columns.length <= 128)
-    for (const [column, type] of columns) {
-      identifier(column)
-      requireProtocol(type === "utf8" || type === "int64" || type === "float64" || type === "bool")
-    }
-    identifier(key)
-    requireProtocol(Object.hasOwn(schema, key) && (schema[key] === "utf8" || schema[key] === "int64")
-      && value.format === "parquet")
+    const { columns, key } = value
+    requireProtocol(Array.isArray(columns))
+    columns.forEach(typed)
+    const found = columns.map(([column]) => column as unknown)
+    names(found)
+    requireProtocol(found.includes(key as string) && value.format === "parquet")
+  } else if (name === "table.insert_many") {
+    names(value.columns)
+    const lists: unknown = value.values
+    requireProtocol(Array.isArray(lists) && lists.length === value.columns.length && lists.every(list => Array.isArray(list)))
+    const rows = (lists[0] as unknown[]).length
+    requireProtocol(rows > 0 && rows <= 10_000 && lists.every(list => (list as unknown[]).length === rows))
+    cell(lists)
+  } else if (name === "table.add_column") {
+    typed(value.column)
+  } else if (name === "table.drop_column") {
+    identifier(value.column)
+  } else if (name === "query.save") {
+    requireProtocol(["create", "append", "replace", "merge"].includes(value.mode as string))
+    if (value.job !== null) text(value.job)
+  } else if (name === "table.load") {
+    files(value, ["stop", "skip"])
+  } else if (name === "table.export") {
+    text(value.path)
+  } else if (name === "files.describe") {
+    files(value, [undefined])
   } else if (Object.hasOwn(value, "key")) {
     requireProtocol(typeof value.key === "string" || typeof value.key === "bigint")
     scalar(value.key)
-  }
-  for (const key of ["row", "values"]) {
-    if (Object.hasOwn(value, key)) row(value[key])
-  }
-  if (Object.hasOwn(value, "rows")) {
-    requireProtocol(Array.isArray(value.rows) && value.rows.length > 0 && value.rows.length <= 10_000)
-    for (const item of value.rows) row(item)
-  }
-  if (Object.hasOwn(value, "query")) {
-    const query = value.query
-    fields(query, ["select", "filter", "group_by", "aggregates", "order_by", "limit"])
-    if (query.select !== null) {
-      const columns = query.select
-      requireProtocol(Array.isArray(columns) && columns.length > 0 && columns.length <= 128)
-      for (const column of columns) identifier(column)
-      requireProtocol(new Set(columns).size === columns.length)
-    }
-    if (query.filter !== null) predicate(query.filter, 1)
-    if (query.group_by !== null) {
-      const keys = query.group_by
-      requireProtocol(Array.isArray(keys) && keys.length > 0 && keys.length <= 16)
-      for (const key of keys) identifier(key)
-      requireProtocol(new Set(keys).size === keys.length)
-    }
-    if (query.aggregates !== null) {
-      const aggregates = query.aggregates
-      requireProtocol(Array.isArray(aggregates) && aggregates.length > 0 && aggregates.length <= 64)
-      for (const item of aggregates) {
-        fields(item, ["name", "fn", "column"])
-        identifier(item.name)
-        requireProtocol(["count", "sum", "avg", "min", "max"].includes(item.fn as string))
-        if (item.fn !== "count" || item.column !== null) identifier(item.column)
-      }
-    }
-    if (query.order_by !== null) {
-      const order = query.order_by
-      fields(order, ["column", "desc"])
-      identifier(order.column)
-      requireProtocol(typeof order.desc === "boolean")
-    }
-    requireProtocol(query.limit === null || (typeof query.limit === "bigint" && query.limit >= 0n))
+    if (Object.hasOwn(value, "values")) row(value.values)
   }
 }
 

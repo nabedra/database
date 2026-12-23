@@ -1,4 +1,5 @@
 use crate::{
+    columns,
     protocol::{ColumnType, Key, TableDescriptor},
     storage::PartitionFile,
 };
@@ -22,6 +23,7 @@ pub(super) fn minimum_bytes(table: &TableDescriptor, file: &PartitionFile) -> Op
             ColumnType::Utf8 => rows.checked_mul(size_of::<i32>())?,
             ColumnType::Bool => rows.div_ceil(8),
             ColumnType::Int64 | ColumnType::Float64 => rows.checked_mul(8)?,
+            _ => rows,
         };
         bytes.checked_add(data)
     })
@@ -65,15 +67,7 @@ impl PartitionBuilder {
             table
                 .schema
                 .iter()
-                .map(|(name, ty)| {
-                    let ty = match ty {
-                        ColumnType::Utf8 => DataType::Utf8,
-                        ColumnType::Int64 => DataType::Int64,
-                        ColumnType::Float64 => DataType::Float64,
-                        ColumnType::Bool => DataType::Boolean,
-                    };
-                    Field::new(name, ty, table.nullable_columns.contains(name))
-                })
+                .map(|(name, ty)| Field::new(name, columns::data_type(ty), table.is_nullable(name)))
                 .collect::<Vec<_>>(),
         );
         let schema_bytes = size_of::<Schema>()
@@ -187,7 +181,7 @@ fn copy_bound(array: &dyn Array) -> Option<usize> {
                 .checked_mul(size_of::<i32>())?
                 .checked_add(utf8)?
         }
-        _ => return None,
+        _ => array.to_data().get_slice_memory_size().ok()?,
     };
     data.checked_add(rows.div_ceil(8))?
         .checked_add(COLUMN_OVERHEAD)
@@ -222,7 +216,10 @@ fn copy_column(array: &dyn Array) -> Option<ArrayRef> {
             }
             Arc::new(builder.finish())
         }
-        _ => return None,
+        _ => {
+            let every = arrow_array::UInt32Array::from_iter_values(0..array.len() as u32);
+            arrow_select::take::take(array, &every, None).ok()?
+        }
     })
 }
 
@@ -239,10 +236,6 @@ pub(in crate::engine) struct DecodedPartition {
 impl DecodedPartition {
     pub(super) fn bytes(&self) -> usize {
         self.bytes
-    }
-
-    pub(super) fn batches(&self) -> &[RecordBatch] {
-        &self.batches
     }
 
     pub(super) fn row_count(&self) -> usize {

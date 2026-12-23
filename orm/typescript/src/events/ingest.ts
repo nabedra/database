@@ -1,21 +1,16 @@
 import { setTimeout as sleep } from "node:timers/promises"
-import type { Database, RequestReceipt } from "../client.js"
+import type { AnyShape, Database, RequestReceipt } from "../client.js"
 import { ConflictError, NotFoundError, OverloadedError, StorageError, TransportError, UnknownOutcomeError } from "../errors.js"
+import type { ValueOf } from "../kinds.js"
 import type { Table } from "../table.js"
-import type { Row, RowOf } from "../validation.js"
 import type { Event } from "./client.js"
 import { canonicalJson } from "./http.js"
 
 const rowKey = "event_key"
-const rowSchema = {
-  event_key: String,
-  partition: BigInt,
-  offset: String,
-  published_at: String,
-  data: String,
-} as const
+const rowTypes = { event_key: "text", partition: "int", offset: "text", published_at: "text", data: "text" } as const
+const rowNames = Object.keys(rowTypes) as (keyof typeof rowTypes)[]
 
-type EventRow = RowOf<typeof rowSchema>
+type EventRow = { [P in keyof typeof rowTypes]: ValueOf<(typeof rowTypes)[P]> }
 type Settlement = "pending" | "reconcile" | "committed"
 
 export class SinkPaused extends Error {}
@@ -57,7 +52,7 @@ function row(event: Event): EventRow {
   }
 }
 
-function matches(expected: EventRow, existing: Row): boolean {
+function matches(expected: EventRow, existing: Record<string, unknown>): boolean {
   const fields = Object.entries(expected)
   return Object.keys(existing).length === fields.length && fields.every(([key, value]) => existing[key] === value)
 }
@@ -84,7 +79,7 @@ export class Writer {
     this.#pollInterval = pollInterval
   }
 
-  async destination(): Promise<Table> {
+  async destination(): Promise<{ table: Table<AnyShape>; id: string }> {
     let table
     try {
       table = await this.#database.table(this.#tableName)
@@ -92,13 +87,12 @@ export class Writer {
       if (error instanceof NotFoundError) throw new SinkPaused("Configured destination table is missing")
       throw error
     }
-    if (table.id.toLowerCase() !== this.#tableId) throw new SinkPaused("Destination table UUID changed")
-    const schema = table.schema
-    if (table.key !== rowKey || Object.keys(schema).length !== Object.keys(rowSchema).length
-      || Object.entries(rowSchema).some(([key, type]) => schema[key] !== type)) {
+    const { id, key, columns } = await table.describe()
+    if (id !== this.#tableId) throw new SinkPaused("Destination table UUID changed")
+    if (key !== rowKey || Object.keys(columns).length !== rowNames.length || rowNames.some(name => columns[name] !== rowTypes[name])) {
       throw new SinkPaused("Destination table key or schema changed")
     }
-    return table
+    return { table, id }
   }
 
   async #settle(partition: number, wait: boolean): Promise<Settlement> {
@@ -136,7 +130,7 @@ export class Writer {
   }
 
   async #missing(expected: readonly EventRow[], checkLease: () => Promise<void>): Promise<EventRow[]> {
-    const table = await this.destination()
+    const { table } = await this.destination()
     const missing: EventRow[] = []
     for (const row of expected) {
       await checkLease()
@@ -163,10 +157,12 @@ export class Writer {
       if (!this.#permits.acquire()) return false
       let keepPermit = false
       try {
-        const table = await this.destination()
+        const { id } = await this.destination()
         await checkLease()
         try {
-          const receipt = await this.#database.submit("table.insert_many", { table_id: table.id, rows })
+          const receipt = await this.#database.submit("table.insert_many", {
+            table_id: id, columns: rowNames, values: rowNames.map(name => rows.map(row => row[name])),
+          })
           this.#pending.set(partition, { receipt, rowCount: rows.length })
           this.#needsReconciliation.add(partition)
           keepPermit = true

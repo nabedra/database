@@ -80,7 +80,7 @@ def foreground(wire, table, rows, workload):
 
 
 def measure(cluster, stages, workload, side):
-    wire = common.Wire(cluster, "decimal")
+    wire = common.Wire(cluster)
     with common.phase(cluster, stages, "cold_start"):
         cluster.start()
     initial = cluster.read_object("catalog.json")

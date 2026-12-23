@@ -1,6 +1,7 @@
 import { strict as assert } from "node:assert"
 import { execFile } from "node:child_process"
 import { once } from "node:events"
+import { readFile } from "node:fs/promises"
 import { createServer } from "node:http"
 import { test } from "node:test"
 import { inspect, promisify } from "node:util"
@@ -174,7 +175,7 @@ test("SL06 and U02 reject malformed bodies, spoofed identities, and oversize req
   })
   const malformed = [
     ["{", null],
-    [body.toString().replace("1e0", "null"), requestId],
+    [body.toString().replace("{\"n\":1e0}", "null"), requestId],
     [body.toString().replace("1e0", "9223372036854775808"), requestId],
     [body.toString().replace('"n":1e0', '"n":1,"n":2'), null],
     [body.toString().replace("1e0", '"\\ud800"'), null],
@@ -224,38 +225,64 @@ test("the gateway forwards membership reads and rejects invalid page inputs", as
   assert.equal(received.length, 6)
 })
 
-test("the gateway forwards valid aggregate queries and rejects malformed ones", async t => {
+test("the gateway forwards plans and columns, and rejects other shapes", async t => {
   const { gateway, received } = await fixture(t, response => send(response))
   gateway.middleware(authorize)
-  const query = {
-    select: null, filter: null, group_by: ["country", "paid"],
-    aggregates: [{ name: "orders", fn: "count", column: null }, { name: "revenue", fn: "sum", column: "amount" }],
-    order_by: { column: "revenue", desc: true }, limit: 20,
-  }
-  const countColumn = { ...query, aggregates: [{ name: "n", fn: "count", column: "x" }] }
-  const { group_by: _, ...missingGroup } = query
-  const malformed = [
-    { group_by: [] }, { group_by: ["x", "x"] }, { group_by: Array.from({ length: 17 }, (_, i) => `k${i}`) },
-    { group_by: "x" }, { aggregates: [] },
-    { aggregates: Array.from({ length: 65 }, (_, i) => ({ name: `a${i}`, fn: "min", column: "x" })) },
-    { aggregates: [{ name: "n", fn: "count", column: "bad name" }] },
-    { aggregates: [{ name: "n", fn: "sum", column: null }] },
-    { aggregates: [{ name: "n", fn: "median", column: "x" }] },
-    { aggregates: [{ name: "bad name", fn: "count", column: null }] },
-    { aggregates: [{ name: "n", fn: "count" }] },
-    { aggregates: [{ name: "n", fn: "count", column: null, extra: 1 }] },
-  ]
-  const collect = value => gateway.handle({
-    ...operation, body: Buffer.from(JSON.stringify({ request_id: requestId, operation: "query.collect",
-      payload: { table_id: tableId, query: value } })),
+  const vectors = JSON.parse(await readFile(new URL("../../contract/olap/plan-vectors.json", import.meta.url), "utf8"))
+  const plans = vectors.queries.map(({ plan }) => plan)
+  const [plan] = plans
+  const post = (name, payload) => gateway.handle({
+    ...operation, body: Buffer.from(JSON.stringify({ request_id: requestId, operation: name, payload })),
   })
-  for (const value of [query, countColumn]) {
-    assert.equal((await collect(value)).status, 200)
+  const good = [
+    ...plans.map(each => ["query.collect", { plan: each }]),
+    ["query.collect", { plan, format: "arrow" }], ["query.collect", { next: "p2" }],
+    ["query.save", { plan, name: "sales", mode: "merge", job: null }],
+    ["files.describe", { files: "s3://raw/*.csv", format: "csv" }],
+    ["table.load", { table_id: tableId, files: "s3://raw/*.csv", format: "csv", bad_rows: "skip" }],
+    ["table.export", { table_id: tableId, path: "s3://lake/orders" }],
+    ["table.create", { name: "t", columns: [["id", "text"], ["price", "decimal(12,2)?"]], key: "id", format: "parquet" }],
+    ["table.insert_many", { table_id: tableId, columns: ["id", "tags"], values: [["a", "b"], [null, ["x", { y: 1 }]]] }],
+    ["table.add_column", { table_id: tableId, column: ["note", "text?"] }],
+  ]
+  for (const [name, payload] of good) {
+    assert.equal((await post(name, payload)).status, 200, JSON.stringify(payload))
+    assert.deepEqual(JSON.parse(received.at(-1).body).payload, payload)
   }
-  for (const value of [missingGroup, ...malformed.map(change => ({ ...query, ...change }))]) {
-    assert.equal((await collect(value)).status, 400, JSON.stringify(value))
+  const from = { table: tableId }
+  for (const [name, payload] of [
+    ["query.collect", { plan: { version: 1, from, steps: [] } }],
+    ["query.collect", { plan: { version: 2, from: { table: "orders" }, steps: [] } }],
+    ["query.collect", { plan: { version: 2, from, steps: [{ do: "drop" }] } }],
+    ["query.collect", { plan: { version: 2, from, steps: [{ do: "union", with: { from } }] } }],
+    ["query.collect", { plan: { version: 2, from, steps: [] }, format: "csv" }],
+    ["query.collect", { next: "p2", plan }], ["query.count", { next: "p2" }],
+    ["query.save", { plan, name: "../x", mode: "merge", job: null }],
+    ["table.insert_many", { table_id: tableId, columns: ["id", "n"], values: [["a"], [1, 2]] }],
+    ["table.insert_many", { table_id: tableId, columns: ["id", "id"], values: [["a"], ["b"]] }],
+  ]) assert.equal((await post(name, payload)).status, 400, JSON.stringify(payload))
+  assert.equal(received.length, good.length)
+})
+
+test("the gateway passes Arrow only when it was asked for", async t => {
+  const arrow = "application/vnd.apache.arrow.stream"
+  const { gateway } = await fixture(t, response => response.writeHead(200, {
+    "content-type": arrow, "content-length": 11, "x-nabedra-next": "p2", "x-nabedra-secret": "no",
+  }).end("arrow bytes"))
+  gateway.middleware(authorize)
+  const plan = { version: 2, from: { table: tableId }, steps: [] }
+  for (const [name, payload, status] of [
+    ["query.collect", { plan, format: "arrow" }, 200], ["query.collect", { next: "p1" }, 200],
+    ["query.collect", { plan }, 503], ["query.count", { plan }, 503],
+  ]) {
+    const answer = await gateway.handle({
+      ...operation, body: Buffer.from(JSON.stringify({ request_id: requestId, operation: name, payload })),
+    })
+    assert.equal(answer.status, status)
+    if (status !== 200) continue
+    assert.equal(Buffer.from(answer.body).toString(), "arrow bytes")
+    assert.deepEqual(Object.fromEntries(answer.headers), { "content-type": arrow, "cache-control": "no-store", "x-nabedra-next": "p2" })
   }
-  assert.deepEqual(received.map(request => JSON.parse(request.body).payload.query), [query, countColumn])
 })
 
 test("GW03 bounds waiting middleware and retains capacity until its callback settles", async t => {

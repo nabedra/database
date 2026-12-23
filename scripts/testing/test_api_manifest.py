@@ -54,23 +54,25 @@ class ApiManifestTests(unittest.TestCase):
         root = self.fixture()
         query = root / "orm/python/src/nabedra/query.py"
         source = query.read_text(encoding="utf-8")
-        default = "desc: bool = False"
+        default = "skip: int = 0"
         self.assertEqual(source.count(default), 1)
-        query.write_text(source.replace(default, "desc: bool = True"), encoding="utf-8")
+        query.write_text(source.replace(default, "skip: int = 5"), encoding="utf-8")
         result = self.run_manifest(root, "check")
         self.assertEqual(result.returncode, 1, result.stderr + result.stdout)
-        self.assertIn('"symbol": "Query.orderBy"', result.stderr)
-        self.assertIn('"default": "False"', result.stderr)
-        self.assertIn('"default": "True"', result.stderr)
+        self.assertIn('"symbol": "Query.limit"', result.stderr)
+        self.assertIn('"default": "0"', result.stderr)
+        self.assertIn('"default": "5"', result.stderr)
 
     def test_rejects_new_gap_in_parity_report(self):
         root = self.fixture()
         query = root / "orm/python/src/nabedra/query.py"
-        with query.open("a", encoding="utf-8") as file:
-            file.write('\n    def fixture_only(self) -> None:\n        pass\n')
+        source = query.read_text(encoding="utf-8")
+        method = "    def distinct(self)"
+        self.assertEqual(source.count(method), 1)
+        query.write_text(source.replace(method, "    def fixture_only(self) -> None:\n        pass\n\n" + method), encoding="utf-8")
         result = self.run_manifest(root, "parity")
         self.assertEqual(result.returncode, 1, result.stderr + result.stdout)
-        self.assertIn("python only: nabedra.query:Query.fixtureOnly (unallowed)", result.stderr)
+        self.assertIn("python only: nabedra:Query.fixtureOnly (unallowed)", result.stderr)
         self.assertIn("typescript only: nabedra.events:PublishOptions", result.stdout)
 
     def test_rejects_unsynced_versions(self):

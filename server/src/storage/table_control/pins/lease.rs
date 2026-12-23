@@ -9,7 +9,7 @@ use std::{
     future::Future,
     pin::pin,
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     task::Poll,
@@ -66,54 +66,77 @@ impl End {
 }
 
 /// The reads of one pinned table through one handle of the storage.
-pub(crate) struct PinLease {
+struct PinLease {
     table: Uuid,
     pin: Uuid,
     data: String,
     end: Mutex<End>,
-    ended: AtomicBool,
 }
 impl PinLease {
-    fn covers(&self, key: &ObjectKey) -> bool {
-        key.as_str().starts_with(&self.data)
-    }
     fn left(&self) -> u64 {
         self.end.lock().unwrap().left()
     }
 }
 
+/// The pins that the reads through one handle of the storage hold on to, one for each table.
+#[derive(Default)]
+pub(crate) struct PinLeases {
+    held: Mutex<Vec<Arc<PinLease>>>,
+    ended: AtomicBool,
+}
+impl PinLeases {
+    /// The one that the file of a table belongs to.
+    fn of(&self, key: &ObjectKey) -> Option<Arc<PinLease>> {
+        let held = self.held.lock().unwrap();
+        held.iter()
+            .find(|lease| key.as_str().starts_with(&lease.data))
+            .cloned()
+    }
+    fn ended(&self) -> StorageError {
+        self.ended.store(true, Ordering::Release);
+        StorageError::PinEnded
+    }
+}
+
 impl<B: ObjectStore> Storage<B> {
-    /// A handle whose reads of the pinned table stop when the pin ends. It follows the extensions
+    /// A handle whose reads of the pinned tables stop when their pins end. It follows the extensions
     /// that whoever runs the query makes.
-    pub(crate) fn following(&self, pin: &ReaderPin) -> Self
-    where
-        B: Clone,
-    {
-        let table = pin.snapshot.descriptor.id;
-        let lease = pin.expires_at.map(|end| {
-            std::sync::Arc::new(PinLease {
-                table,
-                pin: pin.pin_id,
-                data: data_prefix(table),
-                end: Mutex::new(End::at(end)),
-                ended: AtomicBool::new(false),
-            })
-        });
-        Self {
+    pub(crate) fn following(&self, pins: &[ReaderPin]) -> Self {
+        let followed = Self {
             backend: self.backend.clone(),
             namespace: self.namespace.clone(),
             index_cache: Default::default(),
             name_stage_witnesses: Default::default(),
-            lease,
+            leases: Default::default(),
+        };
+        followed.follow(pins);
+        followed
+    }
+
+    /// From now on the reads through this handle hold on to these pins, which keep the same files as
+    /// the ones before.
+    pub(crate) fn follow(&self, pins: &[ReaderPin]) {
+        let mut held = self.leases.held.lock().unwrap();
+        for pin in pins {
+            let table = pin.snapshot.descriptor.id;
+            held.retain(|lease| lease.table != table);
+            if let Some(end) = pin.expires_at {
+                held.push(Arc::new(PinLease {
+                    table,
+                    pin: pin.pin_id,
+                    data: data_prefix(table),
+                    end: Mutex::new(End::at(end)),
+                }));
+            }
         }
     }
 
-    /// Before a read of `key`: whether the pin still holds.
+    /// Before a read of `key`: whether its pin still holds.
     pub(in crate::storage) async fn check_lease(
         &self,
         key: &ObjectKey,
     ) -> Result<(), StorageError> {
-        let Some(lease) = self.lease.as_deref().filter(|lease| lease.covers(key)) else {
+        let Some(lease) = self.leases.of(key) else {
             return Ok(());
         };
         if lease.left() > LOOK_BELOW_MS {
@@ -127,17 +150,27 @@ impl<B: ObjectStore> Storage<B> {
             }
         }
         if lease.left() == 0 || looked == Err(StorageError::PinEnded) {
-            lease.ended.store(true, Ordering::Release);
-            return Err(StorageError::PinEnded);
+            return Err(self.leases.ended());
         }
         Ok(())
     }
 
     /// Whether a read through this handle came too late.
+    #[cfg(all(test, feature = "sim"))]
     pub(crate) fn pin_ended(&self) -> bool {
-        self.lease
-            .as_deref()
-            .is_some_and(|lease| lease.ended.load(Ordering::Acquire))
+        self.leases.ended.load(Ordering::Acquire)
+    }
+
+    /// After a query failed: whether one of its pins has ended, whichever machine read.
+    pub(crate) async fn any_ended(&self, pins: impl IntoIterator<Item = HeldPin>) -> bool {
+        for held in pins {
+            match self.reader_pin_end(held.table, held.pin).await {
+                Ok(end) if end.max(held.end) > now_ms() => {}
+                Ok(_) | Err(StorageError::PinEnded) => return true,
+                Err(_) => {}
+            }
+        }
+        false
     }
 
     /// After a read of `key` failed: a file that is gone after the end of the pin is no damage.
@@ -146,11 +179,8 @@ impl<B: ObjectStore> Storage<B> {
         key: &ObjectKey,
         error: StorageError,
     ) -> StorageError {
-        match self.lease.as_deref() {
-            Some(lease) if lease.covers(key) && lease.left() == 0 => {
-                lease.ended.store(true, Ordering::Release);
-                StorageError::PinEnded
-            }
+        match self.leases.of(key) {
+            Some(lease) if lease.left() == 0 => self.leases.ended(),
             _ => error,
         }
     }
@@ -192,6 +222,27 @@ impl<B: ObjectStore> Storage<B> {
         state.until.ok_or(StorageError::InvalidCatalog)
     }
 
+    /// Extends pins for as long as it is polled. Returns when one of them can't be extended any more.
+    async fn extend_all(&self, pins: &[HeldPin], end: &Mutex<End>) {
+        loop {
+            let left = end.lock().unwrap().left();
+            nabedra_rt::time::sleep(Duration::from_millis(left.saturating_sub(EXTEND_BELOW_MS)))
+                .await;
+            let extend = pins
+                .iter()
+                .map(|held| self.extend_reader_pin(held.table, held.pin));
+            match futures_util::future::try_join_all(extend).await {
+                Ok(ends) => {
+                    let next = ends.into_iter().min().expect("there are pins");
+                    *end.lock().unwrap() = End::at(next);
+                }
+                Err(StorageError::PinEnded) => return,
+                Err(_) if end.lock().unwrap().left() == 0 => return,
+                Err(_) => nabedra_rt::time::sleep(EXTEND_RETRY).await,
+            }
+        }
+    }
+
     /// Runs a query and extends its pins meanwhile. The query does not go on past their end.
     pub(crate) async fn while_pinned<T>(
         &self,
@@ -203,30 +254,7 @@ impl<B: ObjectStore> Storage<B> {
             return Ok(query.await);
         };
         let end = Mutex::new(End::at(first));
-        let extend = async {
-            loop {
-                let left = end.lock().unwrap().left();
-                nabedra_rt::time::sleep(Duration::from_millis(
-                    left.saturating_sub(EXTEND_BELOW_MS),
-                ))
-                .await;
-                let mut next = u64::MAX;
-                let mut failed = None;
-                for held in &pins {
-                    match self.extend_reader_pin(held.table, held.pin).await {
-                        Ok(until) => next = next.min(until),
-                        Err(error) => failed = Some(error),
-                    }
-                }
-                match failed {
-                    None => *end.lock().unwrap() = End::at(next),
-                    Some(StorageError::PinEnded) => return,
-                    Some(_) if end.lock().unwrap().left() == 0 => return,
-                    Some(_) => nabedra_rt::time::sleep(EXTEND_RETRY).await,
-                }
-            }
-        };
-        let mut extend = pin!(extend);
+        let mut extend = pin!(self.extend_all(&pins, &end));
         let mut query = pin!(query);
         std::future::poll_fn(|cx| {
             if extend.as_mut().poll(cx).is_ready() {
@@ -239,5 +267,25 @@ impl<B: ObjectStore> Storage<B> {
             query.as_mut().poll(cx).map(Ok)
         })
         .await
+    }
+
+    /// Runs a write that reads pinned tables, and extends their pins meanwhile. Its reads go through a
+    /// handle that follows the pins, so they stop at the end. The write itself is not cut off: it can
+    /// be about to publish what it has read in time.
+    pub(crate) async fn while_extending<T>(
+        &self,
+        pins: &[ReaderPin],
+        write: impl Future<Output = T>,
+    ) -> T {
+        let pins: Vec<_> = pins.iter().filter_map(ReaderPin::held).collect();
+        let Some(first) = pins.iter().map(|pin| pin.end).min() else {
+            return write.await;
+        };
+        let end = Mutex::new(End::at(first));
+        let mut write = pin!(write);
+        tokio::select! {
+            done = &mut write => done,
+            () = self.extend_all(&pins, &end) => write.await,
+        }
     }
 }

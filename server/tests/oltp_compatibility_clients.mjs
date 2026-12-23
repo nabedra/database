@@ -19,15 +19,15 @@ if (foreignToken) {
 }
 if (total) {
   const table = await db.table(name)
-  assert.equal(await table.query().count(), total)
-  assert.equal(await table.query().limit(limit).count(), limit)
+  assert.equal(await table.count(), BigInt(total))
+  assert.equal(await table.limit(limit).count(), BigInt(limit))
   assert.deepEqual(await table.get(BigInt(total - 1)), { id: BigInt(total - 1) })
 } else {
-  assert.ok(!(await db.tables()).some(table => table.name === name || table.id === id))
+  for (const table of await db.tables()) {
+    assert.ok(table.name !== name && (await table.describe()).id !== id)
+  }
   await assert.rejects(() => db.table(name),
     error => error instanceof NotFoundError && error.outcome === "not_applied")
-  const receipt = await (await db.submit("table.get", { table_id: id, key: 1n })).wait({ timeout: 20 })
-  assert.equal(receipt.state, "failed")
-  assert.equal(receipt.error?.code, "not_found")
-  assert.equal(receipt.error?.outcome, "not_applied")
+  await assert.rejects(() => db.submit("table.get", { table_id: id, key: 1n }),
+    error => error instanceof NotFoundError && error.outcome === "not_applied")
 }

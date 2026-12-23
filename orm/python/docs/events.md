@@ -67,15 +67,18 @@ private CA. `allow_insecure=True` enables HTTP for local fixtures.
 Create a destination using the normal OLAP API and record the returned UUID.
 
 ```python
-from nabedra import Database
+from nabedra import Column, Database, Model
+
+class OrderEvent(Model, table="order_events", key="event_key"):
+    event_key: Column[str]
+    partition: Column[int]
+    offset: Column[str]
+    published_at: Column[str]
+    data: Column[str]
 
 db = Database("https://olap.example", token=database_token, mode="olap", database="analytics")
-table = db.create_table(
-    "order_events",
-    {"event_key": str, "partition": int, "offset": str, "published_at": str, "data": str},
-    key="event_key",
-)
-print(table.id)
+table = db.create_table(OrderEvent)
+print(table.describe().id)
 ```
 
 Use that UUID in a sink configuration. The range includes `start` and excludes

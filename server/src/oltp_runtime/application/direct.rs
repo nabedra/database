@@ -49,7 +49,7 @@ use crate::{
         },
         types::{Authority, Digest, GroupIdentity, GroupKind, ReadTs, Text},
     },
-    protocol::{ColumnType, ErrorCode, Key, Outcome, ProtocolError},
+    protocol::{ErrorCode, Key, KeyType, Outcome, ProtocolError},
     response::{self, EncodedResponse},
 };
 use futures_util::{StreamExt, stream::FuturesUnordered};
@@ -193,7 +193,7 @@ pub(crate) struct Voter {
 pub(crate) struct TableFill {
     pub table_id: Uuid,
     pub key_column: String,
-    pub key_type: ColumnType,
+    pub key_type: KeyType,
     pub schema_epoch: u64,
     pub shards: Vec<ShardRoute>,
 }
@@ -204,7 +204,7 @@ pub(crate) struct TableFill {
 pub(crate) struct PointFill {
     pub table_id: Uuid,
     pub key_column: String,
-    pub key_type: ColumnType,
+    pub key_type: KeyType,
     pub schema_epoch: u64,
     pub shard: ShardRoute,
 }
@@ -268,7 +268,7 @@ impl RangeRoute {
 pub(crate) struct TableRoute {
     pub table_id: Uuid,
     pub key_column: String,
-    pub key_type: ColumnType,
+    pub key_type: KeyType,
     pub schema_epoch: u64,
     pub range: Arc<RangeRoute>,
     // Keep key-column metadata on an unavailable range so retrying an
@@ -969,11 +969,13 @@ impl DirectGateway {
                     .expect("bounded voters");
                 pending[slot] = Some(voter.node_id);
                 #[cfg(feature = "sim")]
-                nabedra_oltp_types::sim_probe::emit(|| nabedra_oltp_types::sim_probe::Probe::GatewayAttempt {
-                    request_id: request.request_id,
-                    group: request.group,
-                    voter: voter.node_id,
-                    remaining_us: u64::try_from(left.as_micros()).unwrap_or(u64::MAX),
+                nabedra_oltp_types::sim_probe::emit(|| {
+                    nabedra_oltp_types::sim_probe::Probe::GatewayAttempt {
+                        request_id: request.request_id,
+                        group: request.group,
+                        voter: voter.node_id,
+                        remaining_us: u64::try_from(left.as_micros()).unwrap_or(u64::MAX),
+                    }
                 });
                 let group = range.clone();
                 attempts.push(async move {
@@ -996,24 +998,24 @@ impl DirectGateway {
             } else {
                 deadline
             };
-            let (slot, voter, reply) = match nabedra_rt::time::timeout_at(attempt, attempts.next()).await
-            {
-                Ok(Some(settled)) => settled,
-                Ok(None) => return Err(deadline_error(&table, forward, *uncertain)),
-                Err(_) if waiting_for_probe && attempt < deadline => continue,
-                Err(_) => {
-                    *uncertain = true;
-                    GatewayStats::bump(&self.stats.peer_timeouts);
-                    if attempt == deadline {
-                        return Err(deadline_error(&table, forward, true));
+            let (slot, voter, reply) =
+                match nabedra_rt::time::timeout_at(attempt, attempts.next()).await {
+                    Ok(Some(settled)) => settled,
+                    Ok(None) => return Err(deadline_error(&table, forward, *uncertain)),
+                    Err(_) if waiting_for_probe && attempt < deadline => continue,
+                    Err(_) => {
+                        *uncertain = true;
+                        GatewayStats::bump(&self.stats.peer_timeouts);
+                        if attempt == deadline {
+                            return Err(deadline_error(&table, forward, true));
+                        }
+                        GatewayStats::bump(&self.stats.resends);
+                        if let Some((_, voter)) = next {
+                            range.forget_leader(voter.node_id);
+                        }
+                        continue;
                     }
-                    GatewayStats::bump(&self.stats.resends);
-                    if let Some((_, voter)) = next {
-                        range.forget_leader(voter.node_id);
-                    }
-                    continue;
-                }
-            };
+                };
             pending[slot] = None;
             #[cfg(test)]
             if std::env::var_os("T6_TRACE").is_some() {
@@ -1226,7 +1228,6 @@ impl DirectGateway {
             || shard.routing_epoch == 0
             || shard.schema_epoch != fill.schema_epoch
             || fill.schema_epoch == 0
-            || !matches!(fill.key_type, ColumnType::Int64 | ColumnType::Utf8)
             || [&shard.span.start, &shard.span.end]
                 .into_iter()
                 .flatten()
@@ -1384,7 +1385,7 @@ struct CatalogHeader {
     pin: PinnedCatalog,
     table: OwnedRecord<TableRecord>,
     root: OwnedRecord<RoutingRoot>,
-    key_type: ColumnType,
+    key_type: KeyType,
 }
 
 async fn catalog_header(
@@ -1402,10 +1403,11 @@ async fn catalog_header(
             ..
         } => record,
     };
-    let key_type = *table
+    let key_type = table
         .descriptor
         .schema
         .get(&table.descriptor.key)
+        .and_then(|ty| ty.key_type())
         .ok_or_else(route_unavailable)?;
     let root = match catalog.routing_root(&pin, table_id).await? {
         CatalogRead::Value {
@@ -1417,8 +1419,7 @@ async fn catalog_header(
         }
         _ => return Err(route_unavailable()),
     };
-    if table.descriptor.id != table_id || !matches!(key_type, ColumnType::Int64 | ColumnType::Utf8)
-    {
+    if table.descriptor.id != table_id {
         return Err(route_unavailable());
     }
     Ok(Some(CatalogHeader {
@@ -1658,7 +1659,7 @@ fn point_key(scanned: &Scanned<'_>) -> Option<Key> {
     ((scanned.op == Op::Update) == point.values.is_some()).then_some(point.key)
 }
 
-/// Visit one row at a time, retaining only the smallest and largest keys.
+/// Visit the values of the key column, retaining only the smallest and largest keys.
 fn row_keys(scanned: &Scanned<'_>, table: &TableRoute) -> Option<RouteKeys> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -1674,13 +1675,26 @@ fn row_keys(scanned: &Scanned<'_>, table: &TableRoute) -> Option<RouteKeys> {
         #[allow(dead_code)]
         table_id: Uuid,
         #[serde(borrow)]
-        rows: &'a RawValue,
+        columns: Vec<std::borrow::Cow<'a, str>>,
+        #[serde(borrow)]
+        values: Vec<&'a RawValue>,
     }
     let raw = scanned.payload.get();
     if scanned.op == Op::InsertMany {
         let many: Many<'_> = serde_json::from_str(raw).ok()?;
-        let mut decoder = serde_json::Deserializer::from_str(many.rows.get());
-        let keys = serde::Deserializer::deserialize_seq(&mut decoder, Rows(table)).ok()??;
+        if many.columns.len() != many.values.len() {
+            return None;
+        }
+        let mut found = many
+            .columns
+            .iter()
+            .zip(&many.values)
+            .filter(|(name, _)| **name == table.key_column);
+        let (Some((_, values)), None) = (found.next(), found.next()) else {
+            return None;
+        };
+        let mut decoder = serde_json::Deserializer::from_str(values.get());
+        let keys = serde::Deserializer::deserialize_seq(&mut decoder, Keys(table)).ok()??;
         decoder.end().ok()?;
         Some(keys)
     } else {
@@ -1693,18 +1707,18 @@ fn route_row_key(raw: &str, table: &TableRoute) -> Option<Key> {
     row_key(raw, &table.key_column).filter(|key| key.validate(table.key_type).is_ok())
 }
 
-struct Rows<'t>(&'t TableRoute);
-impl<'de> serde::de::Visitor<'de> for Rows<'_> {
+struct Keys<'t>(&'t TableRoute);
+impl<'de> serde::de::Visitor<'de> for Keys<'_> {
     type Value = Option<RouteKeys>;
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("an array of rows")
+        f.write_str("an array of keys")
     }
     fn visit_seq<S: serde::de::SeqAccess<'de>>(self, mut seq: S) -> Result<Self::Value, S::Error> {
         let mut keys: Option<RouteKeys> = None;
-        while let Some(raw) = seq.next_element::<&'de RawValue>()? {
-            let Some(key) = route_row_key(raw.get(), self.0) else {
+        while let Some(key) = seq.next_element::<Key>()? {
+            if key.validate(self.0.key_type).is_err() {
                 return Ok(None);
-            };
+            }
             match &mut keys {
                 None => keys = Some(RouteKeys::single(key)),
                 Some(keys) if compare_primary(&key, &keys.anchor).is_lt() => keys.anchor = key,

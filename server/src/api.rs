@@ -2,10 +2,9 @@
 //! completion diagnostics all run inside the executor's owned operation.
 mod control;
 pub mod health;
-#[cfg(any(test, feature = "olap-join-preview"))]
-pub(crate) mod join;
 mod queue;
 pub mod response;
+pub(crate) mod result;
 pub(crate) mod stream;
 
 use crate::{
@@ -33,10 +32,7 @@ struct ApiState<B: ObjectStore> {
     executor: Executor,
     token: String,
     queue: Arc<queue::LocalQueue>,
-    streams: crate::node::stream::Local,
     stream_frontend: Arc<stream::Frontend>,
-    #[cfg(any(test, feature = "olap-join-preview"))]
-    join_scratch: Option<join::Scratch>,
 }
 
 impl<B: ObjectStore + 'static> stream::Backend for ApiState<B> {
@@ -70,7 +66,10 @@ impl<B: ObjectStore + 'static> stream::Backend for ApiState<B> {
         _context: Option<crate::storage::context::RequestContext>,
     ) -> Result<crate::node::stream::wire::Reply, crate::node::stream::wire::Error> {
         let fence = self.queue.initialize(&self.engine).await?;
-        self.streams.call(&self.engine, fence.run_id, request).await
+        self.queue
+            .streams
+            .call(&self.engine, fence.run_id, request)
+            .await
     }
 }
 
@@ -120,13 +119,10 @@ pub(crate) fn router_with_queue_startup<B: ObjectStore + 'static>(
     cold_start: bool,
     stream_frontend: Arc<stream::Frontend>,
 ) -> Result<(Router, Executor, Arc<queue::LocalQueue>), ProtocolError> {
+    crate::engine::plan::prepare()?;
     let queue = queue::LocalQueue::new(&engine, execution, cold_start)?;
     let tasks = queue.executor();
-    #[cfg(any(test, feature = "olap-join-preview"))]
-    let join_scratch = join::Scratch::configured()?;
     let router = Router::new();
-    #[cfg(any(test, feature = "olap-join-preview"))]
-    let router = router.route(join::PATH, post(join::collect::<B>));
     Ok((
         router
             .route("/v1/operations", post(operations::<B>))
@@ -142,10 +138,7 @@ pub(crate) fn router_with_queue_startup<B: ObjectStore + 'static>(
                 executor,
                 token,
                 queue: queue.clone(),
-                streams: crate::node::stream::Local::new(),
                 stream_frontend,
-                #[cfg(any(test, feature = "olap-join-preview"))]
-                join_scratch,
             })),
         tasks,
         queue,
@@ -239,10 +232,7 @@ async fn execute_request<B: ObjectStore + 'static>(
             ),
         );
     }
-    let _staging = match state.engine.worker_pool().scheduler().charge_memory(
-        0,
-        (3 * protocol::MAX_BODY_BYTES + protocol::MAX_DECODED_PAYLOAD_BYTES) as u64,
-    ) {
+    let _staging = match staging(&state, request.headers()).await {
         Ok(charge) => charge,
         Err(error) => return failure(None, None, started, error),
     };
@@ -260,16 +250,19 @@ async fn execute_request<B: ObjectStore + 'static>(
     let request_id = Some(parsed.request_id);
     let name = Some(parsed.operation.name());
     drop(parsed);
-    let mut record = match state.queue.submit(state.engine.clone(), bytes).await {
-        Ok(r) => r,
-        Err(error) => return failure(request_id, name, started, error),
+    let submit = |bytes, _| async {
+        let mut record = state.queue.submit(state.engine.clone(), bytes).await?;
+        record.body = Vec::new();
+        record.pinned_catalog = None;
+        record.response_body = None;
+        drop(_staging);
+        state.queue.wait(&state.engine, &record).await
     };
-    record.body = Vec::new();
-    record.pinned_catalog = None;
-    record.response_body = None;
-    drop(_staging);
-    match state.queue.wait(&state.engine, &record).await {
-        Ok(encoded) => complete(encoded, request_id, name, started, None),
+    match result::answer(&*state, bytes, None, submit).await {
+        Ok(answer) => {
+            log_completion(answer.status, request_id, name, started, None);
+            answer.respond()
+        }
         Err(error) => failure(request_id, name, started, error),
     }
 }
@@ -305,7 +298,7 @@ async fn submit_request<B: ObjectStore + 'static>(
         Err(error) => return failure(None, None, started, error),
     };
     let operation=admitted.spawn(move||async move{
-        let _staging=state.engine.worker_pool().scheduler().charge_memory(0,(3*protocol::MAX_BODY_BYTES+protocol::MAX_DECODED_PAYLOAD_BYTES) as u64)?;
+        let _staging=staging(&state,request.headers()).await?;
         let bytes=read_body(request.into_body()).await?;let id=scan_request_id(&bytes);
         if let Err(error)=protocol::parse_request(&bytes){return Ok(failure(id,None,started,error));}
         Ok(match state.queue.submit(state.engine.clone(),bytes).await{
@@ -372,6 +365,33 @@ async fn receipt_request<B: ObjectStore + 'static>(
         ),
         Err(error) => failure(Some(id), None, started, error),
     }
+}
+
+/// Memory for a body and for what it is once it is parsed, by the length that it says it has. When the
+/// worker has none left it waits a little for the requests that run, and then says that it is busy.
+async fn staging<B: ObjectStore>(
+    state: &ApiState<B>,
+    headers: &HeaderMap,
+) -> Result<crate::scheduling::MemoryCharge, ProtocolError> {
+    /// A JSON value of two bytes takes less than this for each of them.
+    const PARSED: usize = 64;
+    let length = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok()?.parse().ok())
+        .unwrap_or(MAX_BODY_BYTES)
+        .min(MAX_BODY_BYTES);
+    let bytes = 3 * length + (PARSED * length).min(protocol::MAX_DECODED_PAYLOAD_BYTES);
+    let scheduler = state.engine.worker_pool().scheduler();
+    for _ in 0..100 {
+        if let Ok(charge) = scheduler.charge_memory(0, bytes as u64) {
+            return Ok(charge);
+        }
+        nabedra_rt::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    Err(not_applied(
+        ErrorCode::Overloaded,
+        "the memory of this server is in use. Send the request again",
+    ))
 }
 
 async fn read_body(body: Body) -> Result<Vec<u8>, ProtocolError> {
@@ -479,6 +499,23 @@ fn complete_body(
     started: Instant,
     code: Option<ErrorCode>,
 ) -> Response {
+    log_completion(status, id, operation, started, code);
+    let mut response = Response::new(body);
+    *response.status_mut() = StatusCode::from_u16(status).expect("protocol HTTP status");
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    response
+}
+
+fn log_completion(
+    status: u16,
+    id: Option<Uuid>,
+    operation: Option<&'static str>,
+    started: Instant,
+    code: Option<ErrorCode>,
+) {
     let code = match status {
         413 => Some(ErrorCode::LimitExceeded),
         500 => Some(ErrorCode::InternalError),
@@ -494,11 +531,4 @@ fn complete_body(
         status,
         "operation completed"
     );
-    let mut response = Response::new(body);
-    *response.status_mut() = StatusCode::from_u16(status).expect("protocol HTTP status");
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
-    );
-    response
 }

@@ -18,10 +18,6 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
-    "./agg": {
-      "types": "./dist/public/agg.d.ts",
-      "default": "./dist/public/agg.js"
-    },
     "./aws": {
       "types": "./dist/aws.d.ts",
       "default": "./dist/aws.js"
@@ -106,10 +102,6 @@
       "types": "./dist/events/sink.d.ts",
       "default": "./dist/events/sink.js"
     },
-    "./expr": {
-      "types": "./dist/public/expr.d.ts",
-      "default": "./dist/public/expr.js"
-    },
     "./gateway": {
       "types": "./dist/gateway.d.ts",
       "default": "./dist/gateway.js"
@@ -118,10 +110,6 @@
       "types": "./dist/providers.d.ts",
       "default": "./dist/providers.js"
     },
-    "./query": {
-      "types": "./dist/query.d.ts",
-      "default": "./dist/query.js"
-    },
     "./serve": {
       "types": "./dist/serve.d.ts",
       "default": "./dist/serve.js"
@@ -129,14 +117,6 @@
     "./stream": {
       "types": "./dist/public/stream.d.ts",
       "default": "./dist/public/stream.js"
-    },
-    "./table": {
-      "types": "./dist/public/table.d.ts",
-      "default": "./dist/public/table.js"
-    },
-    "./validation": {
-      "types": "./dist/public/validation.d.ts",
-      "default": "./dist/public/validation.js"
     }
   },
   "bin": {
@@ -153,15 +133,9 @@
     "test": "npm run build && tsc -p tests/tsconfig.json && node --test --test-concurrency=2 tests/*.test.mjs",
     "prepack": "npm run build"
   },
-  "dependencies": {
-    "@types/node": "^22.20.5",
-    "decimal.js": "^10.6.0",
-    "apache-arrow": "^21.2.0"
-  },
-  "optionalDependencies": {
-    "@aws-sdk/credential-provider-node": "^3.972.97"
-  },
   "devDependencies": {
+    "@aws-sdk/credential-provider-node": "^3.972.97",
+    "@types/node": "^22.20.5",
     "typescript": "^5.9.3"
   }
 }

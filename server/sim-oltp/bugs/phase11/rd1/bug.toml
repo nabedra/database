@@ -17,6 +17,8 @@ shortcut), and prepare no longer compares the snapshot's direct schema with the 
 looked up with. Keeping the shortcut would widen the window beyond the original. The fix's own test fails
 with this patch, but only on its retry counter: it fences before the lookup, which the store read sees. The
 probe fences between lookup and snapshot and shows the old descriptor committing.
+Refreshed when OLTP moved to query plans: the shortcut now gives the table lookup a check of the row's values
+(`&mut settle`) instead of the operation. The patch removes the same two decision points.
 """
 # The phase 11 workloads do not exist yet: workload, profile and expect are what this patch needs,
 # not a detection. ../simulator.toml says which faults and trigger, and what is missing.
@@ -36,11 +38,14 @@ assertion = "state"
 probe = true
 failure_contains = ["the old descriptor must not commit under the new epoch"]
 
-# The patch author's own runs.
+# The runs of the refreshed patch, by the agent that refreshed it (workflow `tests` runs in mode on, not attested
+# checks), on scratch/oltp-plan-rd1-clean and scratch/oltp-plan-rd1-patched, which are 6ba36c18 plus the probe, and
+# plus revert.patch. Before the refresh, the patch author's runs were clean 45438486602 (c33845aa, 5 of 5 passed) and
+# patched 45438467565 (7974f991, 3 of 3 failed with the same text), over main c8426fe1.
 [regression.evidence]
 digest = "3ac3f93325ea6bdcddafa6757d41687d0a9d9d67158acad340a6f83dde3e9fce"
-clean = { run = "https://github.com/zPy52/nabedra-database/actions/runs/45438486602", sha = "c33845aaa3e95f987af6151e8b7ba454f2cd72a1", result = "passed", note = "request p11-bugs-clean-rd1-c33845a-173325, probe_rd1_a_fence_during_the_latch_wait_is_not_bypassed, 5 of 5 attempts, on mode, over main c8426fe1" }
-patched = { run = "https://github.com/zPy52/nabedra-database/actions/runs/45438467565", sha = "7974f991d107a66a2390ef0e789ec6a4dc5c9c8d", result = "failed", note = "request p11-bugs-rd1b-7974f99-173320, probe_rd1_a_fence_during_the_latch_wait_is_not_bypassed, 3 of 3 attempts, on mode, over main c8426fe1", output = """
+clean = { run = "https://github.com/nabedra/database/actions/runs/51211601257", sha = "0871017f185d2dc109428150c0c10bc9d22afe39", result = "passed", note = "request oltp-plan-rd1-clean-0871017-004618, probe_rd1_a_fence_during_the_latch_wait_is_not_bypassed, 3 of 3 attempts, on mode, over main 3fae7a1a" }
+patched = { run = "https://github.com/nabedra/database/actions/runs/51211608835", sha = "0cf512acf2ccf759a0ea3e33ebb06a4199bd1f9d", result = "failed", note = "request oltp-plan-rd1-patched-0cf512a-004621, probe_rd1_a_fence_during_the_latch_wait_is_not_bypassed, 3 of 3 attempts failed, on mode, over main 3fae7a1a", output = """
 assertion `left == right` failed: the old descriptor must not commit under the new epoch
   left: Done(DirectData(RawValue(true)))
  right: Fallback { reason: Schema }
@@ -55,16 +60,11 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 197 filtered out
 # Transcribed from review-121, which judged head 58fa013b. These are the bytes it read. The assertion type is read from
 # the failure text it reports. The digest covers revert.patch and probe.patch. The review's patched runs applied
 # revert.patch alone.
-[review]
-digest = "d5464ab6d50a55d21804a52b9952e2b75d466c759872efd3bfb82be31b673341"
-verdict = "sensitive"
-assertion = "state"
-reviewer = "Claude Opus 5.5 (REVIEW-121, independent reviewer of PR #121, wrote no patch)"
-source = "wave-p8/reports/review-121.md, 2026-11-24, on 58fa013bbcc5047a6d12529cc388514362ca57eb. The report is outside this repository."
-notes = """\
-Patch read: the lookup is fixed for all attempts again, not wider than the original. The verdict rests on the \
-review's own tests: an acknowledged update has no entry in the published index. Not on the probe.\
-"""
+# That [review] named digest d5464ab6d50a55d21804a52b9952e2b75d466c759872efd3bfb82be31b673341 (the patch before the
+# refresh of port_notes), verdict sensitive, assertion state, reviewer "Claude Opus 5.5 (REVIEW-121, independent
+# reviewer of PR #121, wrote no patch)", source wave-p8/reports/review-121.md on 58fa013b. The refreshed patch
+# (review digest 63bc2a5457043153148d2b3c76aef873324fec327e9ac7bb009878ec201dbc0f) has not been reviewed again, so
+# there is no [review] until someone who did not refresh it reads it (README: a refreshed patch needs another review).
 
 [[rules]]  # 3.7
 kind = "CoveringIndexComplete"

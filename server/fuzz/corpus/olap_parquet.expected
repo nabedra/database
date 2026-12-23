@@ -1,0 +1,10 @@
+cut.parquet	reject
+damaged.parquet	reject
+duckdb_gzip.parquet	49 rows, 19 columns
+duckdb_unsigned.parquet	1 rows, 5 columns
+duckdb_zstd.parquet	49 rows, 19 columns
+pandas_nanoseconds.parquet	3 rows, 3 columns
+pyarrow_v2.parquet	49 rows, 19 columns
+refused_brotli.parquet	reject
+refused_map.parquet	reject
+spark.parquet	49 rows, 19 columns

@@ -221,19 +221,18 @@ async fn api_reopens_persisted_partitions_and_preserves_query_and_batch_atomicit
     let (status, created) = request(
         &app,
         "table.create",
-        json!({"name":"items","schema":{"id":"int64","rank":"int64","label":"utf8"},"key":"id","format":"parquet"}),
+        json!({"name":"items","columns":[["id", "int"], ["rank", "int"], ["label", "text"]],"key":"id","format":"parquet"}),
     )
     .await;
     assert_eq!(status, 200);
     let table_id: uuid::Uuid = serde_json::from_value(created["data"]["id"].clone()).unwrap();
-    let rows: Vec<_> = (0..12)
-        .rev()
-        .map(|id| json!({"id":id,"rank":id % 3,"label":format!("row{id}")}))
-        .collect();
+    let ids: Vec<_> = (0..12).rev().collect();
+    let ranks: Vec<_> = ids.iter().map(|id| id % 3).collect();
+    let labels: Vec<_> = ids.iter().map(|id| format!("row{id}")).collect();
     let (insert_status, inserted) = request(
         &app,
         "table.insert_many",
-        json!({"table_id":table_id,"rows":rows}),
+        json!({"table_id":table_id,"columns":["id","rank","label"],"values":[ids,ranks,labels]}),
     )
     .await;
     assert_eq!(insert_status, 200);
@@ -269,24 +268,21 @@ async fn api_reopens_persisted_partitions_and_preserves_query_and_batch_atomicit
         true,
     )
     .unwrap();
-    let query = json!({"select":["label"],"filter":{"op":"ge","column":"rank","value":1},"group_by":null,"aggregates":null,"order_by":{"column":"rank","desc":true},"limit":3});
-    let (status, result) = request(
-        &app,
-        "query.collect",
-        json!({"table_id":table_id,"query":query}),
-    )
-    .await;
+    let plan = json!({"version":2,"from":{"table":table_id},"steps":[
+        {"do":"where","all":[["ge",["col",1],["int","1"]]]},
+        {"do":"sort","by":[["desc",["col",1]],["asc",["col",0]]]},
+        {"do":"limit","rows":3},
+        {"do":"select","columns":[["label",["col",2]]]}
+    ]});
+    let (status, result) = request(&app, "query.collect", json!({"plan":plan})).await;
     assert_eq!(status, 200);
-    assert_eq!(
-        result["data"],
-        json!([{"label":"row2"},{"label":"row5"},{"label":"row8"}])
-    );
+    assert_eq!(result["data"]["values"], json!([["row2", "row5", "row8"]]));
 
     let before = engine.storage().load_table_head(table_id).await.unwrap();
     let (status, result) = request(
         &app,
         "table.insert_many",
-        json!({"table_id":table_id,"rows":[{"id":12,"rank":2,"label":"must not persist"},{"id":8,"rank":2,"label":"duplicate"}]}),
+        json!({"table_id":table_id,"columns": ["id", "rank", "label"], "values": [[12, 8], [2, 2], ["must not persist", "duplicate"]]}),
     )
     .await;
     assert_eq!(status, 409);
@@ -322,20 +318,17 @@ async fn api_reopens_persisted_partitions_and_preserves_query_and_batch_atomicit
         assert_eq!(status, 200);
         assert_eq!(result["data"], true);
     }
+    let (status, result) = request(&app, "query.collect", json!({"plan":plan})).await;
+    assert_eq!(status, 200);
+    assert_eq!(result["data"]["values"], json!([["row8", "row11", "row1"]]));
     let (status, result) = request(
         &app,
-        "query.collect",
-        json!({"table_id":table_id,"query":query}),
+        "query.count",
+        json!({"plan":{"version":2,"from":{"table":table_id},"steps":[]}}),
     )
     .await;
     assert_eq!(status, 200);
-    assert_eq!(
-        result["data"],
-        json!([{"label":"row8"},{"label":"row11"},{"label":"row1"}])
-    );
-    let (status, result) = request(&app, "query.count", json!({"table_id":table_id,"query":{"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":null}})).await;
-    assert_eq!(status, 200);
-    assert_eq!(result["data"], "11");
+    assert_eq!(result["data"], 11);
     queue_tasks.stop_accepting();
     queue_tasks.drain().await;
     workers.shutdown().await.unwrap();

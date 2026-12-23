@@ -20,6 +20,7 @@ chrono-tz = { version = "=0.8.6", default-features = false }
 hashbrown = { version = "=0.17.1", default-features = false }
 num-bigint = { version = "=0.5.1", default-features = false }
 regex = { version = "=1.13.1", default-features = false, features = ["std", "perf", "unicode-bool", "unicode-gencat", "unicode-perl", "unicode-script"] }
+serde = { version = "=1.0.229", default-features = false, features = ["derive", "std"] }
 sha2 = { version = "=0.11.1", default-features = false }
 
 [dev-dependencies]

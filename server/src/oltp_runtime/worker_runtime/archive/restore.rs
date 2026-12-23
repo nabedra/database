@@ -32,7 +32,10 @@ impl crate::oltp_replication::manager::RegisteredRestore for VerifiedNativeResto
         remote: Option<Arc<dyn Repository>>,
         keys: Arc<ArchiveKeys>,
     ) -> Result<Self, ProtocolError> {
-        Self::verify(backups, target_cut, database, target_run, shared, remote, keys).await
+        Self::verify(
+            backups, target_cut, database, target_run, shared, remote, keys,
+        )
+        .await
     }
 
     fn plan(&self) -> &VerifiedRestorePlan {
@@ -94,8 +97,10 @@ impl VerifiedNativeRestore {
             if publication::recorded_manifest(&reader)? != manifest {
                 return Err(unknown());
             }
-            let path =
-                std::env::temp_dir().join(format!(".nabedra-restore-{}.nab", nabedra_rt::ids::uuid_v4()));
+            let path = std::env::temp_dir().join(format!(
+                ".nabedra-restore-{}.nab",
+                nabedra_rt::ids::uuid_v4()
+            ));
             let mut file = OpenOptions::new()
                 .create_new(true)
                 .mode(0o600)

@@ -1,0 +1,980 @@
+{
+ "python": {
+  "mypy": {
+   "right_errors": [],
+   "right_programs_with_errors": [],
+   "wrong": {
+    "reported": 40,
+    "of": 60,
+    "missed": [
+     {
+      "program": "a07",
+      "title": "typo in the name of a column to update",
+      "source": [
+       "db.table(Customer).update(\"c1\", {\"nmae\": \"Cy\"})"
+      ],
+      "said": [
+       "nothing"
+      ]
+     },
+     {
+      "program": "a08",
+      "title": "typo in a column of the step before",
+      "source": [
+       "best.order_by(col.revenu.desc()).show()"
+      ],
+      "said": [
+       "nothing"
+      ]
+     },
+     {
+      "program": "a09",
+      "title": "join by a name only one side has",
+      "source": [
+       "both = orders.join(db.table(Customer), on=\"customer_id\")"
+      ],
+      "said": [
+       "nothing"
+      ]
+     },
+     {
+      "program": "b10",
+      "title": "update with the wrong type",
+      "source": [
+       "db.table(Customer).update(\"c1\", {\"vip\": \"yes\"})"
+      ],
+      "said": [
+       "nothing"
+      ]
+     },
+     {
+      "program": "c09",
+      "title": "left join without saying that it can be empty",
+      "source": [
+       "name = Customer.name",
+       "both.select(Named).show()"
+      ],
+      "said": [
+       "nothing"
+      ]
+     },
+     {
+      "program": "d04",
+      "title": "a table that was not joined",
+      "source": [
+       "both.select(Customer.name, Product.title).show()"
+      ],
+      "said": [
+       "nothing"
+      ]
+     },
+     {
+      "program": "d05",
+      "title": "the far side of a semi join",
+      "source": [
+       "known.select(Order.id, Customer.name).show()"
+      ],
+      "said": [
+       "nothing"
+      ]
+     },
+     {
+      "program": "e01",
+      "title": "filtering rows by a total",
+      "source": [
+       "orders.where(Order.price.sum() > 100).show()"
+      ],
+      "said": [
+       "nothing"
+      ]
+     },
+     {
+      "program": "e02",
+      "title": "a total as a new column",
+      "source": [
+       "orders.with_columns(total=Order.price.sum()).show()"
+      ],
+      "said": [
+       "nothing"
+      ]
+     },
+     {
+      "program": "e03",
+      "title": "a total of a total",
+      "source": [
+       "db.table(Order).select(total=Order.price.sum().sum()).show()"
+      ],
+      "said": [
+       "nothing"
+      ]
+     },
+     {
+      "program": "e04",
+      "title": "sorting a table by a total",
+      "source": [
+       "orders.order_by(count().desc()).show()"
+      ],
+      "said": [
+       "nothing"
+      ]
+     },
+     {
+      "program": "e05",
+      "title": "groups of a limit by a total",
+      "source": [
+       "orders.limit(3, per=Order.price.sum()).show()"
+      ],
+      "said": [
+       "nothing"
+      ]
+     },
+     {
+      "program": "e06",
+      "title": "joining on a total",
+      "source": [
+       "both = orders.join(db.table(Customer), on=count() > 1)"
+      ],
+      "said": [
+       "nothing"
+      ]
+     },
+     {
+      "program": "e07",
+      "title": "filtering groups before there are any",
+      "source": [
+       "orders.where(count() > 1).show()"
+      ],
+      "said": [
+       "nothing"
+      ]
+     },
+     {
+      "program": "e08",
+      "title": "the rows with the largest quantity",
+      "source": [
+       "orders.where(Order.quantity == Order.quantity.max()).show()"
+      ],
+      "said": [
+       "nothing"
+      ]
+     },
+     {
+      "program": "e09",
+      "title": "a share without over()",
+      "source": [
+       "orders.with_columns(share=Order.price / Order.price.sum()).show()"
+      ],
+      "said": [
+       "nothing"
+      ]
+     },
+     {
+      "program": "e10",
+      "title": "a total times a column",
+      "source": [
+       "orders.select(Order.country, revenue=Order.price.sum() * Order.quantity).show()"
+      ],
+      "said": [
+       "nothing"
+      ]
+     },
+     {
+      "program": "f04",
+      "title": "typo on a row of named columns",
+      "source": [
+       "print(row.revenu)"
+      ],
+      "said": [
+       "nothing"
+      ]
+     },
+     {
+      "program": "f05",
+      "title": "typo on a new column",
+      "source": [
+       "print(row.totl)"
+      ],
+      "said": [
+       "nothing"
+      ]
+     },
+     {
+      "program": "f06",
+      "title": "typo on a joined row",
+      "source": [
+       "print(row.nmae)"
+      ],
+      "said": [
+       "nothing"
+      ]
+     }
+    ],
+    "errors_in_corrected_twins": [
+     "b03.7: Name \"date\" is not defined  [name-defined]",
+     "b05.6: Name \"Decimal\" is not defined  [name-defined]",
+     "b08.7: Name \"Decimal\" is not defined  [name-defined]"
+    ]
+   },
+   "types": {
+    "results": 182,
+    "equal": 161,
+    "programs_with_a_difference": [
+     "r01",
+     "r18",
+     "r19",
+     "r30",
+     "r32",
+     "r38",
+     "r40",
+     "r50",
+     "r51",
+     "r53",
+     "r57"
+    ],
+    "different": [
+     {
+      "program": "r01",
+      "line": 18,
+      "checker": "list[str]",
+      "value": "list[] | list[str]"
+     },
+     {
+      "program": "r18",
+      "line": 8,
+      "checker": "str | int | float | decimal.Decimal | datetime.date | bytes | list[str | int | float | decimal.Decimal | bool | datetime.date | datetime.datetime | bytes | list[...] | dict[str, ...] | None] | dict[str, str | int | float | decimal.Decimal | bool | datetime.date | datetime.datetime | bytes | list[...] | dict[str, ...] | None] | None",
+      "value": "str"
+     },
+     {
+      "program": "r19",
+      "line": 12,
+      "checker": "str | int | float | decimal.Decimal | datetime.date | bytes | list[str | int | float | decimal.Decimal | bool | datetime.date | datetime.datetime | bytes | list[...] | dict[str, ...] | None] | dict[str, str | int | float | decimal.Decimal | bool | datetime.date | datetime.datetime | bytes | list[...] | dict[str, ...] | None] | None",
+      "value": "str"
+     },
+     {
+      "program": "r19",
+      "line": 13,
+      "checker": "str | int | float | decimal.Decimal | datetime.date | bytes | list[str | int | float | decimal.Decimal | bool | datetime.date | datetime.datetime | bytes | list[...] | dict[str, ...] | None] | dict[str, str | int | float | decimal.Decimal | bool | datetime.date | datetime.datetime | bytes | list[...] | dict[str, ...] | None] | None",
+      "value": "Decimal"
+     },
+     {
+      "program": "r19",
+      "line": 14,
+      "checker": "str | int | float | decimal.Decimal | datetime.date | bytes | list[str | int | float | decimal.Decimal | bool | datetime.date | datetime.datetime | bytes | list[...] | dict[str, ...] | None] | dict[str, str | int | float | decimal.Decimal | bool | datetime.date | datetime.datetime | bytes | list[...] | dict[str, ...] | None] | None",
+      "value": "int"
+     },
+     {
+      "program": "r30",
+      "line": 8,
+      "checker": "str | int | float | decimal.Decimal | datetime.date | bytes | list[str | int | float | decimal.Decimal | bool | datetime.date | datetime.datetime | bytes | list[...] | dict[str, ...] | None] | dict[str, str | int | float | decimal.Decimal | bool | datetime.date | datetime.datetime | bytes | list[...] | dict[str, ...] | None] | None",
+      "value": "str"
+     },
+     {
+      "program": "r30",
+      "line": 9,
+      "checker": "str | int | float | decimal.Decimal | datetime.date | bytes | list[str | int | float | decimal.Decimal | bool | datetime.date | datetime.datetime | bytes | list[...] | dict[str, ...] | None] | dict[str, str | int | float | decimal.Decimal | bool | datetime.date | datetime.datetime | bytes | list[...] | dict[str, ...] | None] | None",
+      "value": "Decimal"
+     },
+     {
+      "program": "r30",
+      "line": 10,
+      "checker": "str | int | float | decimal.Decimal | datetime.date | bytes | list[str | int | float | decimal.Decimal | bool | datetime.date | datetime.datetime | bytes | list[...] | dict[str, ...] | None] | dict[str, str | int | float | decimal.Decimal | bool | datetime.date | datetime.datetime | bytes | list[...] | dict[str, ...] | None] | None",
+      "value": "None | str"
+     },
+     {
+      "program": "r32",
+      "line": 14,
+      "checker": "str | int | float | decimal.Decimal | datetime.date | bytes | list[str | int | float | decimal.Decimal | bool | datetime.date | datetime.datetime | bytes | list[...] | dict[str, ...] | None] | dict[str, str | int | float | decimal.Decimal | bool | datetime.date | datetime.datetime | bytes | list[...] | dict[str, ...] | None] | None",
+      "value": "str"
+     },
+     {
+      "program": "r32",
+      "line": 15,
+      "checker": "str | int | float | decimal.Decimal | datetime.date | bytes | list[str | int | float | decimal.Decimal | bool | datetime.date | datetime.datetime | bytes | list[...] | dict[str, ...] | None] | dict[str, str | int | float | decimal.Decimal | bool | datetime.date | datetime.datetime | bytes | list[...] | dict[str, ...] | None] | None",
+      "value": "Decimal"
+     },
+     {
+      "program": "r38",
+      "line": 10,
+      "checker": "str | int | float | decimal.Decimal | datetime.date | bytes | list[str | int | float | decimal.Decimal | bool | datetime.date | datetime.datetime | bytes | list[...] | dict[str, ...] | None] | dict[str, str | int | float | decimal.Decimal | bool | datetime.date | datetime.datetime | bytes | list[...] | dict[str, ...] | None] | None",
+      "value": "str"
+     },
+     {
+      "program": "r38",
+      "line": 11,
+      "checker": "str | int | float | decimal.Decimal | datetime.date | bytes | list[str | int | float | decimal.Decimal | bool | datetime.date | datetime.datetime | bytes | list[...] | dict[str, ...] | None] | dict[str, str | int | float | decimal.Decimal | bool | datetime.date | datetime.datetime | bytes | list[...] | dict[str, ...] | None] | None",
+      "value": "Decimal"
+     },
+     {
+      "program": "r40",
+      "line": 13,
+      "checker": "str",
+      "value": "never run"
+     },
+     {
+      "program": "r50",
+      "line": 8,
+      "checker": "str | int | float | decimal.Decimal | datetime.date | bytes | list[str | int | float | decimal.Decimal | bool | datetime.date | datetime.datetime | bytes | list[...] | dict[str, ...] | None] | dict[str, str | int | float | decimal.Decimal | bool | datetime.date | datetime.datetime | bytes | list[...] | dict[str, ...] | None] | None",
+      "value": "str"
+     },
+     {
+      "program": "r50",
+      "line": 9,
+      "checker": "str | int | float | decimal.Decimal | datetime.date | bytes | list[str | int | float | decimal.Decimal | bool | datetime.date | datetime.datetime | bytes | list[...] | dict[str, ...] | None] | dict[str, str | int | float | decimal.Decimal | bool | datetime.date | datetime.datetime | bytes | list[...] | dict[str, ...] | None] | None",
+      "value": "str"
+     },
+     {
+      "program": "r51",
+      "line": 8,
+      "checker": "str | int | float | decimal.Decimal | datetime.date | bytes | list[str | int | float | decimal.Decimal | bool | datetime.date | datetime.datetime | bytes | list[...] | dict[str, ...] | None] | dict[str, str | int | float | decimal.Decimal | bool | datetime.date | datetime.datetime | bytes | list[...] | dict[str, ...] | None] | None",
+      "value": "str"
+     },
+     {
+      "program": "r51",
+      "line": 9,
+      "checker": "str | int | float | decimal.Decimal | datetime.date | bytes | list[str | int | float | decimal.Decimal | bool | datetime.date | datetime.datetime | bytes | list[...] | dict[str, ...] | None] | dict[str, str | int | float | decimal.Decimal | bool | datetime.date | datetime.datetime | bytes | list[...] | dict[str, ...] | None] | None",
+      "value": "int"
+     },
+     {
+      "program": "r53",
+      "line": 8,
+      "checker": "str | int | float | decimal.Decimal | datetime.date | bytes | list[str | int | float | decimal.Decimal | bool | datetime.date | datetime.datetime | bytes | list[...] | dict[str, ...] | None] | dict[str, str | int | float | decimal.Decimal | bool | datetime.date | datetime.datetime | bytes | list[...] | dict[str, ...] | None] | None",
+      "value": "None | str"
+     },
+     {
+      "program": "r53",
+      "line": 9,
+      "checker": "str | int | float | decimal.Decimal | datetime.date | bytes | list[str | int | float | decimal.Decimal | bool | datetime.date | datetime.datetime | bytes | list[...] | dict[str, ...] | None] | dict[str, str | int | float | decimal.Decimal | bool | datetime.date | datetime.datetime | bytes | list[...] | dict[str, ...] | None] | None",
+      "value": "None | str"
+     },
+     {
+      "program": "r53",
+      "line": 10,
+      "checker": "str | int | float | decimal.Decimal | datetime.date | bytes | list[str | int | float | decimal.Decimal | bool | datetime.date | datetime.datetime | bytes | list[...] | dict[str, ...] | None] | dict[str, str | int | float | decimal.Decimal | bool | datetime.date | datetime.datetime | bytes | list[...] | dict[str, ...] | None] | None",
+      "value": "Decimal | None"
+     },
+     {
+      "program": "r57",
+      "line": 10,
+      "checker": "str | None",
+      "value": "str"
+     }
+    ]
+   }
+  },
+  "pyright": {
+   "right_errors": [],
+   "right_programs_with_errors": [],
+   "wrong": {
+    "reported": 40,
+    "of": 60,
+    "missed": [
+     {
+      "program": "a07",
+      "title": "typo in the name of a column to update",
+      "source": [
+       "db.table(Customer).update(\"c1\", {\"nmae\": \"Cy\"})"
+      ],
+      "said": [
+       "nothing"
+      ]
+     },
+     {
+      "program": "a08",
+      "title": "typo in a column of the step before",
+      "source": [
+       "best.order_by(col.revenu.desc()).show()"
+      ],
+      "said": [
+       "nothing"
+      ]
+     },
+     {
+      "program": "a09",
+      "title": "join by a name only one side has",
+      "source": [
+       "both = orders.join(db.table(Customer), on=\"customer_id\")"
+      ],
+      "said": [
+       "nothing"
+      ]
+     },
+     {
+      "program": "b10",
+      "title": "update with the wrong type",
+      "source": [
+       "db.table(Customer).update(\"c1\", {\"vip\": \"yes\"})"
+      ],
+      "said": [
+       "nothing"
+      ]
+     },
+     {
+      "program": "c09",
+      "title": "left join without saying that it can be empty",
+      "source": [
+       "name = Customer.name",
+       "both.select(Named).show()"
+      ],
+      "said": [
+       "nothing"
+      ]
+     },
+     {
+      "program": "d04",
+      "title": "a table that was not joined",
+      "source": [
+       "both.select(Customer.name, Product.title).show()"
+      ],
+      "said": [
+       "nothing"
+      ]
+     },
+     {
+      "program": "d05",
+      "title": "the far side of a semi join",
+      "source": [
+       "known.select(Order.id, Customer.name).show()"
+      ],
+      "said": [
+       "nothing"
+      ]
+     },
+     {
+      "program": "e01",
+      "title": "filtering rows by a total",
+      "source": [
+       "orders.where(Order.price.sum() > 100).show()"
+      ],
+      "said": [
+       "nothing"
+      ]
+     },
+     {
+      "program": "e02",
+      "title": "a total as a new column",
+      "source": [
+       "orders.with_columns(total=Order.price.sum()).show()"
+      ],
+      "said": [
+       "nothing"
+      ]
+     },
+     {
+      "program": "e03",
+      "title": "a total of a total",
+      "source": [
+       "db.table(Order).select(total=Order.price.sum().sum()).show()"
+      ],
+      "said": [
+       "nothing"
+      ]
+     },
+     {
+      "program": "e04",
+      "title": "sorting a table by a total",
+      "source": [
+       "orders.order_by(count().desc()).show()"
+      ],
+      "said": [
+       "nothing"
+      ]
+     },
+     {
+      "program": "e05",
+      "title": "groups of a limit by a total",
+      "source": [
+       "orders.limit(3, per=Order.price.sum()).show()"
+      ],
+      "said": [
+       "nothing"
+      ]
+     },
+     {
+      "program": "e06",
+      "title": "joining on a total",
+      "source": [
+       "both = orders.join(db.table(Customer), on=count() > 1)"
+      ],
+      "said": [
+       "nothing"
+      ]
+     },
+     {
+      "program": "e07",
+      "title": "filtering groups before there are any",
+      "source": [
+       "orders.where(count() > 1).show()"
+      ],
+      "said": [
+       "nothing"
+      ]
+     },
+     {
+      "program": "e08",
+      "title": "the rows with the largest quantity",
+      "source": [
+       "orders.where(Order.quantity == Order.quantity.max()).show()"
+      ],
+      "said": [
+       "nothing"
+      ]
+     },
+     {
+      "program": "e09",
+      "title": "a share without over()",
+      "source": [
+       "orders.with_columns(share=Order.price / Order.price.sum()).show()"
+      ],
+      "said": [
+       "nothing"
+      ]
+     },
+     {
+      "program": "e10",
+      "title": "a total times a column",
+      "source": [
+       "orders.select(Order.country, revenue=Order.price.sum() * Order.quantity).show()"
+      ],
+      "said": [
+       "nothing"
+      ]
+     },
+     {
+      "program": "f04",
+      "title": "typo on a row of named columns",
+      "source": [
+       "print(row.revenu)"
+      ],
+      "said": [
+       "nothing"
+      ]
+     },
+     {
+      "program": "f05",
+      "title": "typo on a new column",
+      "source": [
+       "print(row.totl)"
+      ],
+      "said": [
+       "nothing"
+      ]
+     },
+     {
+      "program": "f06",
+      "title": "typo on a joined row",
+      "source": [
+       "print(row.nmae)"
+      ],
+      "said": [
+       "nothing"
+      ]
+     }
+    ],
+    "errors_in_corrected_twins": [
+     "b03.7: Argument type is unknown   Argument corresponds to parameter \"conditions\" in function \"where\" [reportUnknownArgumentType]",
+     "b03.7: \"date\" is not defined [reportUndefinedVariable]",
+     "b05.6: \"Decimal\" is not defined [reportUndefinedVariable]",
+     "b05.6: Argument type is unknown   Argument corresponds to parameter \"price\" in function \"__init__\" [reportUnknownArgumentType]",
+     "b08.7: Argument type is unknown   Argument corresponds to parameter \"values\" in function \"print\" [reportUnknownArgumentType]",
+     "b08.7: \"Decimal\" is not defined [reportUndefinedVariable]",
+     "d04.2: Import \"Product\" is not accessed [reportUnusedImport]",
+     "e04.1: Import \"count\" is not accessed [reportUnusedImport]",
+     "e06.1: Import \"count\" is not accessed [reportUnusedImport]",
+     "e07.1: Import \"count\" is not accessed [reportUnusedImport]"
+    ]
+   },
+   "types": {
+    "results": 182,
+    "equal": 161,
+    "programs_with_a_difference": [
+     "r01",
+     "r18",
+     "r19",
+     "r30",
+     "r32",
+     "r38",
+     "r40",
+     "r50",
+     "r51",
+     "r53",
+     "r57"
+    ],
+    "different": [
+     {
+      "program": "r01",
+      "line": 18,
+      "checker": "list[str]",
+      "value": "list[] | list[str]"
+     },
+     {
+      "program": "r18",
+      "line": 8,
+      "checker": "str | int | float | Decimal | bool | date | datetime | bytes | list[Value] | dict[str, Value] | None",
+      "value": "str"
+     },
+     {
+      "program": "r19",
+      "line": 12,
+      "checker": "str | int | float | Decimal | bool | date | datetime | bytes | list[Value] | dict[str, Value] | None",
+      "value": "str"
+     },
+     {
+      "program": "r19",
+      "line": 13,
+      "checker": "str | int | float | Decimal | bool | date | datetime | bytes | list[Value] | dict[str, Value] | None",
+      "value": "Decimal"
+     },
+     {
+      "program": "r19",
+      "line": 14,
+      "checker": "str | int | float | Decimal | bool | date | datetime | bytes | list[Value] | dict[str, Value] | None",
+      "value": "int"
+     },
+     {
+      "program": "r30",
+      "line": 8,
+      "checker": "str | int | float | Decimal | bool | date | datetime | bytes | list[Value] | dict[str, Value] | None",
+      "value": "str"
+     },
+     {
+      "program": "r30",
+      "line": 9,
+      "checker": "str | int | float | Decimal | bool | date | datetime | bytes | list[Value] | dict[str, Value] | None",
+      "value": "Decimal"
+     },
+     {
+      "program": "r30",
+      "line": 10,
+      "checker": "str | int | float | Decimal | bool | date | datetime | bytes | list[Value] | dict[str, Value] | None",
+      "value": "None | str"
+     },
+     {
+      "program": "r32",
+      "line": 14,
+      "checker": "str | int | float | Decimal | bool | date | datetime | bytes | list[Value] | dict[str, Value] | None",
+      "value": "str"
+     },
+     {
+      "program": "r32",
+      "line": 15,
+      "checker": "str | int | float | Decimal | bool | date | datetime | bytes | list[Value] | dict[str, Value] | None",
+      "value": "Decimal"
+     },
+     {
+      "program": "r38",
+      "line": 10,
+      "checker": "str | int | float | Decimal | bool | date | datetime | bytes | list[Value] | dict[str, Value] | None",
+      "value": "str"
+     },
+     {
+      "program": "r38",
+      "line": 11,
+      "checker": "str | int | float | Decimal | bool | date | datetime | bytes | list[Value] | dict[str, Value] | None",
+      "value": "Decimal"
+     },
+     {
+      "program": "r40",
+      "line": 13,
+      "checker": "str",
+      "value": "never run"
+     },
+     {
+      "program": "r50",
+      "line": 8,
+      "checker": "str | int | float | Decimal | bool | date | datetime | bytes | list[Value] | dict[str, Value] | None",
+      "value": "str"
+     },
+     {
+      "program": "r50",
+      "line": 9,
+      "checker": "str | int | float | Decimal | bool | date | datetime | bytes | list[Value] | dict[str, Value] | None",
+      "value": "str"
+     },
+     {
+      "program": "r51",
+      "line": 8,
+      "checker": "str | int | float | Decimal | bool | date | datetime | bytes | list[Value] | dict[str, Value] | None",
+      "value": "str"
+     },
+     {
+      "program": "r51",
+      "line": 9,
+      "checker": "str | int | float | Decimal | bool | date | datetime | bytes | list[Value] | dict[str, Value] | None",
+      "value": "int"
+     },
+     {
+      "program": "r53",
+      "line": 8,
+      "checker": "str | int | float | Decimal | bool | date | datetime | bytes | list[Value] | dict[str, Value] | None",
+      "value": "None | str"
+     },
+     {
+      "program": "r53",
+      "line": 9,
+      "checker": "str | int | float | Decimal | bool | date | datetime | bytes | list[Value] | dict[str, Value] | None",
+      "value": "None | str"
+     },
+     {
+      "program": "r53",
+      "line": 10,
+      "checker": "str | int | float | Decimal | bool | date | datetime | bytes | list[Value] | dict[str, Value] | None",
+      "value": "Decimal | None"
+     },
+     {
+      "program": "r57",
+      "line": 10,
+      "checker": "str | None",
+      "value": "str"
+     }
+    ]
+   }
+  },
+  "programs_that_failed_to_run": {
+   "r40": "nabedra.errors.ProtocolError: The server sent a result with other columns"
+  }
+ },
+ "typescript": {
+  "tsc": {
+   "right_errors": [
+    "r09.9: Property 'insertMany' does not exist on type 'Table<{ readonly id: Key<\"text\">; readonly name: Column<\"text\">; readonly country: Column<\"text\">; readonly joined: Column<\"date\">; readonly vip: Column<\"bool\">; readonly score: Column<\"float\" | null>; }>'. [TS2339]",
+    "r50.7: Argument of type 'Column<{ readonly list: \"text\"; }>' is not assignable to parameter of type '(step: Lists<{ readonly id: Key<\"text\">; readonly customer_id: Column<\"text\">; readonly country: Column<\"text\">; readonly price: Column<\"decimal\">; readonly quantity: Column<\"int\">; readonly day: Column<\"date\">; readonly paid_at: Column<\"timestamp\" | null>; readonly note: Column<\"text\" | null>; readonly express: Column<\"bool\">; readonly weight: Column<\"float\">; readonly tags: Column<{ readonly list: \"text\"; }>; readonly address: Column<{ readonly record: { readonly city: \"text\"; readonly zip: \"text\" | null; }; } | null>; }>) => Named<\"address\" | \"country\" | \"customer_id\" | \"day\" | \"express\" | \"id\" | \"note\" | \"paid_at\" | \"price\" | \"quantity\" | \"tags\" | \"weight\">'. [TS2345] Type 'EveryKind<{ readonly list: \"text\"; }> & ListOf<{ readonly list: \"text\"; }, \"text\">' provides no match for the signature '(step: Lists<{ readonly id: Key<\"text\">; readonly customer_id: Column<\"text\">; readonly country: Column<\"text\">; readonly price: Column<\"decimal\">; readonly quantity: Column<...>; ... 6 more ...; readonly address: Column<...>; }>): Named<...>'.",
+    "r51.7: Argument of type 'Column<{ readonly list: \"text\"; }>' is not assignable to parameter of type '(step: Lists<{ readonly id: Key<\"text\">; readonly customer_id: Column<\"text\">; readonly country: Column<\"text\">; readonly price: Column<\"decimal\">; readonly quantity: Column<\"int\">; readonly day: Column<\"date\">; readonly paid_at: Column<\"timestamp\" | null>; readonly note: Column<\"text\" | null>; readonly express: Column<\"bool\">; readonly weight: Column<\"float\">; readonly tags: Column<{ readonly list: \"text\"; }>; readonly address: Column<{ readonly record: { readonly city: \"text\"; readonly zip: \"text\" | null; }; } | null>; }>) => Named<\"address\" | \"country\" | \"customer_id\" | \"day\" | \"express\" | \"id\" | \"note\" | \"paid_at\" | \"price\" | \"quantity\" | \"tags\" | \"weight\">'. [TS2345] Type 'EveryKind<{ readonly list: \"text\"; }> & ListOf<{ readonly list: \"text\"; }, \"text\">' provides no match for the signature '(step: Lists<{ readonly id: Key<\"text\">; readonly customer_id: Column<\"text\">; readonly country: Column<\"text\">; readonly price: Column<\"decimal\">; readonly quantity: Column<...>; ... 6 more ...; readonly address: Column<...>; }>): Named<...>'."
+   ],
+   "right_programs_with_errors": [
+    "r09",
+    "r50",
+    "r51"
+   ],
+   "wrong": {
+    "reported": 47,
+    "of": 60,
+    "missed": [
+     {
+      "program": "b03",
+      "title": "a Date for a date column",
+      "source": [
+       "await table.where(orders.day.ge(new Date())).show()"
+      ],
+      "said": [
+       "nothing"
+      ]
+     },
+     {
+      "program": "c09",
+      "title": "left join without saying that it can be empty",
+      "source": [
+       "name: customers.name,",
+       "await both.select(Named).show()"
+      ],
+      "said": [
+       "nothing"
+      ]
+     },
+     {
+      "program": "d04",
+      "title": "a table that was not joined",
+      "source": [
+       "await both.select({ name: customers.name, title: products.title }).show()"
+      ],
+      "said": [
+       "nothing"
+      ]
+     },
+     {
+      "program": "d05",
+      "title": "the far side of a semi join",
+      "source": [
+       "await known.select({ id: orders.id, name: customers.name }).show()"
+      ],
+      "said": [
+       "nothing"
+      ]
+     },
+     {
+      "program": "e01",
+      "title": "filtering rows by a total",
+      "source": [
+       "await table.where(orders.price.sum().gt(100)).show()"
+      ],
+      "said": [
+       "nothing"
+      ]
+     },
+     {
+      "program": "e03",
+      "title": "a total of a total",
+      "source": [
+       "await db.table(orders).select({ total: orders.price.sum().sum() }).show()"
+      ],
+      "said": [
+       "nothing"
+      ]
+     },
+     {
+      "program": "e04",
+      "title": "sorting a table by a total",
+      "source": [
+       "await table.orderBy(count().desc()).show()"
+      ],
+      "said": [
+       "nothing"
+      ]
+     },
+     {
+      "program": "e05",
+      "title": "groups of a limit by a total",
+      "source": [
+       "await table.limit(3, { per: orders.price.sum() }).show()"
+      ],
+      "said": [
+       "nothing"
+      ]
+     },
+     {
+      "program": "e06",
+      "title": "joining on a total",
+      "source": [
+       "const both = table.join(db.table(customers), count().gt(1))"
+      ],
+      "said": [
+       "nothing"
+      ]
+     },
+     {
+      "program": "e07",
+      "title": "filtering groups before there are any",
+      "source": [
+       "await table.where(count().gt(1)).show()"
+      ],
+      "said": [
+       "nothing"
+      ]
+     },
+     {
+      "program": "e08",
+      "title": "the rows with the largest quantity",
+      "source": [
+       "await table.where(orders.quantity.eq(orders.quantity.max())).show()"
+      ],
+      "said": [
+       "nothing"
+      ]
+     },
+     {
+      "program": "e09",
+      "title": "a share without over()",
+      "source": [
+       "await table.withColumns({ share: orders.price.div(orders.price.sum()) }).show()"
+      ],
+      "said": [
+       "nothing"
+      ]
+     },
+     {
+      "program": "e10",
+      "title": "a total times a column",
+      "source": [
+       "await table.select({ country: orders.country, revenue: orders.price.sum().mul(orders.quantity) }).show()"
+      ],
+      "said": [
+       "nothing"
+      ]
+     }
+    ],
+    "errors_in_corrected_twins": []
+   },
+   "types": {
+    "results": 181,
+    "equal": 170,
+    "programs_with_a_difference": [
+     "r01",
+     "r09",
+     "r23",
+     "r24",
+     "r25",
+     "r40",
+     "r50",
+     "r58"
+    ],
+    "different": [
+     {
+      "program": "r01",
+      "line": 18,
+      "checker": "string[]",
+      "value": "[] | string[]"
+     },
+     {
+      "program": "r09",
+      "line": 12,
+      "checker": "any",
+      "value": "never run"
+     },
+     {
+      "program": "r23",
+      "line": 19,
+      "checker": "boolean | null",
+      "value": "boolean"
+     },
+     {
+      "program": "r24",
+      "line": 19,
+      "checker": "string | null",
+      "value": "string"
+     },
+     {
+      "program": "r25",
+      "line": 17,
+      "checker": "string | null",
+      "value": "string"
+     },
+     {
+      "program": "r25",
+      "line": 18,
+      "checker": "boolean | null",
+      "value": "boolean"
+     },
+     {
+      "program": "r25",
+      "line": 19,
+      "checker": "string[] | null",
+      "value": "string[]"
+     },
+     {
+      "program": "r40",
+      "line": 9,
+      "checker": "string",
+      "value": "never run"
+     },
+     {
+      "program": "r50",
+      "line": 8,
+      "checker": "nothing",
+      "value": "string"
+     },
+     {
+      "program": "r58",
+      "line": 18,
+      "checker": "bigint | null",
+      "value": "bigint"
+     },
+     {
+      "program": "r58",
+      "line": 20,
+      "checker": "string | null",
+      "value": "string"
+     }
+    ]
+   }
+  },
+  "programs_that_failed_to_run": {
+   "r09": "QueryError: A query has no insertMany(). It has: where, select, withColumns, join, orderBy, limit, distinct, union, explode, collect, first, count, show, explain, toArrow, save, stream, streamSnapshot.",
+   "r40": "ProtocolError: Invalid operation result"
+  },
+  "unexpected_in_probes": [
+   "('r09', 9): Property 'insertMany' does not exist on type 'Table<{ readonly id: Key<\"text\">; readonly name: Column<\"text\">; readonly country: Column<\"text\">; readonly joined: Column<\"date\">; readonly vip: Column<\"bool\">; readonly score: Column<\"float\" | null>; }>'. [TS2339]",
+   "('r50', 7): Argument of type 'Column<{ readonly list: \"text\"; }>' is not assignable to parameter of type '(step: Lists<{ readonly id: Key<\"text\">; readonly customer_id: Column<\"text\">; readonly country: Column<\"text\">; readonly price: Column<\"decimal\">; readonly quantity: Column<\"int\">; readonly day: Column<\"date\">; readonly paid_at: Column<\"timestamp\" | null>; readonly note: Column<\"text\" | null>; readonly express: Column<\"bool\">; readonly weight: Column<\"float\">; readonly tags: Column<{ readonly list: \"text\"; }>; readonly address: Column<{ readonly record: { readonly city: \"text\"; readonly zip: \"text\" | null; }; } | null>; }>) => Named<\"address\" | \"country\" | \"customer_id\" | \"day\" | \"express\" | \"id\" | \"note\" | \"paid_at\" | \"price\" | \"quantity\" | \"tags\" | \"weight\">'. [TS2345] Type 'EveryKind<{ readonly list: \"text\"; }> & ListOf<{ readonly list: \"text\"; }, \"text\">' provides no match for the signature '(step: Lists<{ readonly id: Key<\"text\">; readonly customer_id: Column<\"text\">; readonly country: Column<\"text\">; readonly price: Column<\"decimal\">; readonly quantity: Column<...>; ... 6 more ...; readonly address: Column<...>; }>): Named<...>'.",
+   "('r51', 7): Argument of type 'Column<{ readonly list: \"text\"; }>' is not assignable to parameter of type '(step: Lists<{ readonly id: Key<\"text\">; readonly customer_id: Column<\"text\">; readonly country: Column<\"text\">; readonly price: Column<\"decimal\">; readonly quantity: Column<\"int\">; readonly day: Column<\"date\">; readonly paid_at: Column<\"timestamp\" | null>; readonly note: Column<\"text\" | null>; readonly express: Column<\"bool\">; readonly weight: Column<\"float\">; readonly tags: Column<{ readonly list: \"text\"; }>; readonly address: Column<{ readonly record: { readonly city: \"text\"; readonly zip: \"text\" | null; }; } | null>; }>) => Named<\"address\" | \"country\" | \"customer_id\" | \"day\" | \"express\" | \"id\" | \"note\" | \"paid_at\" | \"price\" | \"quantity\" | \"tags\" | \"weight\">'. [TS2345] Type 'EveryKind<{ readonly list: \"text\"; }> & ListOf<{ readonly list: \"text\"; }, \"text\">' provides no match for the signature '(step: Lists<{ readonly id: Key<\"text\">; readonly customer_id: Column<\"text\">; readonly country: Column<\"text\">; readonly price: Column<\"decimal\">; readonly quantity: Column<...>; ... 6 more ...; readonly address: Column<...>; }>): Named<...>'."
+  ]
+ },
+ "server_problems": []
+}

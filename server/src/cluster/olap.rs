@@ -4,7 +4,7 @@ use crate::{
     protocol::ErrorCode,
     storage::{
         CatalogFence, Decision, HistoryBudget, NamespaceSweepCursor, ObjectStore, Storage,
-        StorageError, SweepOutcome, TableHeadState,
+        StorageError, SweepOutcome, TableHeadState, Unused,
     },
 };
 use std::time::Duration;
@@ -93,14 +93,14 @@ pub(crate) struct MaintenanceCursor {
 }
 
 enum MaintenancePosition {
-    Tables(Option<Uuid>),
+    Tables(Option<Uuid>, Unused),
     Namespace(Option<NamespaceSweepCursor>),
 }
 
 impl MaintenanceCursor {
     pub(crate) fn lanes() -> [Self; 2] {
         [
-            MaintenancePosition::Tables(None),
+            MaintenancePosition::Tables(None, Unused::default()),
             MaintenancePosition::Namespace(None),
         ]
         .map(|position| Self {
@@ -115,14 +115,14 @@ impl MaintenanceCursor {
         self.fence = None;
         self.began = None;
         match &mut self.position {
-            MaintenancePosition::Tables(after) => *after = None,
+            MaintenancePosition::Tables(after, _) => *after = None,
             MaintenancePosition::Namespace(after) => *after = None,
         }
     }
 
     pub(crate) fn complete(&self) -> bool {
         match &self.position {
-            MaintenancePosition::Tables(after) => after.is_none(),
+            MaintenancePosition::Tables(after, _) => after.is_none(),
             MaintenancePosition::Namespace(after) => after.is_none(),
         }
     }
@@ -150,7 +150,7 @@ pub(crate) async fn sweep_page<B: ObjectStore>(
         cursor.left = false;
     }
     match &mut cursor.position {
-        MaintenancePosition::Tables(after) => {
+        MaintenancePosition::Tables(after, unused) => {
             let page = nabedra_rt::time::timeout(
                 Duration::from_secs(10),
                 sweep_tables(storage, fence, *after, &mut cursor.left),
@@ -158,6 +158,10 @@ pub(crate) async fn sweep_page<B: ObjectStore>(
             .await;
             // The page is tried again, and its tables are looked at again.
             *after = page.map_err(|_| StorageError::Unavailable)??;
+            let step = unused.step(storage, crate::node::queue_runtime::now_ms());
+            nabedra_rt::time::timeout(Duration::from_secs(60), step)
+                .await
+                .map_err(|_| StorageError::Unavailable)??;
         }
         MaintenancePosition::Namespace(after) => {
             // Every store request has its own deadline. A mark may complete

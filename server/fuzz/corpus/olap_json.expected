@@ -1,0 +1,6 @@
+bad_rows.json	5 rows, 3 bad
+deep.json	1 rows, 0 bad
+escapes.json	1 rows, 0 bad
+list.json	reject
+nested.json	2 rows, 0 bad
+plain.json	3 rows, 0 bad

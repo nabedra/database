@@ -319,7 +319,10 @@ async fn run(options: nabedra_database_server::config::ServeOptions) -> Result<(
             config.options().cold_start,
         )
         .await
-        .map_err(|_| "listener failed")
+        .map_err(|error| {
+            eprintln!("nabedra-db: {error}");
+            "serve stopped"
+        })
     }
     .await;
     // runtime::serve drains admitted requests before returning. The bind failure

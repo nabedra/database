@@ -1,6 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks"
 import { isDeepStrictEqual } from "node:util"
-import { Decimal } from "decimal.js"
 import { KubernetesProvider, ProviderError, type KubernetesProviderOptions, type ProviderLaunch, type ProviderNode } from "../providers.js"
 import type { JsonObject } from "../transport.js"
 import { CloudLifecycleControl, closedWorker, closedWorkerMounts, ec2WorkerTags, type NativeTarget } from "./cloudControl.js"
@@ -79,8 +78,15 @@ export function quantityBytes(value: unknown): bigint {
   return amount / denominator
 }
 
-function millicores(value: string): Decimal {
-  return value.endsWith("m") ? new Decimal(value.slice(0, -1)) : new Decimal(value).mul(1000)
+/** A CPU quantity as its digits and power of ten, so that equal quantities such as 1.5 and 1500m are equal texts. */
+function cpuAmount(value: unknown): string {
+  const match = /^(\d+)(?:\.(\d+))?(?:(m)|[eE]([+-]?\d{1,3}))?$/u.exec(String(value))
+  if (match === null) throw new ProviderError("Unsupported CPU quantity")
+  const [, whole, fraction = "", milli, exponent = "0"] = match
+  const digits = (whole + fraction).replace(/^0+/u, "")
+  const significant = digits.replace(/0+$/u, "")
+  const power = Number(exponent) - fraction.length - (milli ? 3 : 0) + digits.length - significant.length
+  return significant === "" ? "0" : significant + "e" + power
 }
 
 function matches(actual: unknown, expected: unknown): boolean {
@@ -93,7 +99,7 @@ function matches(actual: unknown, expected: unknown): boolean {
     const right = resource(expected)
     if (Object.keys(right).length === 2 && Object.hasOwn(right, "cpu") && Object.hasOwn(right, "memory")) {
       try {
-        return Object.keys(left).length === 2 && millicores(left.cpu).eq(millicores(right.cpu))
+        return Object.keys(left).length === 2 && cpuAmount(left.cpu) === cpuAmount(right.cpu)
           && quantityBytes(left.memory) === quantityBytes(right.memory)
       } catch { return false }
     }

@@ -1,11 +1,11 @@
+use super::lower::{Comparison, RowQuery};
 use super::*;
 use crate::oltp::{
     codec::scalar_key,
     mvcc::{catalog::primary, store::KeySpan},
 };
-use protocol::{ComparisonOp, LogicalPredicate, Predicate};
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct PrimaryRange {
     pub(super) lower: Option<(Key, bool)>,
     pub(super) upper: Option<(Key, bool)>,
@@ -18,61 +18,45 @@ pub(super) enum PrimaryConstraint {
 }
 
 impl PrimaryConstraint {
-    pub(super) fn from_query(query: &Query, key: &str) -> Self {
-        #[derive(Default)]
-        struct Comparisons<'a> {
-            equal: Option<&'a protocol::Scalar>,
-            lower: Option<(&'a protocol::Scalar, bool)>,
-            upper: Option<(&'a protocol::Scalar, bool)>,
-        }
-
-        fn collect<'a>(predicate: &'a Predicate, key: &str, out: &mut Comparisons<'a>) {
-            match predicate {
-                Predicate::Logical(LogicalPredicate::And { args }) => {
-                    for p in args {
-                        collect(p, key, out);
-                    }
-                }
-                Predicate::Comparison(p) if p.column == key => match p.op {
-                    ComparisonOp::Eq => {
-                        out.equal.get_or_insert(&p.value);
-                    }
-                    ComparisonOp::Ge | ComparisonOp::Gt => {
-                        let inclusive = p.op == ComparisonOp::Ge;
-                        if out.lower.is_none_or(|(old, old_inclusive)| {
-                            query_semantics::compare(&p.value, old) == Ordering::Greater
-                                || (p.value == *old && old_inclusive && !inclusive)
-                        }) {
-                            out.lower = Some((&p.value, inclusive));
-                        }
-                    }
-                    ComparisonOp::Le | ComparisonOp::Lt => {
-                        let inclusive = p.op == ComparisonOp::Le;
-                        if out.upper.is_none_or(|(old, old_inclusive)| {
-                            query_semantics::compare(&p.value, old) == Ordering::Less
-                                || (p.value == *old && old_inclusive && !inclusive)
-                        }) {
-                            out.upper = Some((&p.value, inclusive));
-                        }
-                    }
-                    ComparisonOp::Ne => {}
-                },
-                _ => {}
-            }
-        }
-
-        if query.limit_u64() == Some(0) {
+    pub(super) fn of(query: &RowQuery, key: &str) -> Self {
+        type Bound<'a> = Option<(&'a protocol::Scalar, bool)>;
+        // The first limit is before every other step, so with 0 there is nothing left to read.
+        if query.limit == Some(0) {
             return Self::Empty;
         }
-        let mut cmp = Comparisons::default();
-        if let Some(predicate) = &query.filter {
-            collect(predicate, key, &mut cmp);
+        let mut equal = None;
+        let (mut lower, mut upper): (Bound<'_>, Bound<'_>) = (None, None);
+        for test in query.tests.iter().filter(|test| test.column == key) {
+            let value = &test.value;
+            let tighter = |bound: &Bound<'_>, inclusive: bool, wanted: Ordering| {
+                bound.is_none_or(|(old, old_inclusive)| {
+                    let order = query_semantics::compare(value, old);
+                    order == wanted || (order == Ordering::Equal && old_inclusive && !inclusive)
+                })
+            };
+            match test.comparison {
+                Comparison::Eq => {
+                    equal.get_or_insert(value);
+                }
+                Comparison::Ge | Comparison::Gt => {
+                    let inclusive = test.comparison == Comparison::Ge;
+                    if tighter(&lower, inclusive, Ordering::Greater) {
+                        lower = Some((value, inclusive));
+                    }
+                }
+                Comparison::Le | Comparison::Lt => {
+                    let inclusive = test.comparison == Comparison::Le;
+                    if tighter(&upper, inclusive, Ordering::Less) {
+                        upper = Some((value, inclusive));
+                    }
+                }
+                Comparison::Ne => {}
+            }
         }
-        if let Some(equal) = cmp.equal {
+        if let Some(equal) = equal {
             return Self::Point(scalar_key(equal));
         }
-        if let (Some((lower, include_lower)), Some((upper, include_upper))) = (cmp.lower, cmp.upper)
-        {
+        if let (Some((lower, include_lower)), Some((upper, include_upper))) = (lower, upper) {
             match query_semantics::compare(lower, upper) {
                 Ordering::Greater => return Self::Empty,
                 Ordering::Equal if include_lower && include_upper => {
@@ -82,13 +66,11 @@ impl PrimaryConstraint {
                 Ordering::Less => {}
             }
         }
+        let bound =
+            |bound: Bound<'_>| bound.map(|(value, inclusive)| (scalar_key(value), inclusive));
         let range = PrimaryRange {
-            lower: cmp
-                .lower
-                .map(|(value, inclusive)| (scalar_key(value), inclusive)),
-            upper: cmp
-                .upper
-                .map(|(value, inclusive)| (scalar_key(value), inclusive)),
+            lower: bound(lower),
+            upper: bound(upper),
         };
         if range.has_no_keys() {
             Self::Empty
@@ -103,8 +85,24 @@ impl PrimaryRange {
         self.lower.is_some() || self.upper.is_some()
     }
 
-    fn has_no_keys(&self) -> bool {
-        matches!(&self.lower, Some((Key::Int64(i64::MAX), false)))
+    /// Leave out every key up to this one.
+    pub(super) fn start_after(&mut self, key: Key) {
+        if self
+            .lower
+            .as_ref()
+            .is_none_or(|(lower, _)| primary(lower, &key) != Ordering::Greater)
+        {
+            self.lower = Some((key, false));
+        }
+    }
+
+    pub(super) fn has_no_keys(&self) -> bool {
+        matches!((&self.lower, &self.upper), (Some((lower, below)), Some((upper, above)))
+        if match primary(lower, upper) {
+            Ordering::Greater => true,
+            Ordering::Equal => !below || !above,
+            Ordering::Less => false,
+        }) || matches!(&self.lower, Some((Key::Int64(i64::MAX), false)))
             || matches!(&self.upper, Some((Key::Int64(i64::MIN), false)))
             || matches!(&self.upper, Some((Key::Utf8(value), false)) if value.is_empty())
             || matches!((&self.lower, &self.upper), (Some((lower, false)), Some((upper, false)))
@@ -264,6 +262,20 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// `where` over a table whose only column is its key.
+    fn by_id(ty: &str, all: serde_json::Value) -> RowQuery {
+        let id = Uuid::from_u128(1);
+        let table = serde_json::from_value(json!({
+            "id": id, "name": "keys", "columns": [["id", ty]], "key": "id", "format": "parquet",
+        }))
+        .unwrap();
+        let plan = json!({
+            "version": 2, "from": {"table": id}, "steps": [{"do": "where", "all": all}],
+        });
+        let plan = nabedra_protocol::plan::Plan::parse(plan.to_string().as_bytes()).unwrap();
+        super::super::lower::lower(&plan, &table).unwrap()
+    }
+
     #[test]
     fn o03_o28_half_open_split_fences_keep_inclusive_upper_keys() {
         for (below, split, above) in [
@@ -309,19 +321,20 @@ mod tests {
 
     #[test]
     fn o03_o04_nested_residuals_never_narrow_the_primary_seek() {
-        let query: Query = serde_json::from_value(json!({
-            "select": null, "group_by": null, "aggregates": null, "order_by": null, "limit": null,
-            "filter": {"op":"and", "args":[
-                {"column":"id", "op":"ge", "value":i64::MIN},
-                {"column":"id", "op":"gt", "value":i64::MIN},
-                {"op":"or", "args":[
-                    {"column":"id", "op":"eq", "value":0},
-                    {"op":"not", "arg":{"column":"id", "op":"le", "value":1}}
-                ]}
-            ]}
-        }))
-        .unwrap();
-        let PrimaryConstraint::Range(range) = PrimaryConstraint::from_query(&query, "id") else {
+        let least = i64::MIN.to_string();
+        let query = by_id(
+            "int",
+            json!([
+                ["ge", ["col", 0], ["int", least]],
+                ["gt", ["col", 0], ["int", least]],
+                [
+                    "or",
+                    ["eq", ["col", 0], ["int", "0"]],
+                    ["not", ["le", ["col", 0], ["int", "1"]]]
+                ],
+            ]),
+        );
+        let PrimaryConstraint::Range(range) = PrimaryConstraint::of(&query, "id") else {
             panic!("the OR branch must remain a residual");
         };
         assert_eq!(range.lower, Some((Key::Int64(i64::MIN), false)));
@@ -330,18 +343,14 @@ mod tests {
 
     #[test]
     fn o03_typed_empty_intervals_skip_data_shards() {
-        for (operator, value) in [
-            ("gt", json!(i64::MAX)),
-            ("lt", json!(i64::MIN)),
-            ("lt", json!("")),
+        for (operator, ty, value) in [
+            ("gt", "int", i64::MAX.to_string()),
+            ("lt", "int", i64::MIN.to_string()),
+            ("lt", "text", String::new()),
         ] {
-            let query: Query = serde_json::from_value(json!({
-                "select":null,"group_by":null,"aggregates":null,"order_by":null,"limit":null,
-                "filter":{"column":"id","op":operator,"value":value},
-            }))
-            .unwrap();
+            let query = by_id(ty, json!([[operator, ["col", 0], [ty, value]]]));
             assert!(matches!(
-                PrimaryConstraint::from_query(&query, "id"),
+                PrimaryConstraint::of(&query, "id"),
                 PrimaryConstraint::Empty
             ));
         }

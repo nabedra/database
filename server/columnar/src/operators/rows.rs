@@ -70,16 +70,16 @@ impl Iterator for Rows {
     type Item = Result<RecordBatch>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            match self.batches.next()? {
-                Ok(batch) if batch.num_rows() == 0 => {}
-                Ok(batch) => return Some(Ok(batch)),
-                Err(error) => {
-                    self.batches = Box::new(std::iter::empty());
-                    return Some(Err(error));
-                }
+        let last = loop {
+            match self.batches.next() {
+                Some(Ok(batch)) if batch.num_rows() == 0 => {}
+                Some(Ok(batch)) => return Some(Ok(batch)),
+                other => break other,
             }
-        }
+        };
+        // Rows that ended give back what they held, although something still keeps them.
+        self.batches = Box::new(std::iter::empty());
+        last
     }
 }
 

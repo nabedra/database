@@ -275,7 +275,7 @@ impl WorkerRuntime {
         match self
             .planner
             .plan(
-                protocol::Operation::InsertMany(protocol::BatchPayload {
+                protocol::Operation::InsertRows(protocol::BatchPayload {
                     table_id: table,
                     rows,
                 }),

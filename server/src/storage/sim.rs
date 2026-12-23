@@ -130,6 +130,8 @@ pub(crate) struct Applied {
 #[derive(Default)]
 struct State {
     objects: BTreeMap<String, (Vec<u8>, String)>,
+    /// When each object was written.
+    written: BTreeMap<String, u64>,
     next_version: u64,
     step: u64,
     /// Deletes per key, so an in-flight conditional PUT can detect a concurrent one.
@@ -218,6 +220,8 @@ impl State {
             bytes: bytes.clone(),
         });
         self.objects.insert(key.into(), (bytes, etag.clone()));
+        self.written
+            .insert(key.into(), crate::node::queue_runtime::now_ms());
         Ok(etag)
     }
 }
@@ -419,7 +423,16 @@ impl ObjectStore for SimObjectStore {
         } else {
             None
         };
-        Ok(super::VersionPage { versions, next })
+        let written = |one: &super::ObjectVersion| state.written.get(&one.key).copied();
+        let modified_ms = versions
+            .iter()
+            .map(|one| written(one).unwrap_or(0))
+            .collect();
+        Ok(super::VersionPage {
+            versions,
+            modified_ms,
+            next,
+        })
     }
 
     async fn delete_version(&self, key: &str, version_id: &str) -> Result<(), StorageError> {

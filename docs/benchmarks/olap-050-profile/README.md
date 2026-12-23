@@ -185,6 +185,7 @@ on the three existing 100,000-row supplier tables and their shared 25-row
 dimension. Each of the 15 calls returned all 25 expected counts and sums.
 The timer includes the public HTTPS round trip, Python materialization and
 normalization. Inputs remained resident in the same store between builds.
+The driver below now writes this join as `suppliers.join(nations, on="nation")`.
 
 The native join took **2,987 ms** at the median. PySpark's earlier median on
 the same fixture and guests was **1,127 ms**, making Spark **2.65× faster**.

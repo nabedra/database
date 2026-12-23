@@ -52,7 +52,7 @@ fn wide_partitions_split_below_the_encoded_byte_target() {
 
 #[test]
 fn incremental_emission_stops_on_error_and_validates_all_rows_before_output() {
-    let table: TableDescriptor = serde_json::from_value(json!({"id":"00000000-0000-0000-0000-000000000006","name":"items","schema":{"id":"int64"},"key":"id","format":"parquet"})).unwrap();
+    let table: TableDescriptor = serde_json::from_value(json!({"id":"00000000-0000-0000-0000-000000000006","name":"items","columns":[["id", "int"]],"key":"id","format":"parquet"})).unwrap();
     let rows: Vec<Row> = [3, 1, 2]
         .into_iter()
         .map(|id| serde_json::from_value(json!({"id":id})).unwrap())

@@ -1,9 +1,18 @@
 //! Wire data and validation only. Call `parse_request`, resolve a table, then
 //! `Operation::validate_for_table` before executing table-bound operations.
-mod query_limit;
-
-pub use crate::ExactCount;
-pub use query_limit::QueryLimit;
+pub use crate::{
+    ExactCount,
+    plan_query::{NextPayload, PlanPayload, PlanText, ResultFormat},
+    schema::Schema,
+    tables::ColumnsPayload,
+    types::{ColumnType, KeyType, Typed},
+};
+use crate::{
+    plan::{BadRows, FileFormat},
+    plan_query,
+    tables::{AddColumnWire, CreateWire, too_many_rows},
+    types::shorten,
+};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned};
 use serde_json::{Value, value::RawValue};
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,8 +26,8 @@ pub const MAX_RESULT_ROWS: usize = 10_000;
 pub const MAX_TABLE_ROWS: usize = 100_000;
 pub const MAX_DECODED_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_SCHEMA_COLUMNS: usize = 128;
-/// Root predicate has depth one, including comparison leaves.
-pub const MAX_PREDICATE_DEPTH: usize = 32;
+/// Values of plain types in a row, with every field of a record counted.
+pub const MAX_SCHEMA_LEAVES: usize = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -81,10 +90,10 @@ impl fmt::Display for ProtocolError {
     }
 }
 impl std::error::Error for ProtocolError {}
-fn invalid(message: impl Into<String>) -> ProtocolError {
+pub(crate) fn invalid(message: impl Into<String>) -> ProtocolError {
     ProtocolError::new(ErrorCode::ValidationError, message, Outcome::NotApplied)
 }
-fn limit(message: &str) -> ProtocolError {
+pub(crate) fn limit(message: &str) -> ProtocolError {
     ProtocolError::new(ErrorCode::LimitExceeded, message, Outcome::NotApplied)
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -100,17 +109,6 @@ pub struct ErrorResponse {
     pub error: ProtocolError,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub enum ColumnType {
-    #[serde(rename = "utf8")]
-    Utf8,
-    #[serde(rename = "int64")]
-    Int64,
-    #[serde(rename = "float64")]
-    Float64,
-    #[serde(rename = "bool")]
-    Bool,
-}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum TableFormat {
     #[serde(rename = "parquet")]
@@ -130,19 +128,14 @@ macro_rules! string_enum_deserialize {
         }
     };
 }
-string_enum_deserialize!(ColumnType, "utf8" => Utf8, "int64" => Int64,
-    "float64" => Float64, "bool" => Bool);
 string_enum_deserialize!(TableFormat, "parquet" => Parquet);
-string_enum_deserialize!(AggregateFn, "count" => Count, "sum" => Sum, "avg" => Avg,
-    "min" => Min, "max" => Max);
-string_enum_deserialize!(ComparisonOp, "eq" => Eq, "ne" => Ne, "gt" => Gt,
-    "ge" => Ge, "lt" => Lt, "le" => Le);
 
-pub type Schema = BTreeMap<String, ColumnType>;
 pub type ColumnId = u64;
 pub type Row = BTreeMap<String, Scalar>;
 
-/// JSON scalars with exact numeric types. Arrays and objects are invalid.
+/// One value of a row, in the form it has on the wire: a decimal, a date, a timestamp and bytes are
+/// text, and a list or a record is the text of its JSON. The column's type says which it is.
+///
 /// Deserialization requires JSON raw-value support so syntax is checked before
 /// serde_json can interpret its private number markers. Deserialize directly
 /// from JSON or a serde_json::Value, rather than through Serde content buffers.
@@ -153,13 +146,14 @@ pub enum Scalar {
     Int64(i64),
     Float64(f64),
     Bool(bool),
+    Nested(String),
 }
 impl<'de> Deserialize<'de> for Scalar {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let raw = Box::<RawValue>::deserialize(d)?;
         let text = raw.get().trim_start();
         if text.starts_with(['{', '[']) {
-            return Err(serde::de::Error::custom("expected a scalar"));
+            return Ok(Self::Nested(raw.get().trim().to_owned()));
         }
         match serde_json::from_str::<Value>(text).map_err(serde::de::Error::custom)? {
             Value::Null => Ok(Self::Null),
@@ -192,8 +186,13 @@ impl Serialize for Scalar {
             Self::Utf8(v) => s.serialize_str(v),
             Self::Int64(v) => s.serialize_i64(*v),
             Self::Bool(v) => s.serialize_bool(*v),
-            Self::Float64(v) if v.is_finite() => s.serialize_f64(*v),
-            Self::Float64(_) => Err(serde::ser::Error::custom("float64 must be finite")),
+            Self::Float64(v) => match crate::values::float_word(*v) {
+                Some(word) => s.serialize_str(word),
+                None => s.serialize_f64(*v),
+            },
+            Self::Nested(v) => RawValue::from_string(v.clone())
+                .map_err(serde::ser::Error::custom)?
+                .serialize(s),
         }
     }
 }
@@ -205,35 +204,65 @@ pub enum Key {
     Int64(i64),
 }
 impl Key {
-    pub fn validate(&self, ty: ColumnType) -> Result<(), ProtocolError> {
+    pub fn validate(&self, ty: KeyType) -> Result<(), ProtocolError> {
         match (self, ty) {
-            (Self::Utf8(_), ColumnType::Utf8) | (Self::Int64(_), ColumnType::Int64) => Ok(()),
+            (Self::Utf8(_), KeyType::Utf8) | (Self::Int64(_), KeyType::Int64) => Ok(()),
             _ => Err(invalid("key type does not match schema")),
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// A table as it is stored and as nodes pass it on. Clients get `public()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableDescriptor {
     pub id: Uuid,
     pub name: String,
     pub schema: Schema,
+    /// The column that identifies a row. Empty for a table without one, which is what `query.save` makes.
+    /// Its files are in the order of its rows, by their number.
     pub key: String,
     pub format: TableFormat,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub nullable_columns: BTreeSet<String>,
     /// Stable IDs for live columns, assigned by the engine. Empty for legacy descriptors.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub column_ids: BTreeMap<String, ColumnId>,
 }
 impl TableDescriptor {
+    /// The type of what orders the rows: the key, or their number.
+    pub fn key_type(&self) -> KeyType {
+        if !self.is_keyed() {
+            return KeyType::Int64;
+        }
+        self.schema[&self.key]
+            .key_type()
+            .expect("a checked table has a text or int key")
+    }
+
+    pub fn is_nullable(&self, column: &str) -> bool {
+        self.nullable_columns.contains(column)
+    }
+
+    pub fn is_keyed(&self) -> bool {
+        !self.key.is_empty()
+    }
+
+    /// What a client gets: what created the table. The ids its files use stay inside.
+    pub fn public(mut self) -> Self {
+        self.column_ids.clear();
+        self
+    }
+
     pub fn validate(&self) -> Result<(), ProtocolError> {
-        validate_schema(&self.name, &self.schema, &self.key)?;
+        validate_columns(&self.name, &self.schema)?;
+        if self.is_keyed() {
+            validate_key(&self.schema, &self.key)?;
+        }
         validate_nullable_columns(&self.schema, &self.key, &self.nullable_columns)?;
         if !self.column_ids.is_empty() {
             if self.column_ids.len() != self.schema.len()
-                || !self.column_ids.keys().eq(self.schema.keys())
+                || !self
+                    .column_ids
+                    .keys()
+                    .all(|name| self.schema.contains_key(name))
             {
                 return Err(invalid("column_ids must cover exactly the schema columns"));
             }
@@ -245,14 +274,12 @@ impl TableDescriptor {
         Ok(())
     }
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreatePayload {
     pub name: String,
     pub schema: Schema,
     pub key: String,
     pub format: TableFormat,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub nullable_columns: BTreeSet<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -294,12 +321,10 @@ pub struct TableListPage {
     pub next: Option<Uuid>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AddColumnPayload {
     pub table_id: Uuid,
     pub column: String,
-    #[serde(rename = "type")]
     pub column_type: ColumnType,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -333,12 +358,69 @@ pub struct UpdatePayload {
     pub key: Key,
     pub values: Row,
 }
+/// What `query.save` does with a table that is there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SaveMode {
+    /// Refuses it.
+    Create,
+    Append,
+    Replace,
+    Merge,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct QueryPayload {
+pub struct SavePayload {
+    pub plan: PlanText,
+    pub name: String,
+    pub mode: SaveMode,
+    /// The user's name for this run. One that finished changes nothing when it comes again.
+    #[serde(deserialize_with = "required_nullable")]
+    pub job: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoadPayload {
     pub table_id: Uuid,
-    #[serde(deserialize_with = "deserialize_object")]
-    pub query: Query,
+    pub files: String,
+    pub format: FileFormat,
+    pub bad_rows: BadRows,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DescribeFilesPayload {
+    pub files: String,
+    pub format: FileFormat,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportPayload {
+    pub table_id: Uuid,
+    pub path: String,
+}
+
+/// Longer than anybody needs for the path of files, or for the name of a job.
+const MAX_PATH_BYTES: usize = 2048;
+const MAX_JOB_BYTES: usize = 256;
+
+// Keeps an Option required in the JSON, where null says there is none.
+fn required_nullable<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    Option::deserialize(d)
+}
+
+fn validate_path(path: &str) -> Result<(), ProtocolError> {
+    if !(1..=MAX_PATH_BYTES).contains(&path.len()) {
+        return Err(invalid(format!(
+            "a path of files has 1 to {MAX_PATH_BYTES} bytes"
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -363,7 +445,10 @@ pub enum Operation {
     #[serde(rename = "table.insert")]
     Insert(RowPayload),
     #[serde(rename = "table.insert_many")]
-    InsertMany(BatchPayload),
+    InsertMany(ColumnsPayload),
+    /// What an OLTP server makes of `table.insert_many`, because it keeps rows. It is measured, never sent.
+    #[serde(rename = "table.insert_many")]
+    InsertRows(BatchPayload),
     #[serde(rename = "table.get")]
     Get(KeyPayload),
     #[serde(rename = "table.update")]
@@ -373,11 +458,22 @@ pub enum Operation {
     #[serde(rename = "table.delete")]
     Delete(KeyPayload),
     #[serde(rename = "query.collect")]
-    Collect(QueryPayload),
+    Collect(PlanPayload),
+    /// `query.collect` for the following part of a result.
+    #[serde(rename = "query.collect")]
+    Next(NextPayload),
     #[serde(rename = "query.count")]
-    Count(QueryPayload),
+    Count(PlanPayload),
     #[serde(rename = "query.explain")]
-    Explain(QueryPayload),
+    Explain(PlanPayload),
+    #[serde(rename = "query.save")]
+    Save(SavePayload),
+    #[serde(rename = "table.load")]
+    Load(LoadPayload),
+    #[serde(rename = "table.export")]
+    Export(ExportPayload),
+    #[serde(rename = "files.describe")]
+    DescribeFiles(DescribeFilesPayload),
 }
 impl<'de> Deserialize<'de> for Operation {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -416,7 +512,7 @@ pub fn parse_request(bytes: &[u8]) -> Result<Request, ProtocolError> {
     decode_request(parse_raw_request(bytes)?, false)
 }
 
-/// Reject OLAP-only operations and values before general validation.
+/// Reject operations, types and queries that need an OLAP table before general validation.
 pub fn parse_oltp_request(bytes: &[u8]) -> Result<Request, ProtocolError> {
     decode_request(parse_raw_request(bytes)?, true)
 }
@@ -441,13 +537,18 @@ fn decode_request(raw: RawRequest, oltp: bool) -> Result<Request, ProtocolError>
     if oltp
         && matches!(
             raw.operation.as_str(),
-            "table.add_column" | "table.drop_column" | "table.list_page" | "table.describe_id"
+            "table.drop_column" | "table.list_page" | "table.describe_id"
         )
     {
         return Err(unsupported_operation());
     }
-    let operation = decode_operation(&raw.operation, &raw.payload)?;
+    let mut operation = decode_operation(&raw.operation, &raw.payload)?;
     if oltp {
+        operation = match operation {
+            Operation::InsertMany(columns) => Operation::InsertRows(columns.into_rows()?),
+            Operation::Next(p) => Operation::Collect(PlanPayload::resume(&p.next)?),
+            operation => operation,
+        };
         operation.validate_oltp()?;
     }
     operation.validate()?;
@@ -458,26 +559,45 @@ fn decode_request(raw: RawRequest, oltp: bool) -> Result<Request, ProtocolError>
 }
 fn decode_operation(name: &str, p: &RawValue) -> Result<Operation, ProtocolError> {
     let operation = match name {
-        "table.create" => Operation::Create(payload(p)?),
+        "table.create" => Operation::Create(shaped::<CreateWire, _>(p, CREATE_SHAPE)?),
         "table.describe" => Operation::Describe(payload(p)?),
         "table.list" => Operation::List(payload(p)?),
         "table.list_page" => Operation::ListPage(payload(p)?),
         "table.describe_id" => Operation::DescribeId(payload(p)?),
         "table.drop" => Operation::Drop(payload(p)?),
-        "table.add_column" => Operation::AddColumn(payload(p)?),
+        "table.add_column" => {
+            Operation::AddColumn(shaped::<AddColumnWire, _>(p, ADD_COLUMN_SHAPE)?)
+        }
         "table.drop_column" => Operation::DropColumn(payload(p)?),
         "table.insert" => Operation::Insert(payload(p)?),
-        "table.insert_many" => Operation::InsertMany(payload(p)?),
+        "table.insert_many" => {
+            Operation::InsertMany(payload(p).map_err(|_| invalid(INSERT_MANY_SHAPE))?)
+        }
         "table.get" => Operation::Get(payload(p)?),
         "table.update" => Operation::Update(payload(p)?),
         "table.upsert" => Operation::Upsert(payload(p)?),
         "table.delete" => Operation::Delete(payload(p)?),
-        "query.collect" => Operation::Collect(payload(p)?),
-        "query.count" => Operation::Count(payload(p)?),
-        "query.explain" => Operation::Explain(payload(p)?),
+        "query.collect" | "query.count" | "query.explain" => plan_query::decode(name, p)?,
+        "query.save" => Operation::Save(payload(p)?),
+        "table.load" => Operation::Load(payload(p)?),
+        "table.export" => Operation::Export(payload(p)?),
+        "files.describe" => Operation::DescribeFiles(payload(p)?),
         _ => return Err(unsupported_operation()),
     };
     Ok(operation)
+}
+const CREATE_SHAPE: &str = "table.create takes \"name\", \"key\", \"format\" and \"columns\", as in \
+     [[\"id\", \"text\"], [\"price\", \"decimal(10,2)?\"]]";
+const ADD_COLUMN_SHAPE: &str = "table.add_column takes \"table_id\" and \"column\", its name and type, as in \
+     [\"price\", \"decimal(10,2)?\"]";
+const INSERT_MANY_SHAPE: &str = "table.insert_many takes \"table_id\", \"columns\" with the names and \"values\" \
+     with a list for each";
+/// A payload that is refused with what it should look like, or with what is wrong inside it.
+fn shaped<W: DeserializeOwned, T: TryFrom<W, Error = ProtocolError>>(
+    raw: &RawValue,
+    shape: &str,
+) -> Result<T, ProtocolError> {
+    payload::<W>(raw).map_err(|_| invalid(shape))?.try_into()
 }
 fn unsupported_operation() -> ProtocolError {
     ProtocolError::new(
@@ -499,14 +619,18 @@ impl Operation {
             Self::AddColumn(_) => "table.add_column",
             Self::DropColumn(_) => "table.drop_column",
             Self::Insert(_) => "table.insert",
-            Self::InsertMany(_) => "table.insert_many",
+            Self::InsertMany(_) | Self::InsertRows(_) => "table.insert_many",
             Self::Get(_) => "table.get",
             Self::Update(_) => "table.update",
             Self::Upsert(_) => "table.upsert",
             Self::Delete(_) => "table.delete",
-            Self::Collect(_) => "query.collect",
+            Self::Collect(_) | Self::Next(_) => "query.collect",
             Self::Count(_) => "query.count",
             Self::Explain(_) => "query.explain",
+            Self::Save(_) => "query.save",
+            Self::Load(_) => "table.load",
+            Self::Export(_) => "table.export",
+            Self::DescribeFiles(_) => "files.describe",
         }
     }
 
@@ -519,44 +643,73 @@ impl Operation {
             | Self::DropColumn(_)
             | Self::Insert(_)
             | Self::InsertMany(_)
+            | Self::InsertRows(_)
             | Self::Update(_)
             | Self::Upsert(_)
-            | Self::Delete(_) => true,
+            | Self::Delete(_)
+            | Self::Save(_)
+            | Self::Load(_) => true,
             Self::Describe(_)
             | Self::List(_)
             | Self::ListPage(_)
             | Self::DescribeId(_)
             | Self::Get(_)
             | Self::Collect(_)
+            | Self::Next(_)
             | Self::Count(_)
-            | Self::Explain(_) => false,
+            | Self::Explain(_)
+            | Self::Export(_)
+            | Self::DescribeFiles(_) => false,
         }
     }
 
     /// Engine restrictions for OLTP admission, including constructed operations.
     pub fn validate_oltp(&self) -> Result<(), ProtocolError> {
-        let has_null = |row: &Row| row.values().any(|value| matches!(value, Scalar::Null));
-        let null_value = match self {
-            Self::AddColumn(_) | Self::DropColumn(_) | Self::ListPage(_) | Self::DescribeId(_) => {
-                return Err(unsupported_operation());
-            }
-            Self::Create(p) if !p.nullable_columns.is_empty() => {
-                return Err(invalid(
-                    "nullable columns are only supported by the OLAP engine",
-                ));
-            }
-            Self::Insert(p) | Self::Upsert(p) => has_null(&p.row),
-            Self::InsertMany(p) => p.rows.iter().any(has_null),
-            Self::Update(p) => has_null(&p.values),
-            Self::Collect(p) | Self::Count(p) | Self::Explain(p) => return p.query.validate_oltp(),
-            _ => false,
+        let rows: &mut dyn Iterator<Item = &Row> = match self {
+            Self::Insert(p) | Self::Upsert(p) => &mut std::iter::once(&p.row),
+            Self::InsertRows(p) => &mut p.rows.iter(),
+            Self::Update(p) => &mut std::iter::once(&p.values),
+            _ => &mut std::iter::empty(),
         };
-        if null_value {
-            return Err(invalid(
-                "null row values are only supported by the OLAP engine",
-            ));
+        for row in rows {
+            if let Some((name, _)) = row
+                .iter()
+                .find(|(_, value)| matches!(value, Scalar::Nested(_)))
+            {
+                return Err(invalid(format!(
+                    "column \"{}\": an OLTP table has no lists and no records",
+                    shorten(name)
+                )));
+            }
         }
-        Ok(())
+        let only_oltp_types = |name: &str, ty: &ColumnType| match ty.is_plain() {
+            true => Ok(()),
+            false => Err(invalid(format!(
+                "column \"{}\": an OLTP table takes text, int, float and bool, not {ty}",
+                shorten(name)
+            ))),
+        };
+        match self {
+            Self::DropColumn(_)
+            | Self::ListPage(_)
+            | Self::DescribeId(_)
+            | Self::Save(_)
+            | Self::Load(_)
+            | Self::Export(_)
+            | Self::DescribeFiles(_) => Err(unsupported_operation()),
+            Self::Create(p) => p
+                .schema
+                .iter()
+                .try_for_each(|(name, ty)| only_oltp_types(name, ty)),
+            Self::AddColumn(p) => only_oltp_types(&p.column, &p.column_type),
+            Self::Collect(p) if p.format == ResultFormat::Arrow => Err(invalid(
+                "an answer as Arrow needs an OLAP table. Leave \"format\" out",
+            )),
+            Self::Collect(p) | Self::Count(p) | Self::Explain(p) => {
+                Ok(p.plan.plan().check_oltp()?)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Checks independent of catalog resolution. Call again for constructed values.
@@ -575,10 +728,23 @@ impl Operation {
             {
                 Err(invalid("table list page limit must be between 1 and 1000"))
             }
-            Self::InsertMany(p) if p.rows.len() > MAX_BATCH_ROWS => {
-                Err(limit("batch exceeds 10000 rows"))
+            Self::InsertMany(p) => p.validate(),
+            Self::InsertRows(p) if p.rows.len() > MAX_BATCH_ROWS => Err(too_many_rows()),
+            Self::Save(p) => {
+                validate_identifier(&p.name)?;
+                match &p.job {
+                    Some(job) if !(1..=MAX_JOB_BYTES).contains(&job.len()) => Err(invalid(
+                        format!("the name of a job has 1 to {MAX_JOB_BYTES} bytes"),
+                    )),
+                    _ => Ok(()),
+                }
             }
-            Self::Collect(p) | Self::Count(p) | Self::Explain(p) => p.query.validate_structure(),
+            Self::Load(p) if p.bad_rows == BadRows::Keep => Err(invalid(
+                "a table can't keep bad rows. \"bad_rows\" is \"stop\" or \"skip\"",
+            )),
+            Self::Load(p) => validate_path(&p.files),
+            Self::Export(p) => validate_path(&p.path),
+            Self::DescribeFiles(p) => validate_path(&p.files),
             _ => Ok(()),
         }
     }
@@ -593,9 +759,12 @@ impl Operation {
             Self::DropColumn(p) => p.table_id,
             Self::Insert(p) | Self::Upsert(p) => p.table_id,
             Self::InsertMany(p) => p.table_id,
+            Self::InsertRows(p) => p.table_id,
             Self::Get(p) | Self::Delete(p) => p.table_id,
             Self::Update(p) => p.table_id,
-            Self::Collect(p) | Self::Count(p) | Self::Explain(p) => p.table_id,
+            Self::Load(p) => p.table_id,
+            Self::Export(p) => p.table_id,
+            // The runner checks a plan against its tables, one or more.
             _ => return Ok(()),
         };
         if id != table.id {
@@ -620,19 +789,60 @@ impl Operation {
                 }
                 Ok(())
             }
+            Self::Upsert(_) | Self::Get(_) | Self::Delete(_) | Self::Update(_)
+                if !table.is_keyed() =>
+            {
+                Err(invalid(format!(
+                    "table \"{}\" has no key to find a row by. A query with a condition finds rows",
+                    table.name
+                )))
+            }
             Self::Insert(p) | Self::Upsert(p) => validate_row(&p.row, table, RowMode::Complete),
-            Self::InsertMany(p) => p
+            Self::InsertMany(p) => p.validate_for_table(table),
+            Self::InsertRows(p) => p
                 .rows
                 .iter()
                 .try_for_each(|row| validate_row(row, table, RowMode::Complete)),
-            Self::Get(p) | Self::Delete(p) => p.key.validate(table.schema[&table.key]),
+            Self::Get(p) | Self::Delete(p) => p.key.validate(table.key_type()),
             Self::Update(p) => {
-                p.key.validate(table.schema[&table.key])?;
+                p.key.validate(table.key_type())?;
                 validate_row(&p.values, table, RowMode::PartialUpdate)
             }
-            Self::Collect(p) | Self::Count(p) | Self::Explain(p) => p.query.validate(&table.schema),
             _ => Ok(()),
         }
+    }
+
+    /// [`Self::validate_for_table`] for an OLTP table. It keeps the values it is sent, so a whole
+    /// number in a float column becomes a float here. Its floats are finite: its indexes order them.
+    pub fn validate_for_oltp_table(
+        &mut self,
+        table: &TableDescriptor,
+    ) -> Result<(), ProtocolError> {
+        let settle = |row: &mut Row| {
+            for (name, value) in row {
+                if table.schema.get(name) != Some(&ColumnType::Float64) {
+                    continue;
+                }
+                match value {
+                    Scalar::Int64(whole) => *value = Scalar::Float64(*whole as f64),
+                    Scalar::Float64(number) if number.is_finite() => {}
+                    Scalar::Float64(_) | Scalar::Utf8(_) => {
+                        return Err(invalid(format!(
+                            "column \"{name}\": a float of an OLTP table is a finite number"
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        };
+        match self {
+            Self::Insert(p) | Self::Upsert(p) => settle(&mut p.row)?,
+            Self::InsertRows(p) => p.rows.iter_mut().try_for_each(settle)?,
+            Self::Update(p) => settle(&mut p.values)?,
+            _ => {}
+        }
+        self.validate_for_table(table)
     }
 }
 
@@ -649,6 +859,10 @@ pub fn validate_identifier(name: &str) -> Result<(), ProtocolError> {
     Ok(())
 }
 pub fn validate_schema(name: &str, schema: &Schema, key: &str) -> Result<(), ProtocolError> {
+    validate_columns(name, schema)?;
+    validate_key(schema, key)
+}
+fn validate_columns(name: &str, schema: &Schema) -> Result<(), ProtocolError> {
     validate_identifier(name)?;
     if !(1..=MAX_SCHEMA_COLUMNS).contains(&schema.len()) {
         return Err(invalid("schema requires 1 to 128 columns"));
@@ -656,9 +870,25 @@ pub fn validate_schema(name: &str, schema: &Schema, key: &str) -> Result<(), Pro
     for column in schema.keys() {
         validate_identifier(column)?;
     }
+    let leaves: usize = schema.values().map(ColumnType::leaves).sum();
+    if leaves > MAX_SCHEMA_LEAVES {
+        return Err(invalid(format!(
+            "a table has {MAX_SCHEMA_LEAVES} values in a row at most, with each field of a record \
+             counted, and this one has {leaves}"
+        )));
+    }
+    Ok(())
+}
+fn validate_key(schema: &Schema, key: &str) -> Result<(), ProtocolError> {
     match schema.get(key) {
-        Some(ColumnType::Utf8 | ColumnType::Int64) => Ok(()),
-        _ => Err(invalid("primary key must name a utf8 or int64 column")),
+        Some(ty) if ty.key_type().is_some() => Ok(()),
+        Some(ty) => Err(invalid(format!(
+            "the key \"{key}\" is text or int, not {ty}"
+        ))),
+        None => Err(invalid(format!(
+            "the key \"{}\" isn't one of the columns",
+            shorten(key)
+        ))),
     }
 }
 fn validate_nullable_columns(
@@ -677,13 +907,19 @@ fn validate_nullable_columns(
     }
     Ok(())
 }
-pub fn validate_scalar(value: &Scalar, ty: ColumnType) -> Result<(), ProtocolError> {
+pub fn validate_scalar(value: &Scalar, ty: &ColumnType) -> Result<(), ProtocolError> {
     match (value, ty) {
         (Scalar::Utf8(_), ColumnType::Utf8)
         | (Scalar::Int64(_), ColumnType::Int64)
-        | (Scalar::Bool(_), ColumnType::Bool) => Ok(()),
-        (Scalar::Float64(v), ColumnType::Float64) if v.is_finite() => Ok(()),
-        _ => Err(invalid("scalar must match exact column type and be finite")),
+        | (Scalar::Bool(_), ColumnType::Bool)
+        | (Scalar::Float64(_), ColumnType::Float64) => Ok(()),
+        // Text is how JSON has a float it has no number for.
+        (value, ty)
+            if ty.is_plain() && !matches!((value, ty), (Scalar::Utf8(_), ColumnType::Float64)) =>
+        {
+            Err(invalid(format!("the value isn't of its type {ty}")))
+        }
+        _ => crate::values::check_scalar(value, ty).map_err(invalid),
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -711,7 +947,7 @@ pub fn validate_row(
             .get(column)
             .ok_or_else(|| invalid("unknown row column"))?;
         if !matches!(value, Scalar::Null) || !table.nullable_columns.contains(column) {
-            validate_scalar(value, *ty)?;
+            validate_scalar(value, ty).map_err(|error| named(column, ty, value, error))?;
         }
     }
     if mode == RowMode::Complete
@@ -726,175 +962,15 @@ pub fn validate_row(
     Ok(())
 }
 
-// deserialize_with keeps Option fields required while accepting explicit null.
-fn required_nullable<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
-    d: D,
-) -> Result<Option<T>, D::Error> {
-    Option::deserialize(d)
-}
-fn required_nullable_limit<'de, D: Deserializer<'de>>(
-    d: D,
-) -> Result<Option<QueryLimit>, D::Error> {
-    let raw = Box::<RawValue>::deserialize(d)?;
-    let text = raw.get().trim();
-    if text == "null" {
-        return Ok(None);
+fn named(column: &str, ty: &ColumnType, value: &Scalar, error: ProtocolError) -> ProtocolError {
+    if matches!(value, Scalar::Null) {
+        return invalid(format!("column \"{column}\": its type {ty} can't be empty"));
     }
-    QueryLimit::from_decimal(text)
-        .map(Some)
-        .map_err(serde::de::Error::custom)
+    invalid(format!("column \"{column}\": {error}"))
 }
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Query {
-    #[serde(deserialize_with = "required_nullable")]
-    pub select: Option<Vec<String>>,
-    #[serde(deserialize_with = "required_nullable")]
-    pub filter: Option<Predicate>,
-    #[serde(deserialize_with = "required_nullable")]
-    pub group_by: Option<Vec<String>>,
-    #[serde(deserialize_with = "required_nullable_aggregates")]
-    pub aggregates: Option<Vec<Aggregate>>,
-    #[serde(deserialize_with = "required_nullable_object")]
-    pub order_by: Option<OrderBy>,
-    #[serde(deserialize_with = "required_nullable_limit")]
-    pub limit: Option<QueryLimit>,
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Aggregate {
-    pub name: String,
-    #[serde(rename = "fn")]
-    pub function: AggregateFn,
-    #[serde(deserialize_with = "required_nullable")]
-    pub column: Option<String>,
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AggregateFn {
-    Count,
-    Sum,
-    Avg,
-    Min,
-    Max,
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct OrderBy {
-    pub column: String,
-    pub desc: bool,
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ComparisonOp {
-    Eq,
-    Ne,
-    Gt,
-    Ge,
-    Lt,
-    Le,
-}
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(untagged)]
-pub enum Predicate {
-    Comparison(Comparison),
-    Logical(LogicalPredicate),
-    Null(NullPredicate),
-}
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Comparison {
-    pub op: ComparisonOp,
-    pub column: String,
-    pub value: Scalar,
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
-pub enum NullPredicate {
-    IsNull { column: String },
-    IsNotNull { column: String },
-}
-impl NullPredicate {
-    pub fn column(&self) -> &str {
-        match self {
-            Self::IsNull { column } | Self::IsNotNull { column } => column,
-        }
-    }
-}
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
-pub enum LogicalPredicate {
-    And { args: Vec<Predicate> },
-    Or { args: Vec<Predicate> },
-    Not { arg: Box<Predicate> },
-}
-impl<'de> Deserialize<'de> for Predicate {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let raw = Box::<RawValue>::deserialize(d)?;
-        decode_predicate(&raw, 1).map_err(serde::de::Error::custom)
-    }
-}
-fn decode_predicate(raw: &RawValue, depth: usize) -> Result<Predicate, ProtocolError> {
-    // Untagged/internal-tagged derives buffer scalar numbers as private maps.
-    // Dispatch from raw JSON instead, including every nested predicate. Bound
-    // recursion here because each raw subtree starts a fresh JSON deserializer.
-    if depth > MAX_PREDICATE_DEPTH {
-        return Err(invalid("predicate depth exceeds 32"));
-    }
-    #[derive(Deserialize)]
-    struct Tag {
-        op: String,
-    }
-    let tag: Tag = payload(raw)?;
-    match tag.op.as_str() {
-        "and" | "or" => {
-            #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct Args {
-                #[serde(rename = "op")]
-                _op: String,
-                args: Vec<Box<RawValue>>,
-            }
-            let wire: Args = payload(raw)?;
-            let args = wire
-                .args
-                .iter()
-                .map(|arg| decode_predicate(arg, depth + 1))
-                .collect::<Result<_, _>>()?;
-            Ok(Predicate::Logical(if tag.op == "and" {
-                LogicalPredicate::And { args }
-            } else {
-                LogicalPredicate::Or { args }
-            }))
-        }
-        "not" => {
-            #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct Arg {
-                #[serde(rename = "op")]
-                _op: String,
-                arg: Box<RawValue>,
-            }
-            let wire: Arg = payload(raw)?;
-            let arg = Box::new(decode_predicate(&wire.arg, depth + 1)?);
-            Ok(Predicate::Logical(LogicalPredicate::Not { arg }))
-        }
-        "is_null" | "is_not_null" => payload(raw).map(Predicate::Null),
-        _ => payload(raw).map(Predicate::Comparison),
-    }
-}
-impl<'de> Deserialize<'de> for LogicalPredicate {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        match Predicate::deserialize(d)? {
-            Predicate::Logical(value) => Ok(value),
-            Predicate::Comparison(_) | Predicate::Null(_) => {
-                Err(serde::de::Error::custom("expected a logical predicate"))
-            }
-        }
-    }
-}
+
 // Serde structs can otherwise accept positional JSON arrays. Wire objects must
-// carry named fields, including nested query/order/predicate objects.
+// carry named fields.
 #[doc(hidden)]
 pub fn deserialize_object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     d: D,
@@ -911,217 +987,6 @@ pub fn deserialize_object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     }
     d.deserialize_map(ObjectVisitor(std::marker::PhantomData))
 }
-struct Object<T>(T);
-impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        deserialize_object(d).map(Self)
-    }
-}
-fn required_nullable_object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
-    d: D,
-) -> Result<Option<T>, D::Error> {
-    Option::<Object<T>>::deserialize(d).map(|v| v.map(|o| o.0))
-}
-fn required_nullable_aggregates<'de, D: Deserializer<'de>>(
-    d: D,
-) -> Result<Option<Vec<Aggregate>>, D::Error> {
-    Option::<Vec<Object<Aggregate>>>::deserialize(d)
-        .map(|items| items.map(|items| items.into_iter().map(|item| item.0).collect()))
-}
-impl Query {
-    /// Project the limit only when the caller's row count already fits in a word.
-    pub fn limit_u64(&self) -> Option<u64> {
-        self.limit.as_ref().and_then(QueryLimit::as_u64)
-    }
-
-    /// Whether either aggregate field is populated, including invalid combinations.
-    pub fn is_aggregate(&self) -> bool {
-        self.group_by.is_some() || self.aggregates.is_some()
-    }
-
-    /// Check OLTP engine restrictions before general query validation.
-    pub fn validate_oltp(&self) -> Result<(), ProtocolError> {
-        if self.is_aggregate() {
-            return Err(invalid("aggregates are only supported by the OLAP engine"));
-        }
-        if let Some(filter) = &self.filter {
-            filter.validate_oltp_at(1)?;
-        }
-        Ok(())
-    }
-
-    pub fn validate_structure(&self) -> Result<(), ProtocolError> {
-        if self.is_aggregate() {
-            let aggregates = self
-                .aggregates
-                .as_deref()
-                .ok_or_else(|| invalid("group_by requires aggregates"))?;
-            if !(1..=64).contains(&aggregates.len()) {
-                return Err(invalid("aggregates must contain 1 to 64 entries"));
-            }
-            if self.select.is_some() {
-                return Err(invalid("select must be null with aggregates"));
-            }
-            let mut outputs = BTreeSet::new();
-            if let Some(keys) = &self.group_by {
-                if !(1..=16).contains(&keys.len()) {
-                    return Err(invalid("group_by must contain 1 to 16 columns"));
-                }
-                for key in keys {
-                    validate_identifier(key)?;
-                    if !outputs.insert(key) {
-                        return Err(invalid("group_by columns must be unique"));
-                    }
-                }
-            }
-            for aggregate in aggregates {
-                validate_identifier(&aggregate.name)?;
-                if !outputs.insert(&aggregate.name) {
-                    return Err(invalid("aggregate output names must be unique"));
-                }
-                match (aggregate.function, &aggregate.column) {
-                    (AggregateFn::Count, None) => {}
-                    (_, Some(column)) => validate_identifier(column)?,
-                    (_, None) => return Err(invalid("aggregate requires a column")),
-                }
-            }
-            if let Some(order) = &self.order_by
-                && !outputs.contains(&order.column)
-            {
-                return Err(invalid("order_by must name an aggregate output column"));
-            }
-        }
-        if let Some(columns) = &self.select {
-            if columns.is_empty() {
-                return Err(invalid("select must be nonempty"));
-            }
-            let mut seen = BTreeSet::new();
-            for col in columns {
-                validate_identifier(col)?;
-                if !seen.insert(col) {
-                    return Err(invalid("selected columns must be unique"));
-                }
-            }
-        }
-        if let Some(order) = &self.order_by {
-            validate_identifier(&order.column)?;
-        }
-        if let Some(filter) = &self.filter {
-            filter.validate_at(None, 1)?;
-        }
-        Ok(())
-    }
-    pub fn validate(&self, schema: &Schema) -> Result<(), ProtocolError> {
-        self.validate_structure()?;
-        self.validate_query_columns(schema)
-    }
-
-    fn validate_query_columns(&self, schema: &Schema) -> Result<(), ProtocolError> {
-        if let Some(keys) = &self.group_by {
-            for key in keys {
-                column_type(schema, key)?;
-            }
-        }
-        if let Some(aggregates) = &self.aggregates {
-            for aggregate in aggregates {
-                let Some(column) = &aggregate.column else {
-                    continue;
-                };
-                let ty = column_type(schema, column)?;
-                match (aggregate.function, ty) {
-                    (AggregateFn::Count, _) => {}
-                    (_, ColumnType::Bool) => {
-                        return Err(invalid("bool columns cannot be aggregated"));
-                    }
-                    (AggregateFn::Sum | AggregateFn::Avg, ColumnType::Utf8) => {
-                        return Err(invalid("sum and avg require a numeric column"));
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if let Some(cols) = &self.select {
-            for col in cols {
-                column_type(schema, col)?;
-            }
-        }
-        if self.aggregates.is_none()
-            && let Some(order) = &self.order_by
-        {
-            column_type(schema, &order.column)?;
-        }
-        if let Some(filter) = &self.filter {
-            filter.validate_at(Some(schema), 1)?;
-        }
-        Ok(())
-    }
-}
-fn column_type(schema: &Schema, column: &str) -> Result<ColumnType, ProtocolError> {
-    schema
-        .get(column)
-        .copied()
-        .ok_or_else(|| invalid("unknown query column"))
-}
-impl Predicate {
-    pub fn validate(&self, schema: &Schema) -> Result<(), ProtocolError> {
-        self.validate_at(Some(schema), 1)
-    }
-    fn validate_oltp_at(&self, depth: usize) -> Result<(), ProtocolError> {
-        if depth > MAX_PREDICATE_DEPTH {
-            return Err(invalid("predicate depth exceeds 32"));
-        }
-        let null_predicate = || invalid("null predicates are only supported by the OLAP engine");
-        match self {
-            Self::Comparison(p) if matches!(p.value, Scalar::Null) => Err(null_predicate()),
-            Self::Null(_) => Err(null_predicate()),
-            Self::Comparison(_) => Ok(()),
-            Self::Logical(LogicalPredicate::And { args } | LogicalPredicate::Or { args }) => args
-                .iter()
-                .try_for_each(|arg| arg.validate_oltp_at(depth + 1)),
-            Self::Logical(LogicalPredicate::Not { arg }) => arg.validate_oltp_at(depth + 1),
-        }
-    }
-    fn validate_at(&self, schema: Option<&Schema>, depth: usize) -> Result<(), ProtocolError> {
-        if depth > MAX_PREDICATE_DEPTH {
-            return Err(invalid("predicate depth exceeds 32"));
-        }
-        match self {
-            Self::Comparison(p) => {
-                validate_identifier(&p.column)?;
-                if let Some(schema) = schema {
-                    let ty = column_type(schema, &p.column)?;
-                    if !matches!(p.value, Scalar::Null) {
-                        validate_scalar(&p.value, ty)?;
-                    }
-                    if ty == ColumnType::Bool
-                        && !matches!(p.op, ComparisonOp::Eq | ComparisonOp::Ne)
-                    {
-                        return Err(invalid("bool supports only eq and ne"));
-                    }
-                } else if matches!(p.value,Scalar::Float64(v) if !v.is_finite()) {
-                    return Err(invalid("float64 must be finite"));
-                }
-                Ok(())
-            }
-            Self::Null(p) => {
-                validate_identifier(p.column())?;
-                if let Some(schema) = schema {
-                    column_type(schema, p.column())?;
-                }
-                Ok(())
-            }
-            Self::Logical(LogicalPredicate::And { args } | LogicalPredicate::Or { args }) => {
-                if args.is_empty() {
-                    return Err(invalid("logical args must be nonempty"));
-                }
-                args.iter()
-                    .try_for_each(|arg| arg.validate_at(schema, depth + 1))
-            }
-            Self::Logical(LogicalPredicate::Not { arg }) => arg.validate_at(schema, depth + 1),
-        }
-    }
-}
-
 /// Lexical limits before typed JSON decoding, including opaque RawValue fields.
 #[derive(Debug, Clone, Copy)]
 #[doc(hidden)]
@@ -1133,12 +998,15 @@ pub enum JsonBoundsError {
 pub fn json_input(bytes: &[u8], cap: usize) -> Result<(), JsonBoundsError> {
     json_input_at_depth(bytes, cap, 32)
 }
-/// Logical predicate nodes may contain both an object and an args array.
-/// Preserve the public depth-32 predicate contract without relaxing internal
-/// storage/control JSON. This remains below serde_json's depth-128 stack guard.
+/// A request may be as deep as an expression with the envelope around it, which internal
+/// storage/control JSON may not. This remains below serde_json's depth-128 stack guard.
 #[doc(hidden)]
 pub fn request_json_input(bytes: &[u8]) -> Result<(), JsonBoundsError> {
-    json_input_at_depth(bytes, MAX_BODY_BYTES, (2 * MAX_PREDICATE_DEPTH + 8) as u32)
+    json_input_at_depth(
+        bytes,
+        MAX_BODY_BYTES,
+        (crate::plan::MAX_EXPRESSION_DEPTH + 8) as u32,
+    )
 }
 fn json_input_at_depth(bytes: &[u8], cap: usize, max_depth: u32) -> Result<(), JsonBoundsError> {
     if bytes.len() > cap {

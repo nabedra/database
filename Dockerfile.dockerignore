@@ -9,6 +9,9 @@
 !server/check/Cargo.toml
 !server/rt/Cargo.toml
 !server/rt/src/
+!server/columnar/Cargo.toml
+!server/columnar/src/
+!server/columnar/src/**
 !server/swim/Cargo.toml
 !server/swim/src/
 !server/protocol/Cargo.toml
