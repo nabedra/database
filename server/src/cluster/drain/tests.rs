@@ -73,7 +73,7 @@ fn root(external: bool) -> Control {
         .unwrap()
         .fingerprint()
         .unwrap();
-    let mut v = json!({"version":1,"cluster_id":id(1),"name":"Fleet","config":{"generation":2,"worker_semantic_fingerprint":"d".repeat(64),"storage_fingerprint":"a".repeat(64),"auth_fingerprint":"b".repeat(64),"template_fingerprint":hash,"lifecycle_fingerprint":"c".repeat(64),"adapter_contract":"meshdb.callbacks.v1"},"provisioning":"managed","template":template,"timing":Timing::default(),"revision":33,"change_id":id(2),"policy":{"revision":9,"mode":"fixed","desired":0,"min_nodes":0,"max_nodes":0},"controller":{"owner_id":id(90),"epoch":7,"lease_state":"held","lease_until_ms":1},"scheduler":{"cooldown_until_ms":81,"backoff_until_ms":82,"failures":3,"low_since_ms":80},"admin_seq":8,"admin_head":id(88),"nodes":[],"intents":[]});
+    let mut v = json!({"version":2,"cluster_id":id(1),"name":"Fleet","config":{"generation":2,"worker_semantic_fingerprint":"d".repeat(64),"storage_fingerprint":"a".repeat(64),"auth_fingerprint":"b".repeat(64),"template_fingerprint":hash,"lifecycle_fingerprint":"c".repeat(64),"adapter_contract":"meshdb.callbacks.v1"},"provisioning":"managed","template":template,"timing":Timing::default(),"revision":33,"change_id":id(2),"policy":{"revision":9,"mode":"fixed","desired":0,"min_nodes":0,"max_nodes":0},"controller":{"owner_id":id(90),"epoch":7,"lease_state":"held","lease_until_ms":1},"scheduler":{"cooldown_until_ms":81,"backoff_until_ms":82,"failures":3,"low_since_ms":80},"admin_seq":8,"admin_head":id(88),"nodes":[],"intents":[]});
     if external {
         v["provisioning"] = json!("external");
         v["config"]["adapter_contract"] = Value::Null;
@@ -176,7 +176,6 @@ fn begin_preserves_full_root_and_credits_for_retained_phases() {
         expected.nodes[0].drain = Some(Drain {
             id: id(77),
             requested_at_ms: 123,
-            ack_seq: None,
             confirmed_idle: false,
         });
         assert_eq!(result.encode().unwrap(), expected.encode().unwrap());
@@ -187,11 +186,10 @@ fn begin_preserves_full_root_and_credits_for_retained_phases() {
     }
 }
 #[test]
-fn existing_converges_before_growth_and_clear_retains_ack() {
+fn existing_converges_before_growth() {
     let base = registered();
     let mut c = changed(begin_drain(&base, owner(), id(3), id(77), 123, id(12)).unwrap());
     c.revision = u64::MAX;
-    c.nodes[0].drain.as_mut().unwrap().ack_seq = Some(8);
     for drain_id in [id(77), id(3)] {
         let DrainPlan::Existing(binding) =
             begin_drain(&c, owner(), id(3), drain_id, 999, c.change_id).unwrap()
@@ -200,23 +198,6 @@ fn existing_converges_before_growth_and_clear_retains_ack() {
         };
         assert_eq!(binding.node, c.nodes[0]);
     }
-    assert!(matches!(
-        clear_idle(&c, owner(), id(3), id(77), c.change_id),
-        Ok(DrainPlan::Existing(_))
-    ));
-    c.nodes[0].drain.as_mut().unwrap().confirmed_idle = true;
-    assert!(matches!(
-        clear_idle(&c, owner(), id(3), id(77), id(13)),
-        Err(StorageError::LimitExceeded)
-    ));
-    c.revision = 40;
-    let out = changed(clear_idle(&c, owner(), id(3), id(77), id(13)).unwrap());
-    let mut expected = c.clone();
-    expected.revision += 1;
-    expected.change_id = id(13);
-    expected.nodes[0].drain.as_mut().unwrap().confirmed_idle = false;
-    assert_eq!(out, expected);
-    assert_eq!(out.nodes[0].drain.as_ref().unwrap().ack_seq, Some(8));
 }
 #[test]
 fn independent_refusals_validate_base_owner_target_and_fresh_identity() {
@@ -270,8 +251,6 @@ fn independent_refusals_validate_base_owner_target_and_fresh_identity() {
     ));
     assert!(begin_drain(&c, owner(), id(9), id(77), 0, id(12)).is_err());
     assert!(begin_drain(&c, owner(), id(3), id(77), 0, c.change_id).is_err());
-    let draining = changed(begin_drain(&c, owner(), id(3), id(77), 0, id(12)).unwrap());
-    assert!(clear_idle(&draining, owner(), id(3), id(78), id(13)).is_err());
     let mut invalid = c;
     invalid.config.generation = 1;
     assert!(begin_drain(&invalid, owner(), id(3), id(77), 0, id(12)).is_err());
@@ -298,7 +277,6 @@ fn external_and_unrelated_records_remain_exact_and_existing_still_checks_owner()
     other.drain = Some(Drain {
         id: id(33),
         requested_at_ms: 1,
-        ack_seq: Some(2),
         confirmed_idle: true,
     });
     c.nodes.push(other);
@@ -336,28 +314,7 @@ fn external_and_unrelated_records_remain_exact_and_existing_still_checks_owner()
             begin_drain(&result, bad_owner, id(3), id(77), 3, id(12)),
             Err(StorageError::Conflict)
         ));
-        assert!(matches!(
-            clear_idle(&result, bad_owner, id(3), id(77), id(13)),
-            Err(StorageError::Conflict)
-        ));
     }
-    for state in [NodeState::Starting, NodeState::Lost, NodeState::Stopped] {
-        let mut bad = result.clone();
-        bad.nodes[0].state = state;
-        bad.nodes[0].drain = None;
-        bad.validate().unwrap();
-        assert!(matches!(
-            clear_idle(&bad, owner(), id(3), id(77), id(13)),
-            Err(StorageError::Conflict)
-        ));
-    }
-    let mut missing = result.clone();
-    missing.nodes[0].drain = None;
-    missing.validate().unwrap();
-    assert!(matches!(
-        clear_idle(&missing, owner(), id(3), id(77), id(13)),
-        Err(StorageError::Conflict)
-    ));
     let mut released = result;
     released.controller.owner_id = None;
     released.controller.lease_state = LeaseState::Released;

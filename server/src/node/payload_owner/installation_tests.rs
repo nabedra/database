@@ -1339,7 +1339,7 @@ impl ReceiverProofs {
             .unwrap()
             .fingerprint()
             .unwrap();
-        let value = json!({"version":1,"cluster_id":id(1),"name":"Synthetic","config":{"generation":2,"worker_semantic_fingerprint":"d".repeat(64),"storage_fingerprint":"a".repeat(64),"auth_fingerprint":"b".repeat(64),"template_fingerprint":fingerprint,"lifecycle_fingerprint":"c".repeat(64),"adapter_contract":null},"provisioning":"external","template":template,"timing":Timing::default(),"revision":1,"change_id":id(20),"policy":{"revision":1,"mode":"fixed","desired":1,"min_nodes":1,"max_nodes":1},"controller":{"owner_id":null,"epoch":0,"lease_state":"released","lease_until_ms":null},"scheduler":{"cooldown_until_ms":0,"backoff_until_ms":0,"failures":0,"low_since_ms":null},"admin_seq":0,"admin_head":null,"nodes":[{"node_id":id(3),"launch_id":null,"resource_id":format!("external:{}",id(3)),"ownership":"external","state":"ready","incarnation":id(4),"retired_incarnations":[],"endpoint":"http://worker/","operation_slots":4,"partition_slots":4,"queue_size":64,"registration":"verified","session":{"id":id(5),"verifier":hex(&worker_verifier(id(1),id(3),id(4),id(5),&key.public_key()))},"drain":null}],"intents":[]});
+        let value = json!({"version":2,"cluster_id":id(1),"name":"Synthetic","config":{"generation":2,"worker_semantic_fingerprint":"d".repeat(64),"storage_fingerprint":"a".repeat(64),"auth_fingerprint":"b".repeat(64),"template_fingerprint":fingerprint,"lifecycle_fingerprint":"c".repeat(64),"adapter_contract":null},"provisioning":"external","template":template,"timing":Timing::default(),"revision":1,"change_id":id(20),"policy":{"revision":1,"mode":"fixed","desired":1,"min_nodes":1,"max_nodes":1},"controller":{"owner_id":null,"epoch":0,"lease_state":"released","lease_until_ms":null},"scheduler":{"cooldown_until_ms":0,"backoff_until_ms":0,"failures":0,"low_since_ms":null},"admin_seq":0,"admin_head":null,"nodes":[{"node_id":id(3),"launch_id":null,"resource_id":format!("external:{}",id(3)),"ownership":"external","state":"ready","incarnation":id(4),"retired_incarnations":[],"endpoint":"http://worker/","operation_slots":4,"partition_slots":4,"queue_size":64,"registration":"verified","session":{"id":id(5),"verifier":hex(&worker_verifier(id(1),id(3),id(4),id(5),&key.public_key()))},"drain":null}],"intents":[]});
         let root = Control::decode(&serde_json::to_vec(&value).unwrap()).unwrap();
         Self { key, api, root }
     }
@@ -1717,7 +1717,6 @@ async fn receiver_first_draining_job_and_closing_retained_start() {
     f.root.nodes[0].drain = Some(crate::cluster::member::Drain {
         id: id(11),
         requested_at_ms: 0,
-        ack_seq: None,
         confirmed_idle: false,
     });
     f.root = Control::decode(&f.root.encode().unwrap()).unwrap();
@@ -2145,7 +2144,6 @@ async fn receiver_open_and_permanent_barrier_both_lock_orders() {
         f.root.nodes[0].drain = Some(crate::cluster::member::Drain {
             id: id(11),
             requested_at_ms: 0,
-            ack_seq: None,
             confirmed_idle: false,
         });
         let drain_proof = f.request("drain", 1, boot);
@@ -2513,7 +2511,6 @@ async fn drain_classifier_signed_baseline_and_extra_delivery() {
     f.root.nodes[0].drain = Some(crate::cluster::member::Drain {
         id: id(11),
         requested_at_ms: 0,
-        ack_seq: None,
         confirmed_idle: false,
     });
     let transport = Arc::new(Semaphore::new(2));
@@ -2577,7 +2574,6 @@ async fn classifier_observer(
     f.root.nodes[0].drain = Some(crate::cluster::member::Drain {
         id: id(11),
         requested_at_ms: 0,
-        ack_seq: None,
         confirmed_idle: false,
     });
     let transport = Arc::new(Semaphore::new(1));
@@ -3289,13 +3285,7 @@ async fn barrier_sample_signed_delivery_history() {
                 let busy = owners.shared.state.lock().unwrap().barrier_matches(&sample);
                 drop(hold);
                 let after = owners.shared.state.lock().unwrap().barrier_matches(&sample);
-                outcome = Some((
-                    before,
-                    busy,
-                    after,
-                    sample.heartbeat().accepting,
-                    sample.heartbeat().drain_id,
-                ));
+                outcome = Some((before, busy, after));
             }
         }
     }
@@ -3303,7 +3293,7 @@ async fn barrier_sample_signed_delivery_history() {
     drop(process);
     finish_distributed(owners, threads, path).await;
     assert!(ready);
-    assert_eq!(outcome, Some((true, false, false, false, Some(id(11)))));
+    assert_eq!(outcome, Some((true, false, false)));
 }
 
 #[tokio::test]
@@ -3481,7 +3471,6 @@ async fn barrier_sample_unchanged_root_and_fully_reaped_preparation() {
                 owners.release_pending();
                 let unchanged = owners.shared.state.lock().unwrap().barrier_matches(&sample);
                 let seq = sample.request_binding().auth().sequence();
-                let cluster = sample.binding().cluster_id;
                 let mut conflicting_root = f.root.clone();
                 conflicting_root.change_id = id(9999);
                 let conflicting = BarrierPreparation::prepare(&conflicting_root, boot.clone())
@@ -3524,7 +3513,6 @@ async fn barrier_sample_unchanged_root_and_fully_reaped_preparation() {
                     settled,
                     after,
                     seq,
-                    cluster,
                     full.accepted,
                     full.preparations,
                 ));
@@ -3537,17 +3525,7 @@ async fn barrier_sample_unchanged_root_and_fully_reaped_preparation() {
     assert!(ready);
     assert_eq!(
         outcome,
-        Some((
-            true,
-            true,
-            Some(true),
-            true,
-            false,
-            99,
-            f.root.cluster_id,
-            2,
-            0
-        ))
+        Some((true, true, Some(true), true, false, 99, 2, 0))
     );
 }
 

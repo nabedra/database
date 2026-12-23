@@ -25,16 +25,13 @@ fn fixture() -> (Control, WorkerSigningKey) {
         .unwrap()
         .fingerprint()
         .unwrap();
-    let value = json!({"version":1,"cluster_id":id(1),"name":"Synthetic","config":{"generation":2,"worker_semantic_fingerprint":"d".repeat(64),"storage_fingerprint":"a".repeat(64),"auth_fingerprint":"b".repeat(64),"template_fingerprint":fingerprint,"lifecycle_fingerprint":"c".repeat(64),"adapter_contract":null},"provisioning":"external","template":template,"timing":Timing::default(),"revision":1,"change_id":id(20),"policy":{"revision":1,"mode":"fixed","desired":1,"min_nodes":1,"max_nodes":1},"controller":{"owner_id":null,"epoch":0,"lease_state":"released","lease_until_ms":null},"scheduler":{"cooldown_until_ms":0,"backoff_until_ms":0,"failures":0,"low_since_ms":null},"admin_seq":0,"admin_head":null,"nodes":[{"node_id":id(3),"launch_id":null,"resource_id":format!("external:{}",id(3)),"ownership":"external","state":"ready","incarnation":id(4),"retired_incarnations":[],"endpoint":"http://worker/","operation_slots":4,"partition_slots":4,"queue_size":64,"registration":"verified","session":{"id":id(5),"verifier":hex(&worker_verifier(id(1),id(3),id(4),id(5),&key.public_key()))},"drain":null}],"intents":[]});
+    let value = json!({"version":2,"cluster_id":id(1),"name":"Synthetic","config":{"generation":2,"worker_semantic_fingerprint":"d".repeat(64),"storage_fingerprint":"a".repeat(64),"auth_fingerprint":"b".repeat(64),"template_fingerprint":fingerprint,"lifecycle_fingerprint":"c".repeat(64),"adapter_contract":null},"provisioning":"external","template":template,"timing":Timing::default(),"revision":1,"change_id":id(20),"policy":{"revision":1,"mode":"fixed","desired":1,"min_nodes":1,"max_nodes":1},"controller":{"owner_id":null,"epoch":0,"lease_state":"released","lease_until_ms":null},"scheduler":{"cooldown_until_ms":0,"backoff_until_ms":0,"failures":0,"low_since_ms":null},"admin_seq":0,"admin_head":null,"nodes":[{"node_id":id(3),"launch_id":null,"resource_id":format!("external:{}",id(3)),"ownership":"external","state":"ready","incarnation":id(4),"retired_incarnations":[],"endpoint":"http://worker/","operation_slots":4,"partition_slots":4,"queue_size":64,"registration":"verified","session":{"id":id(5),"verifier":hex(&worker_verifier(id(1),id(3),id(4),id(5),&key.public_key()))},"drain":null}],"intents":[]});
     let root = Control::decode(&serde_json::to_vec(&value).unwrap()).unwrap();
 
     (root, key)
 }
-use crate::cluster::{
-    controller::{
-        OwnershipChange, OwnershipEvidence, OwnershipGuard, OwnershipProposal, OwnershipSample,
-    },
-    heartbeat::{HeartbeatBinding, HeartbeatSample, HeartbeatWriter, Observations, load_heartbeat},
+use crate::cluster::controller::{
+    OwnershipChange, OwnershipEvidence, OwnershipGuard, OwnershipProposal, OwnershipSample,
 };
 use std::time::{Duration as StdDuration, UNIX_EPOCH};
 fn sample(t: Instant, n: u64) -> OwnershipSample {
@@ -87,7 +84,6 @@ async fn setup_with(
     root.nodes[0].drain = Some(crate::cluster::member::Drain {
         id: id(30),
         requested_at_ms: 0,
-        ack_seq: None,
         confirmed_idle: false,
     });
     edit(&mut root);
@@ -141,9 +137,12 @@ fn reply_proofs(
     key: &WorkerSigningKey,
     c: &RequestContext,
     idle: bool,
-    seq: u64,
 ) -> (EligibleReply, CheckedReplyContent) {
-    let body=format!(r#"{{"version":1,"drain_id":"{}","barrier":true,"idle":{idle},"heartbeat_sequence":{seq}}}"#,id(30)).into_bytes();
+    let body = format!(
+        r#"{{"version":1,"drain_id":"{}","barrier":true,"idle":{idle}}}"#,
+        id(30)
+    )
+    .into_bytes();
     let request = String::from_utf8(c.auth().canonical_bytes().unwrap()).unwrap();
     let receiver = request
         .split("\"sender\":")
@@ -181,69 +180,11 @@ fn handoff(
     key: &WorkerSigningKey,
     round: DrainRound,
     idle: bool,
-    seq: u64,
 ) -> DrainRoundReply {
-    let (e, c) = reply_proofs(root, key, round.context().unwrap(), idle, seq);
+    let (e, c) = reply_proofs(root, key, round.context().unwrap(), idle);
     round.bind_reply(e, c).unwrap()
 }
 
-fn hb_binding(root: &Control) -> HeartbeatBinding {
-    let n = &root.nodes[0];
-    HeartbeatBinding {
-        resources: None,
-        cluster_id: root.cluster_id,
-        node_id: n.node_id,
-        incarnation: n.incarnation.unwrap(),
-        session_id: n.session.as_ref().unwrap().id,
-        verifier: n.session.as_ref().unwrap().verifier.clone(),
-        operation_slots: n.operation_slots,
-        partition_slots: n.partition_slots,
-        queue_size: n.queue_size,
-    }
-}
-async fn receipt(
-    root: &Control,
-    s: &Storage<Fake>,
-    o: &mut Observations,
-    t: Instant,
-) -> crate::cluster::heartbeat::DrainHeartbeat {
-    let deadline = time::now() + Duration::from_secs(10);
-    let b = hb_binding(root);
-    let mut w = HeartbeatWriter::new(b.clone()).unwrap();
-    let h = HeartbeatSample {
-        available_threads: None,
-        available_memory_bytes: None,
-        running_operations: 0,
-        running_partitions: 0,
-        queued_operations: 0,
-        queued_partitions: 0,
-        drain_id: Some(id(30)),
-        accepting: false,
-    };
-    w.publish(s, h.clone(), deadline).await.unwrap();
-    o.reconcile_members(root, t).unwrap();
-    let loaded = load_heartbeat(s, &b, deadline).await.unwrap().unwrap();
-    assert!(
-        o.drain_heartbeat(
-            root,
-            &b,
-            &loaded,
-            t,
-            Duration::from_millis(root.timing.expiry_ms)
-        )
-        .is_err()
-    );
-    w.publish(s, h, deadline).await.unwrap();
-    let loaded = load_heartbeat(s, &b, deadline).await.unwrap().unwrap();
-    o.drain_heartbeat(
-        root,
-        &b,
-        &loaded,
-        t + Duration::from_millis(1),
-        Duration::from_millis(root.timing.expiry_ms),
-    )
-    .unwrap()
-}
 fn owner() -> Owner {
     Owner {
         process_id: id(90),
@@ -273,27 +214,16 @@ fn round(root: &Control, g: &mut OwnershipGuard, t: Instant, seq: u64) -> DrainR
 async fn positive(
     root: &Control,
     key: &WorkerSigningKey,
-    s: &Storage<Fake>,
     g: &mut OwnershipGuard,
     t: Instant,
-    o: &mut Observations,
 ) -> PositiveDrain {
     let r = round(root, g, t, 1);
     let api = r.context().unwrap().auth().sender().clone();
-    let h = receipt(
-        root,
-        s,
-        o,
-        t + Duration::from_millis(round_offset(root) + 2),
-    )
-    .await;
     match check_drain_reply(
         root,
         owner_for(root),
-        handoff(root, key, r, true, 2),
+        handoff(root, key, r, true),
         &api,
-        h,
-        o,
         g,
         proof_sample(root, t, 5),
     )
@@ -308,14 +238,12 @@ async fn confirmed_fixture() -> (
     ConfirmedDrain,
     Storage<Fake>,
     OwnershipGuard,
-    Observations,
     Instant,
 ) {
     let (root, key, s, mut g, t) = setup_with(|_| {}).await;
-    let mut o = Observations::new(id(90), t);
-    let p = positive(&root, &key, &s, &mut g, t, &mut o).await;
+    let p = positive(&root, &key, &mut g, t).await;
     let IdlePlan::Change(c, pending) =
-        confirm_idle(&root, owner(), p, id(70), &mut o, &mut g, sample(t, 6)).unwrap()
+        confirm_idle(&root, owner(), p, id(70), &mut g, sample(t, 6)).unwrap()
     else {
         panic!()
     };
@@ -337,7 +265,7 @@ async fn confirmed_fixture() -> (
         .clone();
     g.observe(&OwnershipObservation::new(&expected).unwrap())
         .unwrap();
-    (expected, proof, s, g, o, t)
+    (expected, proof, s, g, t)
 }
 
 async fn allocated() -> (
@@ -345,12 +273,11 @@ async fn allocated() -> (
     ConfirmedDrain,
     Storage<Fake>,
     OwnershipGuard,
-    Observations,
     Instant,
 ) {
-    let (root, proof, s, mut g, mut o, t) = confirmed_fixture().await;
+    let (root, proof, s, mut g, t) = confirmed_fixture().await;
     let proof = proof
-        .check_live(&root, owner(), &mut o, &mut g, sample(t, 7))
+        .check_live(&root, owner(), &mut g, sample(t, 7))
         .unwrap();
     let StopPlan::Change(c, pending) =
         allocate_stop(&root, owner(), proof, id(40), 100, id(71)).unwrap()
@@ -369,13 +296,13 @@ async fn allocated() -> (
     g.observe(&OwnershipObservation::new(&root).unwrap())
         .unwrap();
     let proof = proof
-        .check_live(&root, owner(), &mut o, &mut g, sample(t, 8))
+        .check_live(&root, owner(), &mut g, sample(t, 8))
         .unwrap();
-    (root, proof, s, g, o, t)
+    (root, proof, s, g, t)
 }
 #[tokio::test]
 async fn initial_claim_accepts_actual_allocated_proof() {
-    let (root, proof, s, mut g, mut o, t) = allocated().await;
+    let (root, proof, s, mut g, t) = allocated().await;
     let generation = g.authorization_generation();
     let original =
         crate::cluster::callback::StopCommand::build(&root, owner(), id(40), id(80)).unwrap();
@@ -432,7 +359,7 @@ async fn initial_claim_accepts_actual_allocated_proof() {
     g.observe(&OwnershipObservation::new(current.root()).unwrap())
         .unwrap();
     let _proof = proof
-        .check_live(current.root(), owner(), &mut o, &mut g, sample(t, 10))
+        .check_live(current.root(), owner(), &mut g, sample(t, 10))
         .unwrap();
     assert_eq!(
         g.authorize(
@@ -448,34 +375,27 @@ async fn initial_claim_accepts_actual_allocated_proof() {
 async fn fresh_confirmed(
     root: &Control,
     key: &WorkerSigningKey,
-    s: &Storage<Fake>,
     g: &mut OwnershipGuard,
     t: Instant,
-) -> (ConfirmedDrain, Observations) {
+) -> ConfirmedDrain {
     g.observe(&OwnershipObservation::new(root).unwrap())
         .unwrap();
-    let mut o = Observations::new(
-        owner_for(root).process_id,
-        t + Duration::from_millis(round_offset(root)),
-    );
-    let p = positive(root, key, s, g, t, &mut o).await;
+    let p = positive(root, key, g, t).await;
     let IdlePlan::Existing(proof) = confirm_idle(
         root,
         owner_for(root),
         p,
         root.change_id,
-        &mut o,
         g,
         proof_sample(root, t, 6),
     )
     .unwrap() else {
         panic!("retained idle")
     };
-    (proof, o)
+    proof
 }
 fn retained_idle(root: &mut Control) {
     let d = root.nodes[0].drain.as_mut().unwrap();
-    d.ack_seq = Some(2);
     d.confirmed_idle = true;
 }
 fn retained_stop(root: &Control, request_id: Uuid) -> crate::cluster::member::Intent {
@@ -505,7 +425,6 @@ async fn retained_fixture(
     ConfirmedDrain,
     Storage<Fake>,
     OwnershipGuard,
-    Observations,
     Instant,
 ) {
     let (root, key, s, mut g, t) = setup_with(|r| {
@@ -514,12 +433,12 @@ async fn retained_fixture(
         edit(r);
     })
     .await;
-    let (proof, o) = fresh_confirmed(&root, &key, &s, &mut g, t).await;
-    (root, proof, s, g, o, t)
+    let proof = fresh_confirmed(&root, &key, &mut g, t).await;
+    (root, proof, s, g, t)
 }
 #[tokio::test]
 async fn fresh_retained_stop_existing_path_claims_and_confirms() {
-    let (root, proof, s, mut g, mut o, t) = retained_fixture(|_| {}).await;
+    let (root, proof, s, mut g, t) = retained_fixture(|_| {}).await;
     let StopPlan::Existing(existing) =
         allocate_stop(&root, owner(), proof, id(999), 100, id(71)).unwrap()
     else {
@@ -528,7 +447,7 @@ async fn fresh_retained_stop_existing_path_claims_and_confirms() {
     let (proof, stop) = existing.into_parts();
     assert_eq!(stop, id(40));
     let proof = proof
-        .check_live(&root, owner(), &mut o, &mut g, sample(t, 7))
+        .check_live(&root, owner(), &mut g, sample(t, 7))
         .unwrap();
     let (c, p) = claim_stop(&root, owner(), stop, proof, id(80), 100, id(72))
         .unwrap()
@@ -548,7 +467,7 @@ async fn fresh_retained_stop_existing_path_claims_and_confirms() {
     g.observe(&OwnershipObservation::new(current.root()).unwrap())
         .unwrap();
     let _proof = proof
-        .check_live(current.root(), owner(), &mut o, &mut g, sample(t, 9))
+        .check_live(current.root(), owner(), &mut g, sample(t, 9))
         .unwrap();
     g.authorize(
         generation,
@@ -560,7 +479,7 @@ async fn fresh_retained_stop_existing_path_claims_and_confirms() {
 #[tokio::test]
 async fn pending_eligibility_backoffs_and_checked_limits() {
     for case in 0..11 {
-        let (root, proof, _, _, _, _) = retained_fixture(|r| match case {
+        let (root, proof, _, _, _) = retained_fixture(|r| match case {
             0 => r.intents[1].retry_at_ms = 101,
             1 => r.scheduler.backoff_until_ms = 101,
             2 => r.intents[1].state = IntentState::Reconciling,
@@ -608,7 +527,7 @@ async fn pending_eligibility_backoffs_and_checked_limits() {
 #[tokio::test]
 async fn invocation_and_proposal_cannot_alias_retained_identity_roles() {
     for identity in [1, 3, 4, 5, 6, 30, 31, 40, 90, 72] {
-        let (root, proof, _, _, _, _) = retained_fixture(|_| {}).await;
+        let (root, proof, _, _, _) = retained_fixture(|_| {}).await;
         assert!(
             matches!(
                 claim_stop(&root, owner(), id(40), proof, id(identity), 100, id(72)),
@@ -617,13 +536,13 @@ async fn invocation_and_proposal_cannot_alias_retained_identity_roles() {
             "{identity}"
         );
     }
-    let (root, proof, _, _, _, _) = retained_fixture(|_| {}).await;
+    let (root, proof, _, _, _) = retained_fixture(|_| {}).await;
     assert!(claim_stop(&root, owner(), id(40), proof, id(80), 100, root.change_id).is_err());
 }
 #[tokio::test]
 async fn exact_proof_rejects_independently_valid_root_target_and_owner_substitution() {
     for case in 0..7 {
-        let (root, proof, _, _, _, _) = retained_fixture(|_| {}).await;
+        let (root, proof, _, _, _) = retained_fixture(|_| {}).await;
         let mut other = root.clone();
         let mut held = owner();
         let mut stop = id(40);
@@ -678,7 +597,7 @@ async fn exact_proof_rejects_independently_valid_root_target_and_owner_substitut
 #[tokio::test]
 async fn wrong_successor_and_same_uuid_different_complete_contents_release_nothing() {
     for different_contents in [false, true] {
-        let (root, proof, s, _, _, t) = allocated().await;
+        let (root, proof, s, _, t) = allocated().await;
         let (c, p) = claim_stop(&root, owner(), id(40), proof, id(80), 100, id(72))
             .unwrap()
             .into_parts();
@@ -723,7 +642,7 @@ const _: fn() = || {
 #[tokio::test]
 async fn lost_claim_reply_exact_read_jointly_confirms_but_gated_takeover_releases_nothing() {
     for takeover in [false, true] {
-        let (root, proof, s, _, _, t) = allocated().await;
+        let (root, proof, s, _, t) = allocated().await;
         let (candidate, pending) = claim_stop(&root, owner(), id(40), proof, id(80), 100, id(72))
             .unwrap()
             .into_parts();
@@ -813,7 +732,7 @@ async fn lost_claim_reply_exact_read_jointly_confirms_but_gated_takeover_release
 #[tokio::test]
 async fn explicit_unknown_or_conflict_with_expected_current_still_releases_nothing() {
     for unknown in [false, true] {
-        let (root, proof, s, _, _, t) = allocated().await;
+        let (root, proof, s, _, t) = allocated().await;
         let (c, p) = claim_stop(&root, owner(), id(40), proof, id(80), 100, id(72))
             .unwrap()
             .into_parts();
@@ -836,7 +755,7 @@ async fn explicit_unknown_or_conflict_with_expected_current_still_releases_nothi
 }
 #[tokio::test]
 async fn expired_intent_deadline_does_not_replace_live_proof_or_extend_round() {
-    let (root, proof, s, mut g, mut o, t) = retained_fixture(|r| {
+    let (root, proof, s, mut g, t) = retained_fixture(|r| {
         r.intents[1].deadline_ms = 101;
     })
     .await;
@@ -859,7 +778,7 @@ async fn expired_intent_deadline_does_not_replace_live_proof_or_extend_round() {
     // The original authority deadline remains exhausted at this paired sample.
     assert!(
         proof
-            .check_live(current.root(), owner(), &mut o, &mut g, sample(t, 20000))
+            .check_live(current.root(), owner(), &mut g, sample(t, 20000))
             .is_err()
     );
     assert!(
@@ -873,38 +792,8 @@ async fn expired_intent_deadline_does_not_replace_live_proof_or_extend_round() {
 }
 
 #[tokio::test]
-async fn expired_original_round_at_joint_confirmation_releases_nothing() {
-    let (root, proof, s, _, _, t) = retained_fixture(|r| {
-        r.timing.heartbeat_ms = 100;
-        r.timing.expiry_ms = 1000;
-        r.timing.max_attempts = 1;
-    })
-    .await;
-    let (c, p) = claim_stop(&root, owner(), id(40), proof, id(80), 100, id(72))
-        .unwrap()
-        .into_parts();
-    assert_eq!(c.result.intents[1].attempts, 1);
-    let d = t + Duration::from_secs(5);
-    let outcome =
-        crate::cluster::store::PreparedProvision::prepare(s.load_control(d).await.unwrap(), c)
-            .unwrap()
-            .submit(&s, d)
-            .await
-            .unwrap();
-    // An actual clock deadline expires the original heartbeat round. No field
-    // or receipt is modified, and no authority deadline is extended.
-    let expired = time::timeout_at(
-        t + Duration::from_millis(1010),
-        std::future::pending::<()>(),
-    )
-    .await;
-    assert!(expired.is_err());
-    assert!(matches!(p.confirm(outcome), Err(StorageError::Conflict)));
-}
-
-#[tokio::test]
 async fn proof_for_first_target_cannot_claim_another_retained_target_in_same_root() {
-    let (root, proof, _, _, _, _) = retained_fixture(|r| {
+    let (root, proof, _, _, _) = retained_fixture(|r| {
         let mut node = r.nodes[0].clone();
         node.node_id = id(34);
         node.launch_id = Some(id(7));
@@ -936,7 +825,7 @@ async fn proof_for_first_target_cannot_claim_another_retained_target_in_same_roo
 }
 #[tokio::test]
 async fn multiple_retained_stops_refuse_initial_claim_without_selecting_one() {
-    let (root, proof, _, _, _, _) =
+    let (root, proof, _, _, _) =
         retained_fixture(|r| r.intents.push(retained_stop(r, id(41)))).await;
     assert!(matches!(
         claim_stop(&root, owner(), id(40), proof, id(80), 100, id(72)),
@@ -945,7 +834,7 @@ async fn multiple_retained_stops_refuse_initial_claim_without_selecting_one() {
 }
 
 async fn delivered() -> (Control, ReplyContext, Storage<Fake>) {
-    let (root, proof, s, _, _, t) = allocated().await;
+    let (root, proof, s, _, t) = allocated().await;
     let (c, p) = claim_stop(&root, owner(), id(40), proof, id(80), 100, id(72))
         .unwrap()
         .into_parts();
@@ -1106,7 +995,7 @@ async fn uncertain_delivery_fresh_round_inventory_retry_joint_confirmation_and_a
         r.intents.push(retained_stop(r, id(40)));
     })
     .await;
-    let (proof, _) = fresh_confirmed(&root, &key, &s, &mut g, t).await;
+    let proof = fresh_confirmed(&root, &key, &mut g, t).await;
     let (c, p) = claim_stop(&root, owner(), id(40), proof, id(80), 100, id(72))
         .unwrap()
         .into_parts();
@@ -1127,7 +1016,7 @@ async fn uncertain_delivery_fresh_round_inventory_retry_joint_confirmation_and_a
             .is_err()
     );
     assert!(uncertain_stop(&root, owner(), &old_ctx, 100, id(74)).is_err());
-    let (proof, mut o) = fresh_confirmed(&root, &key, &s, &mut g, t).await;
+    let proof = fresh_confirmed(&root, &key, &mut g, t).await;
     let now = root.intents[1]
         .retry_at_ms
         .max(root.scheduler.backoff_until_ms);
@@ -1165,7 +1054,7 @@ async fn uncertain_delivery_fresh_round_inventory_retry_joint_confirmation_and_a
     g.observe(&OwnershipObservation::new(&next).unwrap())
         .unwrap();
     let _proof = proof
-        .check_live(&next, owner(), &mut o, &mut g, sample(t, 9))
+        .check_live(&next, owner(), &mut g, sample(t, 9))
         .unwrap();
     g.authorize(
         generation,
@@ -1253,7 +1142,7 @@ async fn takeover_adopts_then_requires_new_inventory_and_authenticated_round() {
         r.intents.push(retained_stop(r, id(40)));
     })
     .await;
-    let (proof, _) = fresh_confirmed(&root, &key, &s, &mut g, t).await;
+    let proof = fresh_confirmed(&root, &key, &mut g, t).await;
     let (c, p) = claim_stop(&root, owner(), id(40), proof, id(80), 100, id(72))
         .unwrap()
         .into_parts();
@@ -1333,7 +1222,7 @@ async fn takeover_adopts_then_requires_new_inventory_and_authenticated_round() {
         ),
         Err(StorageError::Conflict)
     ));
-    let (proof, mut o) = fresh_confirmed(&adopted, &key, &s, &mut guard, t).await;
+    let proof = fresh_confirmed(&adopted, &key, &mut guard, t).await;
     let (c, p) = retry_stop(
         &adopted,
         held,
@@ -1364,7 +1253,7 @@ async fn takeover_adopts_then_requires_new_inventory_and_authenticated_round() {
         .observe(&OwnershipObservation::new(&next).unwrap())
         .unwrap();
     let _proof = proof
-        .check_live(&next, held, &mut o, &mut guard, proof_sample(&next, t, 9))
+        .check_live(&next, held, &mut guard, proof_sample(&next, t, 9))
         .unwrap();
     guard
         .authorize(
@@ -1395,7 +1284,7 @@ async fn stop_checked_failure_arithmetic_and_retry_backoffs_limits_preserve_base
         assert_eq!(root, saved);
     }
     for mode in 0..7 {
-        let (root, proof, _, _, _, _) = retained_fixture(|r| {
+        let (root, proof, _, _, _) = retained_fixture(|r| {
             let i = &mut r.intents[1];
             i.state = IntentState::Reconciling;
             i.attempts = 1;

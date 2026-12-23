@@ -146,18 +146,13 @@ fn small_observations_and_remote_errors_keep_their_meaning() {
         ("readiness", "challenge", ",\"initialized\":true"),
         ("dependency_open", "permit_id", ""),
         ("dependency_close", "permit_id", ",\"closed\":false"),
-        (
-            "drain",
-            "drain_id",
-            ",\"barrier\":true,\"idle\":false,\"heartbeat_sequence\":1",
-        ),
+        ("drain", "drain_id", ",\"barrier\":true,\"idle\":false"),
     ] {
         if scope == "drain" {
             f.root.nodes[0].state = NodeState::Draining;
             f.root.nodes[0].drain = Some(crate::cluster::member::Drain {
                 id: id(11),
                 requested_at_ms: 0,
-                ack_seq: None,
                 confirmed_idle: false,
             });
             f.root = roundtrip(&f.root);
@@ -198,7 +193,6 @@ fn small_observations_and_remote_errors_keep_their_meaning() {
             (ReplyBody::Drain(v), PendingReplyChecks::Drain { drain_id }) => {
                 assert!(!v.idle());
                 assert!(v.barrier());
-                assert_eq!(v.heartbeat_sequence(), 1);
                 assert_eq!(v.drain_id(), drain_id);
             }
             _ => panic!("body and pending kind"),

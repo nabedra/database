@@ -30,7 +30,7 @@ impl Fixture {
             .unwrap()
             .fingerprint()
             .unwrap();
-        let value = json!({"version":1,"cluster_id":id(1),"name":"Synthetic","config":{"generation":2,"worker_semantic_fingerprint":"d".repeat(64),"storage_fingerprint":"a".repeat(64),"auth_fingerprint":"b".repeat(64),"template_fingerprint":fingerprint,"lifecycle_fingerprint":"c".repeat(64),"adapter_contract":null},"provisioning":"external","template":template,"timing":Timing::default(),"revision":1,"change_id":id(20),"policy":{"revision":1,"mode":"fixed","desired":1,"min_nodes":1,"max_nodes":1},"controller":{"owner_id":null,"epoch":0,"lease_state":"released","lease_until_ms":null},"scheduler":{"cooldown_until_ms":0,"backoff_until_ms":0,"failures":0,"low_since_ms":null},"admin_seq":0,"admin_head":null,"nodes":[{"node_id":id(3),"launch_id":null,"resource_id":format!("external:{}",id(3)),"ownership":"external","state":"ready","incarnation":id(4),"retired_incarnations":[],"endpoint":"http://worker/","operation_slots":4,"partition_slots":4,"queue_size":64,"registration":"verified","session":{"id":id(5),"verifier":hex(&worker_verifier(id(1),id(3),id(4),id(5),&key.public_key()))},"drain":null}],"intents":[]});
+        let value = json!({"version":2,"cluster_id":id(1),"name":"Synthetic","config":{"generation":2,"worker_semantic_fingerprint":"d".repeat(64),"storage_fingerprint":"a".repeat(64),"auth_fingerprint":"b".repeat(64),"template_fingerprint":fingerprint,"lifecycle_fingerprint":"c".repeat(64),"adapter_contract":null},"provisioning":"external","template":template,"timing":Timing::default(),"revision":1,"change_id":id(20),"policy":{"revision":1,"mode":"fixed","desired":1,"min_nodes":1,"max_nodes":1},"controller":{"owner_id":null,"epoch":0,"lease_state":"released","lease_until_ms":null},"scheduler":{"cooldown_until_ms":0,"backoff_until_ms":0,"failures":0,"low_since_ms":null},"admin_seq":0,"admin_head":null,"nodes":[{"node_id":id(3),"launch_id":null,"resource_id":format!("external:{}",id(3)),"ownership":"external","state":"ready","incarnation":id(4),"retired_incarnations":[],"endpoint":"http://worker/","operation_slots":4,"partition_slots":4,"queue_size":64,"registration":"verified","session":{"id":id(5),"verifier":hex(&worker_verifier(id(1),id(3),id(4),id(5),&key.public_key()))},"drain":null}],"intents":[]});
         let root = Control::decode(&serde_json::to_vec(&value).unwrap()).unwrap();
         Self {
             key,
@@ -218,7 +218,6 @@ fn drain_cross_claim_failure_does_not_spend_sequence() {
     f.root.nodes[0].drain = Some(crate::cluster::member::Drain {
         id: id(11),
         requested_at_ms: 0,
-        ack_seq: None,
         confirmed_idle: false,
     });
     f.root = roundtrip(&f.root);
@@ -284,7 +283,7 @@ fn owned_transfer_preserves_each_closed_body_and_association() {
     ] {
         if scope=="drain" {
             f.root.nodes[0].state=NodeState::Draining;
-            f.root.nodes[0].drain=Some(crate::cluster::member::Drain {id:id(11),requested_at_ms:0,ack_seq:None,confirmed_idle:false});
+            f.root.nodes[0].drain=Some(crate::cluster::member::Drain {id:id(11),requested_at_ms:0,confirmed_idle:false});
             f.root=roundtrip(&f.root);
         }
         let signed=f.signed(scope,&body);

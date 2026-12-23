@@ -1798,30 +1798,6 @@ impl Api {
 mod queue_response_tests {
     use super::*;
     use nabedra_rt::ids;
-    #[test]
-    fn u02_q05_follower_api_attaches_only_to_live_matching_authority() {
-        let mut controller = Controller {
-            owner_id: Some(ids::uuid_v4()),
-            epoch: 3,
-            lease_state: LeaseState::Held,
-            lease_until_ms: Some(2000),
-        };
-        let fence = crate::storage::CatalogFence {
-            run_id: ids::uuid_v4(),
-            scheduler_term: 7,
-        };
-        assert!(follower_ready(&controller, 7, Some(fence), 1000, false));
-        assert!(!follower_ready(&controller, 7, Some(fence), 1000, true));
-        assert!(!follower_ready(&controller, 8, Some(fence), 1000, false));
-        assert!(!follower_ready(&controller, 7, None, 1000, false));
-        assert!(!follower_ready(&controller, 0, Some(fence), 1000, false));
-        assert!(!follower_ready(&controller, 7, Some(fence), 2000, false));
-        controller.lease_state = LeaseState::Released;
-        assert!(!follower_ready(&controller, 7, Some(fence), 1000, false));
-        controller.lease_state = LeaseState::Held;
-        controller.owner_id = None;
-        assert!(!follower_ready(&controller, 7, Some(fence), 1000, false));
-    }
     fn with_endpoint(endpoint: &str) -> Control {
         let mut root = crate::node::queue_runtime::fixture_root(2);
         for node in &mut root.nodes {
@@ -1873,46 +1849,16 @@ mod queue_response_tests {
     }
     #[test]
     fn a_cluster_that_wants_workers_is_not_ready_without_a_coordinator() {
-        let process = ids::uuid_v4();
         let mut root = crate::node::queue_runtime::fixture_root(0);
-        root.controller.owner_id = Some(process);
         // The README path: fixed policy with one local worker, none joined yet.
         root.policy.desired = 1;
         root.policy.min_nodes = 1;
         root.policy.max_nodes = 1;
-        assert!(!administration_only_ready(&root, process));
-        // An administration-only cluster is ready in its controller only.
+        assert!(!administration_only_ready(&root));
         root.policy.desired = 0;
         root.policy.min_nodes = 0;
         root.policy.max_nodes = 0;
-        assert!(administration_only_ready(&root, process));
-        assert!(!administration_only_ready(&root, ids::uuid_v4()));
-    }
-    #[test]
-    fn readiness_requires_live_authority_fenced_catalog_and_coordinator() {
-        let mut root = crate::node::queue_runtime::fixture_root(2);
-        root.controller = Controller {
-            owner_id: Some(ids::uuid_v4()),
-            epoch: 1,
-            lease_state: LeaseState::Held,
-            lease_until_ms: Some(2000),
-        };
-        let fence = Some(crate::storage::CatalogFence {
-            run_id: ids::uuid_v4(),
-            scheduler_term: 1,
-        });
-        assert!(serving(&root, fence, 1000));
-        assert!(!serving(&root, fence, 2000));
-        assert!(!serving(&root, None, 1000));
-        let mut stale = fence;
-        stale.as_mut().unwrap().scheduler_term = 2;
-        assert!(!serving(&root, stale, 1000));
-        let mut lost = root.clone();
-        lost.nodes[0].state = NodeState::Lost;
-        assert!(!serving(&lost, fence, 1000));
-        let mut empty = crate::node::queue_runtime::fixture_root(0);
-        empty.controller = root.controller.clone();
-        assert!(serving(&empty, fence, 1000));
+        assert!(administration_only_ready(&root));
     }
     #[test]
     fn r01_r03_joiner_without_scheduler_is_not_published_ready() {
@@ -2061,34 +2007,39 @@ mod queue_response_tests {
             &attached.local().prepared.auth.admin_token,
         )
         .unwrap();
+        let signer = Arc::new(signer);
+        let client = HttpClient::new(None).unwrap();
+        let others = others::Machines::new(
+            None,
+            client.clone(),
+            signer.clone(),
+            storage.clone(),
+            pool.clone(),
+        );
+        let lead = Lead::new(
+            storage.clone(),
+            Some(pool.clone()),
+            others,
+            process,
+            None,
+            Start::default(),
+        );
         let api = Arc::new(Api {
             bridge: None,
             attached,
             storage,
             pool,
-            client: HttpClient::new(None).unwrap(),
-            signer: Arc::new(signer),
-            process,
-            guard: Mutex::new(OwnershipGuard::new(process)),
-            changes: tokio::sync::Mutex::new(()),
-            catalog_recovery: tokio::sync::Mutex::new(()),
-            recovery_progress: Mutex::new(RecoveryProgress::default()),
-            observations: Arc::new(Mutex::new(Observations::new(process, time::now()))),
-            status_observations: Mutex::new(Observations::new(process, time::now())),
+            client,
+            signer,
+            lead,
             data: Executor::new(1, 0).unwrap(),
             controls: Executor::new(1, 0).unwrap(),
             submissions: Executor::new(1, 0).unwrap(),
             queue_exchanges: QueueExchanges::new(),
             stream_frontend: crate::api::stream::Frontend::new().unwrap(),
             accepting: AtomicBool::new(true),
-            cold_start: AtomicBool::new(false),
-            cold_fence: Mutex::new(None),
-            after: None,
             seat: None,
-            authority_epoch: AtomicU64::new(0),
-            new_run: AtomicBool::new(false),
-            member_lost: AtomicBool::new(false),
-            lease_ends: AtomicU64::new(0),
+            asked: Mutex::new(time::now()),
             readiness: Mutex::new(None),
         });
         let request = |body: Body, length: usize| {

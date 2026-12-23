@@ -5,7 +5,6 @@ use crate::cluster::{
     state::*,
 };
 use crate::node::auth::verify_enrollment;
-use nabedra_rt::time;
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde_json::{Value, json};
 fn id(n: u128) -> Uuid {
@@ -73,7 +72,7 @@ fn root(external: bool) -> Control {
         .unwrap()
         .fingerprint()
         .unwrap();
-    let mut v = json!({"version":1,"cluster_id":id(1),"name":"Fleet","config":{"generation":2,"worker_semantic_fingerprint":"d".repeat(64),"storage_fingerprint":"a".repeat(64),"auth_fingerprint":"b".repeat(64),"template_fingerprint":hash,"lifecycle_fingerprint":"c".repeat(64),"adapter_contract":"meshdb.callbacks.v1"},"provisioning":"managed","template":template,"timing":Timing::default(),"revision":33,"change_id":id(2),"policy":{"revision":9,"mode":"fixed","desired":0,"min_nodes":0,"max_nodes":0},"controller":{"owner_id":id(90),"epoch":7,"lease_state":"held","lease_until_ms":1},"scheduler":{"cooldown_until_ms":81,"backoff_until_ms":82,"failures":3,"low_since_ms":80},"admin_seq":8,"admin_head":id(88),"nodes":[],"intents":[]});
+    let mut v = json!({"version":2,"cluster_id":id(1),"name":"Fleet","config":{"generation":2,"worker_semantic_fingerprint":"d".repeat(64),"storage_fingerprint":"a".repeat(64),"auth_fingerprint":"b".repeat(64),"template_fingerprint":hash,"lifecycle_fingerprint":"c".repeat(64),"adapter_contract":"meshdb.callbacks.v1"},"provisioning":"managed","template":template,"timing":Timing::default(),"revision":33,"change_id":id(2),"policy":{"revision":9,"mode":"fixed","desired":0,"min_nodes":0,"max_nodes":0},"controller":{"owner_id":id(90),"epoch":7,"lease_state":"held","lease_until_ms":1},"scheduler":{"cooldown_until_ms":81,"backoff_until_ms":82,"failures":3,"low_since_ms":80},"admin_seq":8,"admin_head":id(88),"nodes":[],"intents":[]});
     if external {
         v["provisioning"] = json!("external");
         v["config"]["adapter_contract"] = Value::Null;
@@ -163,7 +162,6 @@ fn drain(c: &mut Control) {
     c.nodes[0].drain = Some(Drain {
         id: id(77),
         requested_at_ms: 0,
-        ack_seq: None,
         confirmed_idle: false,
     });
     c.validate().unwrap();
@@ -176,21 +174,6 @@ fn readiness(c: &Control) -> ReadinessInput {
         challenge: id(99),
         verified_challenge: id(99),
         initialized: true,
-    }
-}
-fn expiry(c: &Control) -> ExpiryInput {
-    let t = time::now();
-    ExpiryInput {
-        cluster_id: c.cluster_id,
-        member: c.nodes[0].clone(),
-        observation: OwnershipObservation::new(c).unwrap(),
-        generation: 1,
-        controller_boot: owner().process_id,
-        grace_anchor: t,
-        last_sequence: Some(8),
-        last_advance: Some(t),
-        sampled_at: t + std::time::Duration::from_millis(c.timing.expiry_ms),
-        advised: false,
     }
 }
 #[test]
@@ -457,7 +440,7 @@ fn readiness_binds_initialized_challenge_resource_and_complete_root() {
     }
 }
 #[test]
-fn expiry_is_phase_safe_and_checks_monotonic_assertions() {
+fn loss_is_of_the_exact_member_under_the_lease_of_the_owner() {
     let mut c = registered();
     for phase in [NodeState::Starting, NodeState::Ready] {
         if phase == NodeState::Ready {
@@ -466,44 +449,23 @@ fn expiry_is_phase_safe_and_checks_monotonic_assertions() {
         }
         c.nodes[0].state = phase;
         c.validate().unwrap();
-        let e = expiry(&c);
-        let out = loss_candidate(&c, owner(), &e, id(11)).unwrap().result;
-        let mut expected = c.nodes[0].clone();
+        let member = c.nodes[0].clone();
+        let out = loss_candidate(&c, owner(), &member, id(11)).unwrap().result;
+        let mut expected = member.clone();
         expected.state = NodeState::Lost;
         assert_eq!(out.nodes[0], expected);
         preservation(&c, &out);
-        let mut missing = expiry(&c);
-        missing.last_sequence = None;
-        missing.last_advance = None;
-        assert!(loss_candidate(&c, owner(), &missing, id(11)).is_ok());
-        for k in 0..11 {
-            let mut e = expiry(&c);
-            match k {
-                0 => e.sampled_at = e.grace_anchor,
-                1 => e.last_sequence = Some(0),
-                2 => e.generation = 0,
-                3 => e.last_advance = Some(e.sampled_at),
-                4 => e.last_sequence = None,
-                5 => e.member.session.as_mut().unwrap().id = id(99),
-                6 => e.grace_anchor = e.sampled_at + std::time::Duration::from_secs(1),
-                7 => e.controller_boot = id(200),
-                8 => e.member.queue_size += 1,
-                9 => e.cluster_id = id(200),
-                _ => {
-                    let mut other = c.clone();
-                    other.scheduler.failures += 1;
-                    e.observation = OwnershipObservation::new(&other).unwrap();
-                }
-            }
-            assert!(loss_candidate(&c, owner(), &e, id(11)).is_err());
-        }
+        let mut other = member.clone();
+        other.session.as_mut().unwrap().id = id(99);
+        assert!(loss_candidate(&c, owner(), &other, id(11)).is_err());
+        let earlier = Owner {
+            epoch: owner().epoch + 1,
+            ..owner()
+        };
+        assert!(loss_candidate(&c, earlier, &member, id(11)).is_err());
     }
     drain(&mut c);
-    let before = c.encode().unwrap();
-    assert!(loss_candidate(&c, owner(), &expiry(&c), id(11)).is_err());
-    assert_eq!(before, c.encode().unwrap());
-    let c = managed();
-    assert!(loss_candidate(&c, owner(), &expiry(&c), id(11)).is_err());
+    assert!(loss_candidate(&c, owner(), &c.nodes[0], id(11)).is_err());
 }
 #[test]
 fn owner_proposal_and_revision_exhaustion() {
@@ -609,10 +571,8 @@ fn consumed_parts_diagnostics_and_retained_stop_evidence() {
     stop.template_fingerprint = None;
     c.intents.push(stop);
     c.validate().unwrap();
-    let evidence = expiry(&c);
-    let candidate = loss_candidate(&c, owner(), &evidence, id(11)).unwrap();
+    let candidate = loss_candidate(&c, owner(), &c.nodes[0], id(11)).unwrap();
     assert_eq!(format!("{candidate:?}"), "MembershipCandidate");
-    assert_eq!(format!("{evidence:?}"), "ExpiryInput");
     assert_eq!(format!("{:?}", readiness(&c)), "ReadinessInput");
     let (base, expected_owner, result) = candidate.into_parts();
     assert!(base == OwnershipObservation::new(&c).unwrap());

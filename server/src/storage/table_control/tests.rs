@@ -52,6 +52,7 @@ async fn warm_replayed_read_does_not_release_the_original_pin_during_drop() {
         Some(QueueCapture::Reader {
             table,
             pin,
+            ends_at: captured.expires_at().unwrap(),
             index: captured.snapshot().index.clone(),
         }),
         next,
@@ -122,7 +123,7 @@ async fn retired_stream_pin_cutoff_fences_missing_activity_and_spares_query() {
         .pin_table_stream(table, fence(1), stream, expiry)
         .await
         .unwrap();
-    assert_eq!(admitted.hard_expires_at(), Some(expiry));
+    assert_eq!(admitted.expires_at(), Some(expiry));
     assert_eq!(
         store
             .pin_table_stream(table, fence(1), stream, expiry + 1)
@@ -183,7 +184,7 @@ async fn retired_stream_pin_cutoff_fences_missing_activity_and_spares_query() {
             .load_reader_pin(table, query)
             .await
             .unwrap()
-            .hard_expires_at(),
+            .expires_at(),
         None
     );
     assert_eq!(store.read(&data, 1).await.unwrap().bytes, vec![1]);
@@ -2018,7 +2019,7 @@ async fn long_namespace_marks_continue_alongside_ddl_and_table_sweeps() {
     assert!(
         nabedra_rt::time::timeout(
             old_timeout,
-            sweep_page(&slow, None, fence(1), &mut metadata, false)
+            sweep_page(&slow, None, fence(1), &mut metadata)
         )
         .await
         .is_err()
@@ -2027,36 +2028,33 @@ async fn long_namespace_marks_continue_alongside_ddl_and_table_sweeps() {
     assert!(backend.object(&key(captured_page(&captured))).is_some());
 
     let started = nabedra_rt::time::now();
-    let (mark, ()) = tokio::join!(
-        sweep_page(&slow, None, fence(1), &mut metadata, false),
-        async {
-            for i in 0..3u128 {
-                nabedra_rt::time::sleep(Duration::from_secs(1)).await;
-                let table = id(100 + i);
-                reserve(&store, fence(1), table, "another", 300 + i).await;
-                let head = store
-                    .finish_table_create(fence(1), table, "another")
-                    .await
-                    .unwrap();
-                let shard = ObjectKey::partition(table, id(10_000 + i), 0);
-                store
-                    .put(&shard, vec![1], WriteCondition::Create)
-                    .await
-                    .unwrap();
-                drop_table_with_request(&store, head, 400 + i).await;
-                sweep_page(&slow, None, fence(1), &mut tables, false)
-                    .await
-                    .unwrap();
-                assert!(backend.object(&key(shard)).is_none());
-                let live = store.load_table_namespace().await.unwrap();
-                let page = store
-                    .namespace_membership_page(&live, Some(pins[i as usize]), 1)
-                    .await
-                    .unwrap();
-                assert_eq!(page.entries, vec![("z".to_owned(), id(11))]);
-            }
-        },
-    );
+    let (mark, ()) = tokio::join!(sweep_page(&slow, None, fence(1), &mut metadata), async {
+        for i in 0..3u128 {
+            nabedra_rt::time::sleep(Duration::from_secs(1)).await;
+            let table = id(100 + i);
+            reserve(&store, fence(1), table, "another", 300 + i).await;
+            let head = store
+                .finish_table_create(fence(1), table, "another")
+                .await
+                .unwrap();
+            let shard = ObjectKey::partition(table, id(10_000 + i), 0);
+            store
+                .put(&shard, vec![1], WriteCondition::Create)
+                .await
+                .unwrap();
+            drop_table_with_request(&store, head, 400 + i).await;
+            sweep_page(&slow, None, fence(1), &mut tables)
+                .await
+                .unwrap();
+            assert!(backend.object(&key(shard)).is_none());
+            let live = store.load_table_namespace().await.unwrap();
+            let page = store
+                .namespace_membership_page(&live, Some(pins[i as usize]), 1)
+                .await
+                .unwrap();
+            assert_eq!(page.entries, vec![("z".to_owned(), id(11))]);
+        }
+    },);
     mark.unwrap();
     assert!(nabedra_rt::time::now() - started > old_timeout);
     assert!(obsolete.iter().any(|key| backend.object(key).is_none()));

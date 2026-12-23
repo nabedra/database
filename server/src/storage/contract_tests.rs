@@ -150,8 +150,8 @@ async fn read<T: ObjectStore>(s: &T, key: &str) -> Result<(Vec<u8>, String), Sto
         .map_err(|_| StorageError::Unavailable)?;
     Ok((bytes, d.etag))
 }
-fn heartbeat(ns: &str) -> String {
-    format!("{ns}cluster/heartbeats/{}.json", nabedra_rt::ids::uuid_v4())
+fn record(ns: &str) -> String {
+    format!("{ns}control-decisions/{}.json", nabedra_rt::ids::uuid_v4())
 }
 fn decision(ns: &str) -> String {
     format!("{ns}decisions/{}.json", nabedra_rt::ids::uuid_v4())
@@ -171,7 +171,7 @@ fn definite_refusal(r: &Result<String, StorageError>) -> bool {
 /// object holds the winner's bytes with the winner's version.
 async fn create_race<T: Target>(s: T, ns: String) -> CaseResult {
     const N: usize = 8;
-    let key = heartbeat(&ns);
+    let key = record(&ns);
     let barrier = Arc::new(tokio::sync::Barrier::new(N));
     let mut tasks = Vec::new();
     for i in 0..N {
@@ -211,7 +211,7 @@ async fn create_race<T: Target>(s: T, ns: String) -> CaseResult {
 /// GET returns the latest acknowledged write and its version. Distinct
 /// contents produce distinct versions and a stale `If-Match` changes nothing.
 async fn versions_and_stale_match<T: Target>(s: T, ns: String) -> CaseResult {
-    let key = heartbeat(&ns);
+    let key = record(&ns);
     let mut current_bytes = b"revision-0".to_vec();
     let first = s
         .put(&key, current_bytes.clone(), WriteCondition::Create)
@@ -250,7 +250,7 @@ async fn versions_and_stale_match<T: Target>(s: T, ns: String) -> CaseResult {
 
 /// `If-Match` against a key that never existed fails definitely and creates nothing.
 async fn match_missing<T: Target>(s: T, ns: String) -> CaseResult {
-    let key = heartbeat(&ns);
+    let key = record(&ns);
     let r = s
         .put(&key, b"x".to_vec(), WriteCondition::Match("\"g999999999\""))
         .await;
@@ -266,7 +266,7 @@ async fn match_missing<T: Target>(s: T, ns: String) -> CaseResult {
 
 /// After a delete, `If-Match` with the deleted version fails and recreates nothing.
 async fn match_after_delete<T: Target>(s: T, ns: String) -> CaseResult {
-    let key = heartbeat(&ns);
+    let key = record(&ns);
     let etag = s
         .put(&key, b"x".to_vec(), WriteCondition::Create)
         .await
@@ -292,7 +292,7 @@ async fn match_after_delete<T: Target>(s: T, ns: String) -> CaseResult {
 /// and the key stays absent after all contenders finish.
 async fn delete_race<T: Target>(s: T, ns: String) -> CaseResult {
     const N: usize = 4;
-    let key = heartbeat(&ns);
+    let key = record(&ns);
     let etag = s
         .put(&key, b"base".to_vec(), WriteCondition::Create)
         .await
@@ -404,7 +404,7 @@ async fn injected_faults<T: Target>(s: T, ns: String) -> CaseResult {
         ),
     ];
     for (fault, expected, applied) in cases {
-        let key = heartbeat(&ns);
+        let key = record(&ns);
         if !s.inject(&key, fault) {
             return Ok(Verdict::NotRun("faults-not-injectable"));
         }
@@ -430,7 +430,7 @@ async fn injected_faults<T: Target>(s: T, ns: String) -> CaseResult {
         ("get-status=503", StorageError::Unavailable),
         ("get-status=404", StorageError::NotFound),
     ] {
-        let key = heartbeat(&ns);
+        let key = record(&ns);
         s.put(&key, b"x".to_vec(), WriteCondition::Create)
             .await
             .map_err(|e| format!("create: {e:?}"))?;
@@ -444,7 +444,7 @@ async fn injected_faults<T: Target>(s: T, ns: String) -> CaseResult {
         })?;
     }
     // A late PUT: the caller sees Ambiguous now, the write applies later.
-    let key = heartbeat(&ns);
+    let key = record(&ns);
     s.inject(&key, "delay-apply=300");
     let r = s.put(&key, b"late".to_vec(), WriteCondition::Create).await;
     ensure(matches!(r, Err(StorageError::Ambiguous)), || {

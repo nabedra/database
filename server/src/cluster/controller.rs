@@ -581,7 +581,7 @@ mod tests {
             .unwrap()
             .fingerprint()
             .unwrap();
-        json!({"version":1,"cluster_id":id(1),"name":"Fleet_1","config":{"generation":2,"worker_semantic_fingerprint":"d".repeat(64),"storage_fingerprint":"a".repeat(64),"auth_fingerprint":"b".repeat(64),"template_fingerprint":hash,"lifecycle_fingerprint":"c".repeat(64),"adapter_contract":"meshdb.callbacks.v1"},"provisioning":"managed","template":template,"timing":Timing::default(),"revision":1,"change_id":id(2),"policy":{"revision":1,"mode":"fixed","desired":0,"min_nodes":0,"max_nodes":0},"controller":{"owner_id":null,"epoch":0,"lease_state":"released","lease_until_ms":null},"scheduler":{"cooldown_until_ms":0,"backoff_until_ms":0,"failures":0,"low_since_ms":null},"admin_seq":0,"admin_head":null,"nodes":[],"intents":[]})
+        json!({"version":2,"cluster_id":id(1),"name":"Fleet_1","config":{"generation":2,"worker_semantic_fingerprint":"d".repeat(64),"storage_fingerprint":"a".repeat(64),"auth_fingerprint":"b".repeat(64),"template_fingerprint":hash,"lifecycle_fingerprint":"c".repeat(64),"adapter_contract":"meshdb.callbacks.v1"},"provisioning":"managed","template":template,"timing":Timing::default(),"revision":1,"change_id":id(2),"policy":{"revision":1,"mode":"fixed","desired":0,"min_nodes":0,"max_nodes":0},"controller":{"owner_id":null,"epoch":0,"lease_state":"released","lease_until_ms":null},"scheduler":{"cooldown_until_ms":0,"backoff_until_ms":0,"failures":0,"low_since_ms":null},"admin_seq":0,"admin_head":null,"nodes":[],"intents":[]})
     }
     fn decode(v: &Value) -> Result<Control, ControlError> {
         Control::decode(&serde_json::to_vec(v).unwrap())
@@ -623,6 +623,8 @@ mod tests {
             epoch: 9,
             lease_state: LeaseState::Held,
             lease_until_ms: Some(20000),
+            machine: None,
+            cleaned_ms: None,
         };
         c
     }
@@ -646,6 +648,8 @@ mod tests {
             c.controller,
             Controller {
                 owner_id: Some(id(3)),
+                machine: None,
+                cleaned_ms: None,
                 epoch: 8,
                 lease_state: LeaseState::Held,
                 lease_until_ms: Some(100 + released.timing.lease_ms)
@@ -706,6 +710,8 @@ mod tests {
             released.controller,
             Controller {
                 owner_id: None,
+                machine: None,
+                cleaned_ms: None,
                 epoch: 9,
                 lease_state: LeaseState::Released,
                 lease_until_ms: None
