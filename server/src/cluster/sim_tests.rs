@@ -109,11 +109,14 @@ fn budget() -> HistoryBudget {
     HistoryBudget::new(4096, 64 << 20, time::now() + secs(30)).unwrap()
 }
 
+type Requests = Arc<Mutex<BTreeMap<String, u64>>>;
+
 /// The bucket as one machine reaches it: every request takes a while, before and after it is done.
 #[derive(Clone)]
 struct Bucket {
     store: SimObjectStore,
-    requests: Arc<AtomicU64>,
+    /// How often it asked for what.
+    requests: Requests,
     /// The harness itself looks at once and is not counted.
     slow: bool,
 }
@@ -123,8 +126,12 @@ impl Bucket {
             time::sleep(ms(2 + ids::random_u64() % 25)).await;
         }
     }
-    async fn ask<T>(&self, request: impl Future<Output = T>) -> T {
-        self.requests.fetch_add(1, Ordering::Relaxed);
+    fn count(&self, what: &str) {
+        let mut requests = self.requests.lock().unwrap();
+        *requests.entry(what.to_owned()).or_default() += 1;
+    }
+    async fn ask<T>(&self, what: &str, request: impl Future<Output = T>) -> T {
+        self.count(what);
         self.way().await;
         let answer = request.await;
         self.way().await;
@@ -133,7 +140,7 @@ impl Bucket {
 }
 impl ObjectStore for Bucket {
     async fn get(&self, key: &str) -> std::result::Result<Download, StorageError> {
-        self.ask(self.store.get(key)).await
+        self.ask(key, self.store.get(key)).await
     }
     async fn put(
         &self,
@@ -141,7 +148,7 @@ impl ObjectStore for Bucket {
         bytes: Vec<u8>,
         condition: WriteCondition<'_>,
     ) -> std::result::Result<String, StorageError> {
-        self.ask(self.store.put(key, bytes, condition)).await
+        self.ask(key, self.store.put(key, bytes, condition)).await
     }
     async fn list_keys(
         &self,
@@ -149,7 +156,8 @@ impl ObjectStore for Bucket {
         after: Option<&str>,
         limit: usize,
     ) -> std::result::Result<crate::storage::KeyPage, StorageError> {
-        self.ask(self.store.list_keys(prefix, after, limit)).await
+        self.ask(prefix, self.store.list_keys(prefix, after, limit))
+            .await
     }
     async fn list_versions(
         &self,
@@ -157,7 +165,7 @@ impl ObjectStore for Bucket {
         cursor: Option<&crate::storage::VersionCursor>,
         limit: usize,
     ) -> std::result::Result<crate::storage::VersionPage, StorageError> {
-        self.ask(self.store.list_versions(prefix, cursor, limit))
+        self.ask(prefix, self.store.list_versions(prefix, cursor, limit))
             .await
     }
     async fn delete_version(
@@ -165,7 +173,7 @@ impl ObjectStore for Bucket {
         key: &str,
         version: &str,
     ) -> std::result::Result<(), StorageError> {
-        self.ask(self.store.delete_version(key, version)).await
+        self.ask(key, self.store.delete_version(key, version)).await
     }
 }
 
@@ -483,7 +491,7 @@ struct Machine {
     n: usize,
     cluster: Arc<Cluster>,
     storage: Arc<Storage<Bucket>>,
-    requests: Arc<AtomicU64>,
+    requests: Requests,
     lead: Lead<Bucket, Arc<View>>,
     view: Arc<View>,
     inbox: mpsc::Sender<Message>,
@@ -493,7 +501,7 @@ struct Machine {
 
 impl Machine {
     fn start(cluster: &Arc<Cluster>, n: usize) -> Arc<Self> {
-        let requests: Arc<AtomicU64> = Arc::default();
+        let requests = Requests::default();
         let bucket = Bucket {
             store: cluster.store.clone(),
             requests: requests.clone(),
@@ -687,8 +695,8 @@ impl Machine {
             let me = ids::uuid_v4();
             *self.incarnation.lock().unwrap() = Some(me);
             let mut news = self.view.news.subscribe();
-            while self.enroll(me).await.is_err() {
-                time::sleep(ms(500)).await;
+            while !self.finds_a_place(me).await {
+                time::sleep(ms(100)).await;
             }
             'counted_on: loop {
                 let looks = tokio::select! {
@@ -710,13 +718,34 @@ impl Machine {
             }
         }
     }
-    async fn enroll(&self, me: Uuid) -> Result<()> {
+    /// Asks one API after another, because only the one that leads lets a worker in.
+    async fn finds_a_place(&self, me: Uuid) -> bool {
+        let who = self.n;
+        // First its own, then the others from any of them on.
+        let first = ids::random_u64() as usize % self.cluster.count;
+        let others = (0..self.cluster.count).map(|n| (first + n) % self.cluster.count);
+        for to in [who].into_iter().chain(others) {
+            if to != who && self.lead.others.looks_dead(id(to)) {
+                continue;
+            }
+            let asked = self
+                .cluster
+                .call(who, to, secs(10), move |machine| async move {
+                    machine.enroll(who, me).await
+                });
+            if let Some(Ok(())) = asked.await {
+                return true;
+            }
+        }
+        false
+    }
+    async fn enroll(&self, who: usize, me: Uuid) -> Result<()> {
         let _work = self.lead.work.read().await;
         self.lead.ownership().await?;
         let _serial = self.lead.changes.lock().await;
         let loaded = self.lead.load().await?;
         let owner = self.lead.owner()?;
-        let proof = verify_enrollment(&enrollment(self.n, me)).expect("a good enrollment");
+        let proof = verify_enrollment(&enrollment(who, me)).expect("a good enrollment");
         match registration_plan(loaded.root(), owner, &proof, ids::uuid_v4()) {
             Ok(RegistrationPlan::Existing(_)) => Ok(()),
             Ok(RegistrationPlan::Change(candidate)) => {
@@ -724,7 +753,7 @@ impl Machine {
             }
             Err(_) => {
                 // The place is taken by the process before this one, which may be over.
-                self.view.doubtful.lock().unwrap().insert(id(self.n));
+                self.view.doubtful.lock().unwrap().insert(id(who));
                 Err(unavailable())
             }
         }
@@ -817,10 +846,11 @@ impl Machine {
                     truth.pins.insert(pin, (table, BTreeSet::new()));
                 };
                 pins(&mut self.cluster.truth.lock().unwrap());
-                let query = self.query(root, fence, table, pin, pace);
+                let end = AtomicU64::new(ends_at);
+                let query = self.query(root, fence, (table, pin, &end), pace);
                 let answer = tokio::select! {
                     answer = query => answer,
-                    () = self.keep(table, pin, ends_at) => unreachable!(),
+                    () = self.keep(table, pin, &end) => unreachable!(),
                 };
                 self.cluster.truth.lock().unwrap().pins.remove(&pin);
                 release_settled_capture(&self.storage, Some(capture), fence).await;
@@ -830,13 +860,13 @@ impl Machine {
         }
     }
     /// As the coordinator does it for every read it has accepted.
-    async fn keep(&self, table: Uuid, pin: Uuid, mut end: u64) {
+    async fn keep(&self, table: Uuid, pin: Uuid, end: &AtomicU64) {
         loop {
             time::sleep(secs(5)).await;
-            if end < now_ms() + EXTEND_BELOW_MS
+            if end.load(Ordering::Relaxed) < now_ms() + EXTEND_BELOW_MS
                 && let Ok(next) = self.storage.extend_reader_pin(table, pin).await
             {
-                end = next;
+                end.store(next, Ordering::Relaxed);
             }
         }
     }
@@ -844,8 +874,7 @@ impl Machine {
         &self,
         root: &Control,
         fence: CatalogFence,
-        table: Uuid,
-        pin: Uuid,
+        (table, pin, end): (Uuid, Uuid, &AtomicU64),
         pace: Duration,
     ) -> Result<Answer> {
         let parts = 1 + ids::random_u64() as usize % 3;
@@ -872,6 +901,17 @@ impl Machine {
                     })
                     .await;
                 match read {
+                    Some(Ok(None)) => {
+                        // Clean-up let go of the pin. Before its end nobody may.
+                        if now_ms() < end.load(Ordering::Relaxed) {
+                            let mut truth = self.cluster.truth.lock().unwrap();
+                            truth.missing += 1;
+                            drop(truth);
+                            self.cluster
+                                .problem("(3) a running query lost its pin before the end".into());
+                        }
+                        return Ok(None);
+                    }
                     Some(Ok(rows)) => return Ok(rows),
                     Some(Err(StorageError::PinEnded)) => return Ok(None),
                     // The part goes to another machine, and this one may still be reading.
@@ -892,7 +932,7 @@ impl Machine {
             rows,
         })
     }
-    /// One part of a query, on whichever machine got it.
+    /// One part of a query, on whichever machine got it. Nothing if the pin is not there any more.
     async fn scan(
         self: Arc<Self>,
         table: Uuid,
@@ -902,7 +942,10 @@ impl Machine {
         pace: Duration,
     ) -> std::result::Result<Option<Vec<u64>>, StorageError> {
         let read = async {
-            let pin = self.storage.load_reader_pin(table, pin_id).await?;
+            let pin = match self.storage.load_reader_pin(table, pin_id).await {
+                Err(StorageError::NotFound) => return Ok(None),
+                pin => pin?,
+            };
             if pin.fence().run_id != fence.run_id
                 || pin.fence().scheduler_term > fence.scheduler_term
             {
@@ -1659,11 +1702,11 @@ async fn idle(cluster: &Arc<Cluster>) -> u64 {
     time::sleep(secs(600)).await;
     cluster.net.lock().unwrap().loss = 0;
     time::sleep(secs(30)).await;
-    let count = |cluster: &Cluster| -> Vec<u64> {
+    let count = |cluster: &Cluster| -> Vec<BTreeMap<String, u64>> {
         let running = cluster.running.lock().unwrap();
-        running
-            .values()
-            .map(|machine| machine.requests.load(Ordering::Relaxed))
+        let machines = running.values();
+        machines
+            .map(|machine| machine.requests.lock().unwrap().clone())
             .collect()
     };
     let before = count(cluster);
@@ -1676,16 +1719,20 @@ async fn idle(cluster: &Arc<Cluster>) -> u64 {
             first.key
         ));
     }
-    let busiest = count(cluster)
-        .iter()
-        .zip(&before)
-        .map(|(after, before)| after - before)
-        .max()
-        .unwrap_or(0);
+    let after = count(cluster);
+    let busiest = after.into_iter().zip(before).map(|(mut asked, before)| {
+        for (key, times) in &mut asked {
+            *times -= before.get(key).copied().unwrap_or(0);
+        }
+        asked.retain(|_, times| *times > 0);
+        (asked.values().sum::<u64>(), asked)
+    });
+    let (busiest, asked) = busiest.max().unwrap_or_default();
     let an_hour = busiest * 3_600 / IDLE.as_secs();
     if an_hour > REQUESTS_AN_HOUR {
+        let asked: Vec<_> = asked.iter().take(8).collect();
         cluster.problem(format!(
-            "an idle machine asks the bucket {an_hour} times an hour"
+            "an idle machine asks the bucket {an_hour} times an hour: {asked:?}"
         ));
     }
     an_hour

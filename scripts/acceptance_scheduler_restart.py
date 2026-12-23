@@ -223,13 +223,15 @@ def run(binary):
             # Changed credentials with the same cluster UUID against a complete database.
             write(cluster.root / 'auth-changed', {'data_token': 'x' * 43, 'admin_token': 'y' * 43, 'enrollment_token': 'z' * 43})
             write(cluster.root / 'changed.json', dict(config, auth_file='auth-changed'))
+            # A cluster that has cleaned up and has no work writes nothing, so every write would be of the refused one.
+            wait_for(lambda: cluster.control()['controller']['lease_state'] == 'released', 'somebody still leads', 180)
             before = objects(cluster, 'scheduler/')
             code, _ = refused(cluster, cluster.root / 'changed.json', cold=True)
             assert code == 'incompatible_cluster', code
+            after = objects(cluster, 'scheduler/')
+            assert after == before, {k for k in {*before, *after} if before.get(k) != after.get(k)}
             status, count = cluster.operation('query.count', query)
             assert status == 200 and count['data'] == '1', count
-            assert {k: v for k, v in objects(cluster, 'scheduler/').items() if k in before and not k.endswith('control.json')} == \
-                {k: v for k, v in before.items() if not k.endswith('control.json')}
             evidence.append('S02: the same cluster UUID with changed credentials is refused as incompatible_cluster')
             impostor.shutdown()
             print(json.dumps({'binary_sha256': evidence.binary_sha256, 'passed': evidence, 'provider_evidence': False}, indent=2))

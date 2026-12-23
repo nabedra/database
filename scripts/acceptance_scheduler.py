@@ -628,8 +628,14 @@ def run(binary):
                 assert uncertain['error']['outcome'] == 'unknown', uncertain
             wait_for(lambda: cluster.control()['scheduler']['coordinator_node'] != old,
                      'scheduler was not replaced after unacknowledged submission', 50)
-            status, recovered = request(cluster.api_door.url, 'POST', '/v1/requests',
-                                        cluster.auth['data_token'], unacknowledged_body)
+            def answered():
+                # The next owner says that it isn't ready yet, for as long as it recovers the catalog.
+                answer_of_retry[:] = request(cluster.api_door.url, 'POST', '/v1/requests',
+                                             cluster.auth['data_token'], unacknowledged_body)
+                return answer_of_retry[0] != 503
+            answer_of_retry = []
+            wait_for(answered, 'the next owner never answered', 30)
+            status, recovered = answer_of_retry
             # The mutation was bound to the term of the killed owner, and the takeover ended that term. So the
             # same identity is refused for good, and only a new one runs.
             if status == 202:
