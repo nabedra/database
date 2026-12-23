@@ -36,7 +36,8 @@ from lab import TOKEN, Folder, Server, Store  # noqa: E402
 
 import pyarrow as pa  # noqa: E402
 import pyarrow.parquet as pq  # noqa: E402
-from nabedra import Column, Database, Model, column, count  # noqa: E402
+from nabedra import Column, Database, Model, col, column, count  # noqa: E402
+from nabedra.errors import OverloadedError, StorageError  # noqa: E402
 
 SENTENCES = {
     "1": "A round trip through each ORM, Parquet and Arrow is equal",
@@ -221,6 +222,29 @@ def wire_columns(columns):
     return [["k", "int"], *([name, kind.wire + "?"] for name, kind in columns)]
 
 
+# Refusals that the reference says to send again: "overloaded" wasn't applied, and a read changes nothing.
+RETRIED: dict = {}
+READ_REFUSALS = (OverloadedError, StorageError)
+# Queued request records are kept for 5 minutes, so a writer may have to wait that long for room.
+WRITE_BUDGET_S, READ_BUDGET_S = 900, 120
+
+
+def patient(work, refusals=READ_REFUSALS, budget=READ_BUDGET_S):
+    """`work`, sent again with a growing pause while the server says it can't take it now."""
+    started, pause = time.time(), 0.5
+    while True:
+        try:
+            return work()
+        except refusals as error:
+            key = f"python {type(error).__name__}: {str(error)[:80]}"
+            RETRIED[key] = RETRIED.get(key, 0) + 1
+            if time.time() - started > budget:
+                RETRIED["python gave up: " + key] = RETRIED.get("python gave up: " + key, 0) + 1
+                raise
+            time.sleep(pause)
+            pause = min(pause * 2, 10)
+
+
 def raw(db, operation, payload):
     """One operation as any client may send it: (True, result) or (False, message)."""
     try:
@@ -245,7 +269,8 @@ def insert(table, data, columns, make=None, batch=2000):
     series = [data[name] for name in names]
     for start in range(0, len(data["k"]), batch):
         rows = [dict(zip(names, row)) for row in zip(*(one[start:start + batch] for one in series))]
-        table.insert_many([make(**row) for row in rows] if make else rows)
+        made = [make(**row) for row in rows] if make else rows
+        patient(lambda: table.insert_many(made), (OverloadedError,), WRITE_BUDGET_S)
 
 
 def of_rows(rows, columns) -> dict:
@@ -323,6 +348,8 @@ class World:
         if done.returncode:
             raise RuntimeError(f"node: {done.returncode}: {done.stderr[-2000:]}")
         answers = json.loads(out.read_text())
+        for key, times in answers.pop("retried", {}).items():
+            RETRIED["typescript " + key] = RETRIED.get("typescript " + key, 0) + times
         return [answers[str(at)] for at in range(len(tasks))]
 
     def close(self):
@@ -594,7 +621,10 @@ def sentence_2(w: World) -> None:
             expected = [tuple(V.neutral(aware(value) if kind and has_timestamp(kind) else value, kind) if kind else value
                               for value, kind in zip(row, kinds)) for row in expected]
         try:
-            got = [tuple(vars(row).values()) for row in ours().collect()]
+            # After three queries that never got through, the others are not waited for as long.
+            budget = 5 if sum(n for key, n in RETRIED.items() if key.startswith("python gave up")) >= 3 \
+                else READ_BUDGET_S
+            got = [tuple(vars(row).values()) for row in patient(lambda: ours().collect(), budget=budget)]
         except Exception as error:
             result.see("2", label, False, {"refused": f"{type(error).__name__}: {str(error)[:400]}", "sql": sql[:200]})
             counted[what] = counted.get(what, 0) + 1
@@ -645,7 +675,7 @@ def sentence_2(w: World) -> None:
         sql = (f'SELECT q.k FROM q JOIN dim ON q.k % 200 = dim.k '
                f'WHERE q.k < 20000 AND q.{{c}} {sql_op} dim.{{c}}')
         try:
-            got = {row.k for row in ours().collect()}
+            got = {row.k for row in patient(lambda: ours().collect())}
             by_duck = {row[0] for row in duck.execute(sql.format(c=f'"{name}"')).fetchall()}
             by_spark = {row[0] for row in spark.sql(sql.format(c=f"`{name}`")).collect()}
         except Exception as error:
@@ -1130,8 +1160,9 @@ def reference_of(entry) -> tuple[dict, list]:
     return from_arrow(pa.concat_tables(tables))
 
 
-def read_case(w: World, db, entry, sentence="3"):
-    """(did it read equal, detail) of one folder of files against one server."""
+def read_case(w: World, db, entry, sentence="3", skip=0):
+    """(did it read equal, detail) of one folder of files against one server. `skip` leaves out the rows
+    with keys below it."""
     result = w.result
     name = f"{entry['writer']} {entry['variant']}: {entry['table']}"
     columns = entry["columns"]
@@ -1143,7 +1174,12 @@ def read_case(w: World, db, entry, sentence="3"):
         if entry["source_is_truth"] and wrong:
             result.see(sentence, f"(writer changed values) {name}", None, wrong[:4])
     described = types_of(db, entry["path"])
-    rows = db.read(entry["path"], format="parquet").collect()
+    query = db.read(entry["path"], format="parquet")
+    if skip:
+        query = query.where(col.k >= skip)
+        kept = [at for at, key in enumerate(want["k"]) if int(key) >= skip]
+        want = {name: [values[at] for at in kept] for name, values in want.items()}
+    rows = query.collect()
     got = of_rows(rows, kinds)
     expected_types = {"k": "int", **{n: k.wire.replace("?", "") for n, k in kinds}}
     seen_types = {n: bare(t) for n, t in described.items()}
@@ -1321,7 +1357,9 @@ def control(w: World) -> None:
         for entry in chosen:
             name = f"{entry['writer']} {entry['variant']}"
             try:
-                ok, detail = read_case(w, db, entry, sentence="control")
+                # Without the boundary rows: a changed build sends a time past year 9999 for the last of them,
+                # which ends the read before any value can be compared.
+                ok, detail = read_case(w, db, entry, sentence="control", skip=w.tables["scalars"][3])
             except Exception as error:
                 ok, detail = None, {"error": str(error)[:400]}
             (passed if ok else failed).append(name)
@@ -1330,7 +1368,8 @@ def control(w: World) -> None:
         zoneless = [f"{a} {b}" for a, b in ZONELESS]
         result.notes["control"] = seen
         result.see("control", "the changed build reads zoneless timestamps of files wrong, and (3) fails",
-                   set(zoneless) <= set(failed) and len(chosen) >= 6,
+                   set(zoneless) <= {name for name in failed if "columns_that_differ" in seen[name]}
+                   and set(passed) == {"spark micros", "pandas usual", "duckdb usual"},
                    {"failed": failed, "passed": passed, "cases": seen})
     finally:
         server.kill()
@@ -1358,6 +1397,7 @@ def main() -> int:
         sizes={"rows": options.rows, "q_rows": options.q_rows, "file_rows": options.file_rows},
         versions={name: __import__(name).__version__ for name in ("duckdb", "pandas", "pyarrow", "pyspark")})
     say("run", json.dumps(result.notes))
+    result.notes["retried"] = RETRIED
     world = World(options, result)
     sys.modules.setdefault("check", sys.modules[__name__])
     from sentence4 import sentence_4
@@ -1378,7 +1418,7 @@ def main() -> int:
         for log in ("server.log", "localzone.log"):
             path = world.folder.path / log
             if path.exists():
-                (options.out / log).write_text(path.read_text(errors="replace")[-40_000:])
+                (options.out / log).write_text(path.read_text(errors="replace")[-8_000_000:])
         world.close()
     judged = [c for c in result.cases if c["ok"] is not None]
     failures = sum(not c["ok"] for c in judged)

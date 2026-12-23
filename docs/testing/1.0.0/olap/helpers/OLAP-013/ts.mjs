@@ -84,12 +84,32 @@ const bad = {
   bool: () => true,
 }
 
+/** Sends again, with a growing pause, what the server says it can't take now. */
+const retried = {}
+async function patient(work, refusals = ["OverloadedError", "StorageError"], budget = 120_000) {
+  const started = Date.now()
+  for (let pause = 500; ; pause = Math.min(pause * 2, 10_000)) {
+    try {
+      return await work()
+    } catch (error) {
+      const name = error.constructor.name
+      if (!refusals.includes(name)) throw error
+      const key = `${name}: ${String(error.message).slice(0, 80)}`
+      retried[key] = (retried[key] ?? 0) + 1
+      if (Date.now() - started > budget) throw error
+      await new Promise(done => setTimeout(done, pause))
+    }
+  }
+}
+// A write that was refused as overloaded was not applied. Records are kept for 5 minutes.
+const write = work => patient(work, ["OverloadedError"], 900_000)
+
 const answers = {}
 for (const task of job.tasks) {
   try {
     if (task.do === "create") {
       const data = JSON.parse(readFileSync(task.data, "utf8"))
-      const table = await db.createTable(modelOf(task.table, task.columns))
+      const table = await write(() => db.createTable(modelOf(task.table, task.columns)))
       const count = data.k.length
       let batch = []
       for (let row = 0; row < count; row++) {
@@ -97,27 +117,27 @@ for (const task of job.tasks) {
         for (const [name, spec] of task.columns) made[name] = toTs(data[name][row], spec)
         batch.push(made)
         if (batch.length === task.batch || row === count - 1) {
-          await table.insertMany(batch)
+          await write(() => table.insertMany(batch))
           batch = []
         }
       }
       answers[task.id] = { inserted: count }
     } else if (task.do === "read") {
       const table = db.table(modelOf(task.table, task.columns))
-      const rows = await table.collect()
+      const rows = await patient(() => table.collect())
       rows.sort(byKey)
       dump(task.out, task.columns, rows)
       const sample = []
       const wanted = []
       for (let at = 0; at < rows.length; at += Math.max(1, Math.floor(rows.length / 30))) {
-        sample.push(await table.get(rows[at].k))
+        sample.push(await patient(() => table.get(rows[at].k)))
         wanted.push(at)
       }
       dump(task.out + ".get", task.columns, sample)
       answers[task.id] = { rows: rows.length, sampled: wanted }
     } else if (task.do === "arrow") {
       const table = db.table(modelOf(task.table, task.columns))
-      const made = await table.toArrow()
+      const made = await patient(() => table.toArrow())
       writeFileSync(task.out, made)
       answers[task.id] = { bytes: made.length }
     } else if (task.do === "model") {
@@ -151,4 +171,5 @@ for (const task of job.tasks) {
     answers[task.id] = { failed: `${error.constructor.name}: ${error.message}` }
   }
 }
+answers.retried = retried
 writeFileSync(job.out, JSON.stringify(answers))

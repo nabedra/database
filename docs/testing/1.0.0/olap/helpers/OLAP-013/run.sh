@@ -6,7 +6,8 @@
 #              is not touched.
 # Needs cargo, Docker, Java 17 or newer, Node 22 and Python 3.11. Further arguments go to check.py.
 # OLAP013_BIN and OLAP013_LOCALZONE name servers that are built already, so that nothing is built here.
-# OLAP013_VENV names a Python with the packages of requirements.txt.
+# OLAP013_VENV names a Python with the packages of requirements.txt. OLAP013_ONLY names the parts to run,
+# to rerun what failed: 1,2,3,4,control.
 set -euo pipefail
 root=$(git rev-parse --show-toplevel)
 helper="$root/docs/testing/1.0.0/olap/helpers/OLAP-013"
@@ -57,4 +58,4 @@ rm -rf "$work/typescript/node_modules" "$work/typescript/dist"
 (cd "$work/typescript" && npm ci --silent --no-audit --no-fund && npm run --silent build)
 
 PYTHONPATH="$root/orm/python/src" "$python" -u "$helper/check.py" --binary "$real" \
-  --localzone "$localzone" --typescript "$work/typescript" --out "$out" "$@"
+  --localzone "$localzone" --typescript "$work/typescript" --out "$out" ${OLAP013_ONLY:+--only "$OLAP013_ONLY"} "$@"
