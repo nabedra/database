@@ -1516,7 +1516,9 @@ async fn api_process(
                 .scheduler
                 .coordinator_node
                 .is_none_or(|node| !owner.lead.others.looks_dead(node));
-            let ready = if before && there && !asked && pace.rests(root.revision, before) {
+            // While nothing changes, the lease looks at the root and the catalog now and then.
+            let calm = there && !asked && owner.lead.in_order.load(Ordering::Acquire);
+            let ready = if before && calm && pace.rests(root.revision, before) {
                 true
             } else {
                 pace.looks(root.revision, before);
@@ -1733,8 +1735,8 @@ fn administration_only_ready(root: &Control) -> bool {
     root.policy.desired == 0 && root.policy.min_nodes == 0
 }
 
-/// How often to look again at something that says by itself when it changes. The longer nothing
-/// has changed the longer the next look can wait.
+/// How often to look again at something that says by itself when it changes. What is good waits for
+/// the change. For the rest, the longer nothing has changed the longer the next look can wait.
 struct Pace {
     revision: u64,
     good: bool,
@@ -1751,12 +1753,10 @@ impl Pace {
         }
     }
     fn rests(&self, revision: u64, good: bool) -> bool {
-        let pause = if good {
-            LOOK_ANYWAY
-        } else {
-            (time::elapsed(self.since) / 10).min(LOOK_ANYWAY)
-        };
-        self.revision == revision && self.good == good && time::elapsed(self.looked) < pause
+        let pause = (time::elapsed(self.since) / 10).min(LOOK_ANYWAY);
+        self.revision == revision
+            && self.good == good
+            && (good || time::elapsed(self.looked) < pause)
     }
     fn looks(&mut self, revision: u64, good: bool) {
         if self.revision != revision || self.good != good {

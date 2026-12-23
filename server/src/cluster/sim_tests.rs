@@ -691,12 +691,12 @@ impl Machine {
                 time::sleep(ms(500)).await;
             }
             'counted_on: loop {
-                tokio::select! {
-                    _ = news.changed() => {}
-                    () = frozen() => {}
-                    () = time::sleep(LOOK_ANYWAY) => {}
-                }
-                for _ in 0..3 {
+                let looks = tokio::select! {
+                    _ = news.changed() => 3,
+                    () = frozen() => 3,
+                    () = time::sleep(LOOK_ANYWAY) => 1,
+                };
+                for _ in 0..looks {
                     time::sleep(secs(1)).await;
                     if let Ok(root) = self.lead.load().await
                         && !root.root().nodes.iter().any(|n| {

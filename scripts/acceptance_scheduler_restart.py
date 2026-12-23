@@ -20,7 +20,7 @@ import time
 import uuid
 from pathlib import Path
 
-from acceptance_nodes import exact, write, send
+from acceptance_nodes import announcement, exact, write, send
 from acceptance_scheduler import Cluster, Evidence, wait_for
 
 
@@ -107,6 +107,17 @@ def started_and_stopped(cluster, config):
         channel.close()
 
 
+def another_prefix(cluster, name):
+    """The storage of a config for a second prefix in the same database. A store serves one prefix."""
+    store = subprocess.Popen([sys.executable, str(Path(__file__).with_name('local_store.py')),
+                              '--database', str(cluster.database), '--port', '0', '--namespace', name],
+                             env=cluster.env, stdout=subprocess.PIPE, stderr=cluster.diagnostics)
+    cluster.children.append(store)
+    address = announcement(store)
+    return dict(cluster.backend, options=dict(cluster.backend['options'], namespace=name,
+                                              base_url=f"http://{address['host']}:{address['port']}"))
+
+
 def ready(cluster, path='/health/ready'):
     connection = http.client.HTTPConnection(cluster.api_door.url.split('://')[1], timeout=10)
     try:
@@ -179,8 +190,7 @@ def run(binary):
             assert status == 200 and count['data'] == '1', count
             evidence.append('S01/DR-5: the cold start reports ready only when its coordinator answers, then serves the row')
             # A standalone database: a catalog and no cluster control root.
-            standalone = dict(config, storage=dict(config['storage'], options=dict(
-                config['storage']['options'], namespace='native/')))
+            standalone = dict(config, storage=another_prefix(cluster, 'native/'))
             write(cluster.root / 'native.json', standalone)
             with sqlite3.connect(cluster.database) as db:
                 body = db.execute("SELECT body FROM objects WHERE key='scheduler/catalog.json'").fetchone()[0]
@@ -196,8 +206,7 @@ def run(binary):
                 assert objects(cluster, 'native/') == native
             evidence.append('S03: a supervised start never adopts a standalone catalog and writes nothing under its prefix')
             # A first setup interrupted after its catalog, before its control root.
-            partial = dict(config, storage=dict(config['storage'], options=dict(
-                config['storage']['options'], namespace='partial/')))
+            partial = dict(config, storage=another_prefix(cluster, 'partial/'))
             write(cluster.root / 'partial.json', partial)
             write(cluster.root / 'partial-other.json', dict(partial, cluster_id=str(uuid.uuid4())))
             started_and_stopped(cluster, cluster.root / 'partial.json')

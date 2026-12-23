@@ -82,23 +82,46 @@ if sys.argv[1] == 'read':
     sys.exit()
 stop, first = sys.argv[2], int(sys.argv[3])
 said = threading.Lock()
+def outcome(table, values, request_id):
+    """Asks for the outcome of a write by its identity, as a client does after an UnknownOutcomeError."""
+    end = time.time() + 30
+    while time.time() < end:
+        try:
+            receipt = db.submit('table.insert', {'table_id': table.id, 'row': values}, request_id=request_id)
+            receipt = receipt.wait(timeout=max(end - time.time(), 0.1))
+            if receipt.state == 'succeeded':
+                return 'applied', None
+            if receipt.state == 'failed' and receipt.error['outcome'] == 'not_applied':
+                return 'refused', receipt.error['message']
+        except Exception as failure:
+            if getattr(failure, 'outcome', None) == 'not_applied' and type(failure).__name__ == 'NotFoundError':
+                return 'refused', str(failure)
+        time.sleep(0.2)
+    return 'unknown', 'no outcome within 30 s'
 def work(thread):
     writes, number = thread >= 4, 0
     table = db.table('ledger' if writes else 'rows')
     while not os.path.exists(stop):
         number += 1
-        began, error, row = time.time(), None, None
+        began, error, row, ends = time.time(), None, None, None
         try:
             if writes:
                 row = first + thread * 100_000 + number
-                table.insert({'id': row})
+                try:
+                    table.insert({'id': row})
+                    ends = 'applied'
+                except Exception as failure:
+                    if getattr(failure, 'outcome', None) == 'not_applied':
+                        ends = 'refused'
+                        raise
+                    ends, error = outcome(table, {'id': row}, failure.request_id)
             else:
                 got = table.where(col('text') > f'!{thread}-{number}').aggregate(rows=agg.count()).collect()
                 error = None if got == [{'rows': 48_000}] else 'wrong answer: ' + repr(got)
         except Exception as failure:
             error = type(failure).__name__ + ': ' + str(failure)
         with said:
-            print(json.dumps({'at': began, 'ms': round((time.time() - began) * 1000), 'error': error, 'row': row}), flush=True)
+            print(json.dumps({'at': began, 'ms': round((time.time() - began) * 1000), 'error': error, 'row': row, 'ends': ends}), flush=True)
         time.sleep(0.1)
 threads = [threading.Thread(target=work, args=(n,)) for n in range(6)]
 [thread.start() for thread in threads]
@@ -591,10 +614,10 @@ class Journey:
                                writes=sum(row['row'] is not None for row in rows), read_gap=gap(False), write_gap=gap(True),
                                slowest_ms=max(row['ms'] for row in rows), errors=[row['error'] for row in errors][:3],
                                failed_reads=sum(row['row'] is None for row in errors),
-                               acknowledged={row['row'] for row in rows if row['row'] is not None and not row['error']},
-                               unknown={row['row'] for row in errors if row['row'] is not None}))
+                               **{ends: {row['row'] for row in rows if row['row'] is not None and row['ends'] == ends}
+                                  for ends in ('applied', 'refused', 'unknown')}))
             print(f'     {number}:', {name: value for name, value in rounds[-1].items()
-                                     if name not in ('acknowledged', 'unknown')}, flush=True)
+                                     if not isinstance(value, set)}, flush=True)
         facts = dict(rounds=len(rounds), reads=sum(r['reads'] for r in rounds), writes=sum(r['writes'] for r in rounds))
         self.record('no gap without a read is longer than 10 s', max(r['read_gap'] for r in rounds) <= 10,
                     longest=max(r['read_gap'] for r in rounds), **facts)
@@ -603,11 +626,10 @@ class Journey:
         failed = sum(r['failed_reads'] for r in rounds)
         self.record('at least 99% of the reads succeed', failed * 100 <= facts['reads'], failed=failed, **facts)
         found = json.loads(self.first.python(WORK, 'read').stdout)
-        acknowledged = set().union(*(r['acknowledged'] for r in rounds))
-        unknown = set().union(*(r['unknown'] for r in rounds))
-        self.record('every acknowledged write is there once', len(found) == len(set(found)) and acknowledged <= set(found)
-                    and set(found) <= acknowledged | unknown, acknowledged=len(acknowledged), unknown=len(unknown),
-                    found=len(found))
+        applied, refused, unknown = (set().union(*(r[ends] for r in rounds)) for ends in ('applied', 'refused', 'unknown'))
+        self.record('every applied write is there once and no refused one', len(found) == len(set(found))
+                    and applied <= set(found) <= applied | unknown and not refused & set(found),
+                    applied=len(applied), refused=len(refused), unknown=len(unknown), found=len(found))
         self.record("every write's outcome is known within 30 s", not unknown
                     and max(r['slowest_ms'] for r in rounds) <= 30_000, unknown=len(unknown),
                     slowest_ms=max(r['slowest_ms'] for r in rounds))

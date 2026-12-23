@@ -627,13 +627,13 @@ impl Running {
         let me = self.host.directory.identity.id;
         let mut news = self.host.directory.news();
         loop {
-            tokio::select! {
-                _ = news.changed() => {}
-                () = frozen() => {}
-                () = time::sleep(LOOK_ANYWAY) => {}
-            }
             // Whoever writes it down needs a moment more than the news.
-            for _ in 0..3 {
+            let looks = tokio::select! {
+                _ = news.changed() => 3,
+                () = frozen() => 3,
+                () = time::sleep(LOOK_ANYWAY) => 1,
+            };
+            for _ in 0..looks {
                 time::sleep(LOOK).await;
                 let running = *self.running();
                 let (Some(running), Ok(Some(root))) = (running, self.control().await) else {

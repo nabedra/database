@@ -328,11 +328,7 @@ impl<B: ObjectStore + 'static, O: Others> Lead<B, O> {
                 Some(machine) => OwnershipChange::Lead {
                     process_id: self.process,
                     machine,
-                    instead_of: holder.filter(|_| {
-                        root.controller
-                            .machine
-                            .is_some_and(|other| self.others.looks_dead(other))
-                    }),
+                    instead_of: holder.filter(|_| self.leader_is_over(&root)),
                 },
                 None => OwnershipChange::Acquire {
                     process_id: self.process,
@@ -397,16 +393,22 @@ impl<B: ObjectStore + 'static, O: Others> Lead<B, O> {
         }
     }
 
+    /// Whether the process that holds the lease looks dead. The one before this one on the same
+    /// machine is over for sure, because this one has locked the key of the machine.
+    fn leader_is_over(&self, root: &Control) -> bool {
+        root.controller.machine.is_some_and(|machine| {
+            self.machine == Some(machine) && root.controller.owner_id != Some(self.process)
+                || self.others.looks_dead(machine)
+        })
+    }
+
     /// When to look at the lease again: whoever does not lead tries as soon as it ends.
     pub(crate) fn next_lease_look(&self, renewal: Duration) -> Duration {
         let ends = self.lease_ends.load(Ordering::Acquire);
         if self.leads() || ends == 0 {
             return renewal;
         }
-        let dead = self
-            .seen()
-            .and_then(|root| root.controller.machine)
-            .is_some_and(|machine| self.others.looks_dead(machine));
+        let dead = self.seen().is_some_and(|root| self.leader_is_over(&root));
         match ends.saturating_sub(crate::node::queue_runtime::now_ms()) {
             left if left == 0 || dead => renewal.min(Duration::from_secs(1)),
             // Not all of them in the same moment.
