@@ -13,7 +13,9 @@ import datetime
 import hashlib
 import itertools
 import json
+import os
 from pathlib import Path
+import random
 import re
 import secrets
 import shlex
@@ -138,6 +140,47 @@ def work(thread):
 threads = [threading.Thread(target=work, args=(n,)) for n in range(6)]
 [thread.start() for thread in threads]
 [thread.join() for thread in threads]
+'''
+
+# Saves a query in a table, or says what a table holds.
+SAVE = r'''
+import json, sys, time
+from nabedra import Column, Database, Model
+from nabedra.errors import NotFoundError
+token = json.load(open('nabedra-database.auth.json'))['data_token']
+db = Database(url='http://127.0.0.1:8000', token=token, mode='olap')
+class Part(Model, table='rows', key='id'):
+    id: Column[int]
+    part: Column[int]
+    text: Column[str]
+def saved(name, **options):
+    class Saved(Model, table=name, **options):
+        id: Column[int]
+        part: Column[int]
+        text: Column[str]
+    return Saved
+def ask(name, mode, low, count, more, job):
+    rows = db.table(Part).where(Part.id >= low, Part.id < low + count)
+    return rows.select(id=Part.id + more, part=Part.part * job, text=Part.text).save(name, mode, job=f'job{job}')
+what, name, *rest = sys.argv[1:]
+if what == 'content':
+    model = saved(name)
+    try:
+        rows = db.table(model).select(id=model.id, part=model.part).collect()
+    except NotFoundError:
+        rows = []
+    print(json.dumps(sorted((row.id, row.part) for row in rows)))
+elif what == 'keyed':
+    db.create_table(saved(name, key='id'))
+else:
+    mode, *numbers = rest
+    print('asks', flush=True)
+    began = time.time()
+    try:
+        ends = {'rows': ask(name, mode, *map(int, numbers))}
+    except Exception as failure:
+        ends = {'error': type(failure).__name__ + ': ' + str(failure)}
+    print(json.dumps({**ends, 'ms': round((time.time() - began) * 1000)}), flush=True)
 '''
 
 # Runs next to a machine and looks for secrets in what goes over its network and in the process list.
@@ -677,6 +720,104 @@ class Journey:
         self.first.python(QUERIES, 'query', log='queries.log')
         time.sleep(20)
 
+    def tpch(self):
+        """The questions of TPC-H at scale 0.1 through the first machine, against DuckDB. The client has its own memory."""
+        self.first.shell('touch /tmp/stop-queries')
+        token = json.loads(self.first.shell('cat nabedra-database.auth.json').stdout)['data_token']
+        script = 'olap_plans_against_duckdb.py tpch --url http://127.0.0.1:8000 --scale 0.1'
+        asked = run('docker', 'run', '--name', PREFIX + 'client', '--network', f'container:{self.first.name}',
+                    '-v', f'{ROOT}/orm:/opt/repo/orm:ro', '-v', f'{ROOT}/scripts:/opt/repo/scripts:ro',
+                    '-e', 'NABEDRA_TOKEN', '-e', 'PYTHONDONTWRITEBYTECODE=1', IMAGE, 'sh', '-ec',
+                    f'pip install -q --root-user-action=ignore duckdb==2.0.1; python3 /opt/repo/scripts/testing/{script}',
+                    check=False, timeout=1500, env={**os.environ, 'NABEDRA_TOKEN': token})
+        said = asked.stdout.splitlines()
+        print(asked.stdout, asked.stderr[-3000:], flush=True)
+        equal = [line for line in said if line.endswith('rows equal')]
+        self.record('the 22 questions of TPC-H have the answers of DuckDB', asked.returncode == 0 and len(equal) == 22,
+                    equal=len(equal), others=[line for line in said if line.startswith('Q') and line not in equal][:5])
+        self.first.shell('rm -f /tmp/stop-queries')
+        self.first.python(QUERIES, 'query', log='queries.log')
+
+    def saves(self):
+        """A machine dies while another one is asked to save a query. The table is the old or the new one, and the same
+        job again leaves the new one, once."""
+        self.first.shell('touch /tmp/stop-queries')
+        self.secrets_stay('before the saves')
+        chance, count, times, bad = random.Random(7), 16_000, [], []
+        seen = dict(old=0, new=0, unanswered=0, coordinator=0)
+
+        def content(machine, name):
+            began = time.time()
+            while True:
+                asked = machine.shell(f'python3 {path} content {name}', check=False)
+                if asked.returncode == 0:
+                    return dict(json.loads(asked.stdout.splitlines()[-1])), round(time.time() - began, 1)
+                if time.time() - began > 60:
+                    return {'error': asked.stderr[-300:]}, None
+                time.sleep(0.5)
+
+        def save(machine, *arguments):
+            return json.loads(machine.python(SAVE, 'save', *map(str, arguments)).stdout.splitlines()[-1])
+        path = f'/tmp/{hashlib.sha256(SAVE.encode()).hexdigest()[:8]}.py'
+        for number in range(self.options.saves):
+            job, mode, name = number + 2, ('create', 'append', 'replace', 'merge')[number % 4], f'saved_{number}'
+            dies = self.machines[number % len(self.machines)]
+            asked = self.machines[(number + 1 + number // len(self.machines)) % len(self.machines)]
+            other = asked if asked is not dies else self.machines[(number + 1) % len(self.machines)]
+            old = {}
+            if mode != 'create':
+                asked.python(SAVE, 'keyed', name)
+                first = save(asked, name, 'append', 0, count, 0, 1_000 + number)
+                times.append(first['ms'])
+                old = {n: n // 3_000 * (1_000 + number) for n in range(count)}
+            more = 1_000_000 if mode == 'append' else 0
+            added = {n + more: n // 3_000 * job for n in range(8_000, 8_000 + count)}
+            new = {**old, **added} if mode in ('append', 'merge') else added
+            asked.shell(f'rm -f save-{number}.log')
+            seen['coordinator'] += self.coordinator() is dies
+            asked.python(SAVE, 'save', name, mode, '8000', str(count), str(more), str(job), log=f'save-{number}.log')
+            while 'asks' not in asked.log(f'save-{number}.log'):
+                time.sleep(0.02)
+            time.sleep(chance.random() * (max(times, default=1_500) / 1000))
+            run('docker', 'kill', dies.name)
+            ended, killed = {'error': 'its machine died'}, time.time()
+            while asked is not dies and time.time() - killed < 90:
+                said = asked.log(f'save-{number}.log')
+                if 'exit ' in said:
+                    ended = json.loads(next(line for line in said.splitlines() if line.startswith('{')))
+                    break
+                time.sleep(0.2)
+            seen['unanswered'] += 'error' in ended
+            found, waited = content(other, name)
+            seen['new' if found == new else 'old'] += 1
+            wrong = found not in ((old, new) if 'error' in ended else (new,))
+            tries, again = 0, {}
+            while again.get('rows') != count and tries < 20:
+                again, tries = save(other, name, mode, 8_000, count, more, job), tries + 1
+            after, _ = content(other, name)
+            fine = not wrong and again.get('rows') == count and after == new
+            line = dict(round=number, mode=mode, dies=dies.name, asked=asked.name, ended=ended, then='new' if found == new
+                        else 'old' if found == old else str(found)[:200], read_after=waited, again=again, tries=tries, right=fine)
+            print('    ', json.dumps(line), flush=True)
+            bad += [] if fine else [line]
+            run('docker', 'start', dies.name)
+            dies.background(Machine.serve + 'nabedra database serve', 'serve.log')
+            back = time.time()
+            while time.time() - back < 90:
+                listed = other.shell('nabedra database machines --json', check=False).stdout
+                if listed and [m['state'] for m in json.loads(listed)['machines']] == ['works'] * len(self.machines):
+                    break
+                time.sleep(1)
+            else:
+                bad.append({'round': number, 'error': 'not all machines came back'})
+        self.record('a save with a killed machine leaves the old table or the new one, and again the new one', not bad,
+                    rounds=self.options.saves, **seen, usual_ms=times, bad=bad[:4])
+        self.record('machines died before and after the commit', seen['old'] > 0 and seen['new'] > 0, **seen)
+        self.first.shell('rm -f /tmp/stop-queries /tmp/stop-watch')
+        self.first.python(WATCH, log='watch.log')
+        self.first.python(QUERIES, 'query', log='queries.log')
+        time.sleep(20)
+
     def coordinator(self):
         """The machine that runs the changes now, by what the bucket says."""
         root = json.loads(run('curl', '-sf', '--aws-sigv4', 'aws:amz:us-east-1:s3', '--user', f'{STORE_KEY}:{STORE_SECRET}',
@@ -869,6 +1010,7 @@ def main():
     parser.add_argument('--many', type=int, default=20)
     parser.add_argument('--crashes', type=int, default=20, help='how often two machines crash')
     parser.add_argument('--one-crashes', type=int, default=10, help='how often one machine crashes in the step one_crash')
+    parser.add_argument('--saves', type=int, default=18, help='how often a machine dies in the step saves')
     parser.add_argument('--logs', type=Path, default=ROOT / 'target/testing-logs/olap-machines')
     parser.add_argument('--keep', action='store_true', help='leave the containers for a look')
     options = parser.parse_args()
