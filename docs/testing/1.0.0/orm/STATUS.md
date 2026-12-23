@@ -2,7 +2,7 @@
 
 Both ORMs, Python and TypeScript. They share one folder because a record holds only if both pass it.
 
-15 records: [parity](rubrics/parity.csv), [reliability](rubrics/reliability.csv), [development](rubrics/development.csv), [performance](rubrics/performance.csv), [questions](rubrics/questions.csv). No check has run on any of them. The note says what is known today and which older guarantee the record covers.
+15 records: [parity](rubrics/parity.csv), [reliability](rubrics/reliability.csv), [development](rubrics/development.csv), [performance](rubrics/performance.csv), [questions](rubrics/questions.csv). Two have a verdict, and both failed. The note says what is known today and which older guarantee the record covers.
 
 | ID | Name | Kind | Status | Note |
 | --- | --- | --- | --- | --- |
@@ -20,4 +20,4 @@ Both ORMs, Python and TypeScript. They share one folder because a record holds o
 | ORM-012 | Old and new versions fit together or say so | invariant | PENDING | No check has run. Before 1.0 only the same version is supported. |
 | ORM-013 | The ORM adds little time | use-case | PENDING | No check has run in both languages. |
 | ORM-014 | A mistake in a question is explained before it is sent | use-case | FAIL | On `921961f1`, [evidence](evidence/questions/ORM-014.md). In TypeScript `orders.drop("note")` deletes the table. Of 100 wrong questions, 96 (Python) and 93 (TypeScript) are refused unsent and 66 and 68 get a correction that works, where 90 must. 63 messages match. TypeScript refuses 8 of 128 right questions. Next: fix, then run the check again with a server that takes the plan. |
-| ORM-015 | Someone who knows PySpark moves a job in an hour | use-case | PENDING | Not possible today: no joins of three tables, dates, ranks or files. |
+| ORM-015 | Someone who knows PySpark moves a job in an hour | use-case | PENDING | Joins, dates, ranks and files exist now. The guide that shows PySpark next to ours is not written. |
