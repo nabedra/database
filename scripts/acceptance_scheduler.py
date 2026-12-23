@@ -412,14 +412,18 @@ class Cluster:
                 row = db.execute('SELECT body FROM objects WHERE key=?', ('scheduler/' + key,)).fetchone()
                 assert row is not None, key
                 return json.loads(row[0])
-            cursor = load('catalog.json')['decision_head']
+            heads = [key for key, in db.execute(
+                "SELECT key FROM objects WHERE key LIKE 'scheduler/table-control/heads/%'")]
             seen, count = set(), 0
-            while cursor is not None:
-                assert cursor not in seen, 'durable decision cycle'
-                seen.add(cursor)
-                decision = load('decisions/' + cursor + '.json')
-                count += decision['request_id'] == identity
-                cursor = decision['parent']
+            for key in heads:
+                head = load(key.removeprefix('scheduler/'))
+                table, cursor = key.rsplit('/', 1)[1].removesuffix('.json'), head['decision_head']
+                while cursor is not None:
+                    assert cursor not in seen, 'durable decision cycle'
+                    seen.add(cursor)
+                    decision = load(f'table-control/decisions/{table}/{cursor}.json')
+                    count += decision['request_id'] == identity
+                    cursor = decision['parent']
             return count
 
     def partition_objects(self):

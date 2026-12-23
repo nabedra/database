@@ -69,12 +69,10 @@ impl Machines {
     /// the bucket, so it goes on while the cluster has no work.
     pub(super) async fn probe(&self, root: &Control) {
         let asked: Vec<_> = counted_on(root)
-            .map(|node| (node.node_id, node.state, node.endpoint.clone()))
+            .map(|node| (node.clone(), node.state))
             .collect();
         let answers: Vec<_> = stream::iter(asked)
-            .map(|(node, state, endpoint)| async move {
-                (node, state, self.alive(endpoint.as_deref()).await)
-            })
+            .map(|(node, state)| async move { (node.node_id, state, self.alive(&node).await) })
             .buffer_unordered(PROBES_AT_ONCE)
             .collect()
             .await;
@@ -101,12 +99,13 @@ impl Machines {
         }
     }
 
-    async fn alive(&self, endpoint: Option<&str>) -> bool {
-        let Some(endpoint) = endpoint else {
+    /// The answer names the worker, because another server may have its address by now.
+    async fn alive(&self, node: &Node) -> bool {
+        let (Some(endpoint), Some(incarnation)) = (&node.endpoint, node.incarnation) else {
             return false;
         };
         let Ok(request) = axum::http::Request::builder()
-            .uri(format!("{endpoint}/health/live"))
+            .uri(format!("{}/health/live", endpoint.trim_end_matches('/')))
             .body(Body::empty())
         else {
             return false;
@@ -115,7 +114,11 @@ impl Machines {
         let Ok(response) = self.client.request(request, end).await else {
             return false;
         };
-        let ok = response.status() == 200;
+        let ok = response.status() == 200
+            && response
+                .headers()
+                .get(http::INCARNATION)
+                .is_some_and(|named| named.as_bytes() == incarnation.to_string().as_bytes());
         // The connection goes back to the pool only when the body was read.
         ok && http::read_small(response.into_body(), 4, end).await.is_ok()
     }

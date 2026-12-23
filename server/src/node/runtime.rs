@@ -1045,13 +1045,14 @@ async fn worker_process(
         ] {
             app = app.route(&format!("/internal/v1/{path}"), post(internal));
         }
+        let alive = [(http::INCARNATION, incarnation.to_string())];
         let app = app
             .route(
                 super::queue_transport::PATH,
                 post(super::queue_runtime::handler),
             )
             .route(super::stream::PATH, post(super::stream::handler))
-            .route("/health/live", get(|| async { "true" }))
+            .route("/health/live", get(|| async { (alive, "true") }))
             .with_state(worker.clone());
         startup.set_stage("serve");
         let stop_serving = async {
