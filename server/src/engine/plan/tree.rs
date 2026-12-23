@@ -600,6 +600,11 @@ pub(super) fn bind(
     let schema = schema(columns);
     exprs
         .iter()
-        .map(|expr| engine(expr).bind(&schema))
+        .map(|expr| {
+            // The engine's type can have fewer digits, or another name for the items of a list.
+            let to = crate::columns::data_type(&expr.ty);
+            let value = Box::new(engine(expr));
+            nabedra_columnar::functions::Expr::Cast { value, to }.bind(&schema)
+        })
         .collect()
 }

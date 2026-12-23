@@ -565,28 +565,16 @@ class Column(Expression[T], Generic[T]):
         """e to this power."""
         return self._call("exp")
 
-    @overload
-    def ln(self: Expression[float | Decimal]) -> Column[float]: ...
-    @overload
-    def ln(self: Expression[float | Decimal | None]) -> Column[float | None]: ...
-    def ln(self) -> object:
-        """The natural logarithm."""
+    def ln(self: Expression[float | Decimal | None]) -> Column[float | None]:
+        """The natural logarithm. Empty for 0 and less."""
         return self._call("ln")
 
-    @overload
-    def log10(self: Expression[float | Decimal]) -> Column[float]: ...
-    @overload
-    def log10(self: Expression[float | Decimal | None]) -> Column[float | None]: ...
-    def log10(self) -> object:
-        """The logarithm in base 10."""
+    def log10(self: Expression[float | Decimal | None]) -> Column[float | None]:
+        """The logarithm in base 10. Empty for 0 and less."""
         return self._call("log10")
 
-    @overload
-    def log2(self: Expression[float | Decimal]) -> Column[float]: ...
-    @overload
-    def log2(self: Expression[float | Decimal | None]) -> Column[float | None]: ...
-    def log2(self) -> object:
-        """The logarithm in base 2."""
+    def log2(self: Expression[float | Decimal | None]) -> Column[float | None]:
+        """The logarithm in base 2. Empty for 0 and less."""
         return self._call("log2")
 
     @overload

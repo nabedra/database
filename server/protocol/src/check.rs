@@ -1058,7 +1058,12 @@ fn result(call: &mut Call<'_>, options: &Options, group: Group) -> Result<(Colum
         // Its digits after the point are zeros, so the type stays.
         Neg | Abs | Round => first(),
         Floor | Ceil | Sign => ColumnType::Int64,
-        Sqrt | Pow | Exp | Ln | Log10 | Log2 | Sin | Cos | Tan | Atan2 => {
+        Ln | Log10 | Log2 => {
+            replace(&mut call.arguments[0], |expr| cast(expr, &ColumnType::Float64));
+            // Of 0 or less there is none.
+            return Ok((ColumnType::Float64, true));
+        }
+        Sqrt | Pow | Exp | Sin | Cos | Tan | Atan2 => {
             for argument in &mut call.arguments {
                 replace(argument, |expr| cast(expr, &ColumnType::Float64));
             }

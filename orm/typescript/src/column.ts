@@ -172,10 +172,10 @@ interface NumberKind<K extends Kind | null> {
   sqrt(): FloatOf<K>
   pow<N extends null = never>(power: number | Typed<Numeric | N>): Column<"float" | Null<K> | N>
   exp(): FloatOf<K>
-  /** The natural logarithm. */
-  ln(): FloatOf<K>
-  log10(): FloatOf<K>
-  log2(): FloatOf<K>
+  /** The natural logarithm. Empty for 0 and less. */
+  ln(): Column<"float" | null>
+  log10(): Column<"float" | null>
+  log2(): Column<"float" | null>
   /** -1, 0 or 1. */
   sign(): Column<"int" | Null<K>>
   sin(): FloatOf<K>

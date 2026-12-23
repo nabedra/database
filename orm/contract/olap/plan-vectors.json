@@ -566,7 +566,7 @@
           {"do": "select", "columns": [["root", ["sqrt", ["col", 4]]], ["square", ["pow", ["col", 4], ["int", "2"]]], ["cube", ["pow", ["col", 4], ["int", "3"]]], ["e", ["exp", ["col", 4]]], ["ln", ["ln", ["col", 4]]], ["log10", ["log10", ["col", 4]]], ["log2", ["log2", ["col", 4]]], ["sin", ["sin", ["col", 4]]], ["cos", ["cos", ["col", 4]]], ["tan", ["tan", ["col", 4]]], ["angle", ["atan2", ["col", 4], ["float", 1.5]]], ["sized", ["add", ["mul", ["abs", ["col", 4]], ["float", 0.5]], ["float", 1]]], ["id_too", ["mul", ["col", 0], ["float", 0.5]]], ["weighted", ["mul", ["col", 4], ["col", 5]]]]}
         ]
       },
-      "result": [["root", "float"], ["square", "float"], ["cube", "float"], ["e", "float"], ["ln", "float"], ["log10", "float"], ["log2", "float"], ["sin", "float"], ["cos", "float"], ["tan", "float"], ["angle", "float"], ["sized", "float"], ["id_too", "float"], ["weighted", "float?"]]
+      "result": [["root", "float"], ["square", "float"], ["cube", "float"], ["e", "float"], ["ln", "float?"], ["log10", "float?"], ["log2", "float?"], ["sin", "float"], ["cos", "float"], ["tan", "float"], ["angle", "float"], ["sized", "float"], ["id_too", "float"], ["weighted", "float?"]]
     },
     {
       "name": "comparisons",

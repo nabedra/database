@@ -137,7 +137,7 @@ bits.
 
 | Function | Can be empty |
 | --- | --- |
-| `null_if`, `extract`, `list_get`, anything with `"errors": "null"`, `when` without a last value | Always |
+| `null_if`, `ln`, `log10`, `log2`, `extract`, `list_get`, anything with `"errors": "null"`, `when` without a last value | Always |
 | `previous`, `next` | Always without a `default`. With one, as their column |
 | `stddev`, `variance`, `correlation` | Always, because they need two values |
 | `fill_null` | As its second argument |
