@@ -311,8 +311,9 @@ class Dataset:
             dim, look = data.dims(number)
         else:
             facts, dim, look = rows
-        self.tables = {"fact": data.table(facts, data.FACT), "dim": data.table(dim, data.DIM),
-                       "look": data.table(look, data.LOOK)}
+        given = (("fact", facts, data.FACT), ("dim", dim, data.DIM), ("look", look, data.LOOK))
+        self.tables = {name: rows if isinstance(rows, pa.Table) else data.table(rows, spec)
+                       for name, rows, spec in given}
         self.local = Path(root) / f"data-{self.tag}"
         self.paths = {}
         for name, table in self.tables.items():
@@ -331,8 +332,9 @@ class Dataset:
                     sink.write(part.read_bytes())
             self.paths[name] = f"s3://files/{self.tag}/{name}/*.parquet"
         # Only what is written a row at a time is kept: a million rows as Python objects are over a gigabyte.
-        self.rows = {name: columns if self.tables[name].num_rows <= ROWS_BY_ROW else None
-                     for name, columns in (("fact", facts), ("dim", dim), ("look", look))}
+        self.rows = {name: None if self.tables[name].num_rows > ROWS_BY_ROW
+                     else rows.to_pydict() if isinstance(rows, pa.Table) else rows
+                     for name, rows, _ in given}
         self.slow_loads = 0
 
     def load(self, db):

@@ -4,6 +4,8 @@ from __future__ import annotations
 import copy
 import time
 
+import pyarrow as pa
+
 import compare
 import data
 import engines
@@ -148,23 +150,23 @@ class Shrinker:
 
     def smaller_rows(self, query, verdict):
         """Halves of the rows, then fewer, on tables of their own."""
-        facts, dim, look = data.facts(self.dataset.number), *data.dims(self.dataset.number)
-        rows = {"fact": facts, "dim": dim, "look": look}
+        # As Arrow tables: a million rows as Python objects, and their halves, don't fit in a runner.
+        rows = dict(self.dataset.tables)
         names, duck = self.names, self.duck
         best = None
         for table in ("fact", "dim", "look"):
             if table != "fact" and not any(table in type(s).__name__.lower() or getattr(s, "side", None) == table
                                            for s in query.steps):
-                rows[table] = {k: [] for k in rows[table]}
+                rows[table] = rows[table].slice(0, 0)
                 continue
-            keep = list(range(len(next(iter(rows[table].values())))))
+            keep = list(range(rows[table].num_rows))
             parts = 2
             while len(keep) >= 1 and time.monotonic() < self.until:
                 step = max(1, -(-len(keep) // parts))
                 for start in range(0, len(keep), step):
                     rest = keep[:start] + keep[start + step:]
                     trial = dict(rows)
-                    trial[table] = {k: [v[i] for i in rest] for k, v in rows[table].items()}
+                    trial[table] = rows[table].take(pa.array(rest, pa.int64()))
                     found = self.try_rows(query, verdict, trial)
                     if found:
                         keep, parts, best = rest, max(parts - 1, 2), found
@@ -173,7 +175,7 @@ class Shrinker:
                     if step == 1:
                         break
                     parts = min(len(keep), parts * 2)
-            rows[table] = {k: [v[i] for i in keep] for k, v in rows[table].items()}
+            rows[table] = rows[table].take(pa.array(keep, pa.int64()))
         if best is not None:
             _, self.names, self.duck, self.data = best
         else:
@@ -206,10 +208,9 @@ class Shrinker:
         used |= set(query.state.names())
         shown = None
         if rows is not None:
-            shown = {table: {k: [compare.shown(x) for x in v] for k, v in columns.items()
-                             if k in used or table == "fact" and k == "id"}
-                     for table, columns in rows.items()
-                     if len(next(iter(columns.values()))) and len(next(iter(columns.values()))) <= 40}
+            shown = {name: {k: [compare.shown(x) for x in v] for k, v in table.to_pydict().items()
+                            if k in used or name == "fact" and k == "id"}
+                     for name, table in rows.items() if 0 < table.num_rows <= 40}
         last = self.last or {}
         answers = {}
         for name in ("ours", "duck", "spark"):
