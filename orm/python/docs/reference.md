@@ -328,6 +328,7 @@ is one commit. A `job` that already finished changes nothing when it is repeated
 ```python
 raw = db.read("s3://raw/orders/*.csv", Order, bad_rows="skip")
 orders.load("s3://raw/orders/*.csv")
+rows = orders.export("s3://shared/orders-2026-12-22")
 ```
 
 The name says if it is Parquet, CSV or JSON, or write `format="csv"`. Without a model
@@ -339,10 +340,6 @@ as a new one. It returns how many files, rows and bad rows there were.
 
 A path can be a file, a folder or a pattern with `*`, `?`, `[a-c]`, `{a,b}` and `**`. CSV and
 JSON files can be compressed with gzip or zstd.
-
-```python
-rows = orders.export("s3://shared/orders-2026-12-22")
-```
 
 `export` writes the table, as it is at that moment, to an empty folder as ordinary Parquet
 files. pandas, DuckDB and Spark read the folder without anything else. The folder also has
