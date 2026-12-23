@@ -49,7 +49,9 @@ class GrowthCluster(Rf3Cluster):
             config['resources']['task_memory_limit_bytes'] = 256 * MIB
             config['execution']['max_pending_requests'] = 16
         if self.bulk_load:
-            config['execution'].update(result_retention_ms=5_000, max_queue_bytes_per_replica=32 * MIB)
+            # O21 reads two parts of about 7 MiB, and both stay for their receipts.
+            config['execution'].update(result_retention_ms=5_000, max_queue_bytes_per_replica=32 * MIB,
+                                       max_retained_result_bytes_per_worker=32 * MIB)
         super().launch_worker(name)
 
 
