@@ -35,7 +35,8 @@ class T(Model, table="t", key="id"):
 
 
 ROWS = [dict(id=1, h=0.1, g=1.0, e=100, n=Decimal("999.9999"), s="١٢", tags=None, raw=b"abc"),
-        dict(id=2, h=2334.0, g=2.0, e=-128, n=Decimal("1.2345"), s="straße", tags=["x"], raw=b"\xff")]
+        dict(id=2, h=2334.0, g=2.0, e=-128, n=Decimal("1.2345"), s="straße", tags=["x"], raw=b"\xff"),
+        dict(id=3, h=0.5, g=3.0, e=1, n=Decimal("2.0000"), s="a", tags=[], raw=b"a")]
 SCHEMA = pa.schema([("id", pa.int64()), ("h", pa.float32()), ("g", pa.float64()), ("e", pa.int8()),
                     ("n", pa.decimal128(7, 4)), ("s", pa.string()), ("tags", pa.list_(pa.string())),
                     ("raw", pa.binary())])
@@ -67,6 +68,9 @@ def cases(t, df, con):
     yield ("round-decimal", "col.n.round(2) then .distinct()",
            lambda: t.select(r=col.n.round(2)).distinct().to_arrow().column("r").to_pylist(),
            "SELECT DISTINCT round(n, 2) FROM t", lambda: [r[0] for r in df.select(F.round("n", 2)).distinct().collect()])
+    yield ("round-decimal", "col.n.round(0).avg()",
+           lambda: t.select(r=col.n.round(0).avg()).to_arrow().column("r").to_pylist(),
+           "SELECT avg(round(n, 0)) FROM t", lambda: [r[0] for r in df.select(F.avg(F.round("n", 0))).collect()])
     yield ("float32-literal", "t.where(col.h == 0.1)",
            lambda: [row.id for row in t.where(col.h == 0.1).collect()],
            "SELECT id FROM t WHERE h = 0.1::DOUBLE", lambda: [r[0] for r in df.where(F.col("h") == 0.1).select("id").collect()])
