@@ -1,6 +1,5 @@
 name = "OLTP requests one at a time, direct_oltp off"
 module = "oltp"
-# Each side gets the forms that its own ORMs send for the same call.
 command = [
     "python3.11", "scripts/testing/oltp_requests.py", "--binary", "{bin}", "--output", "{work}", "--direct", "off",
 ]
