@@ -1,10 +1,10 @@
 # name: dml/delete
 
 statement ok
-{"op":"table.create","name":"t","schema":{"id":"int64","v":"utf8","f":"float64","b":"bool"},"key":"id","format":"parquet"}
+{"op":"table.create","name":"t","columns":[["id","int"],["v","text"],["f","float"],["b","bool"]],"key":"id","format":"parquet"}
 
 statement ok
-{"op":"table.insert_many","table":"t","rows":[{"id":1,"v":"a","f":1.0,"b":true},{"id":2,"v":"b","f":2.0,"b":false},{"id":3,"v":"c","f":3.0,"b":true}]}
+{"op":"table.insert_many","table":"t","columns":["id","v","f","b"],"values":[[1,2,3],["a","b","c"],[1.0,2.0,3.0],[true,false,true]]}
 
 query nosort
 {"op":"table.delete","table":"t","key":2}
@@ -20,7 +20,7 @@ statement error key type does not match schema
 {"op":"table.delete","table":"t","key":"2"}
 
 query nosort
-{"op":"query.collect","table":"t","select":["id"]}
+{"op":"query.collect","table":"t","steps":[{"do":"sort","by":[["asc",["col",0]]]},{"do":"select","columns":[["id",["col",0]]]}]}
 ----
 1
 3
@@ -34,7 +34,7 @@ statement ok
 {"op":"table.insert","table":"t","row":{"id":2,"v":"b2","f":2.5,"b":true}}
 
 query nosort
-{"op":"query.collect","table":"t","select":["id","v"]}
+{"op":"query.collect","table":"t","steps":[{"do":"sort","by":[["asc",["col",0]]]},{"do":"select","columns":[["id",["col",0]],["v",["col",1]]]}]}
 ----
 1	a
 2	b2

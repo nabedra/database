@@ -17,7 +17,7 @@ use crate::{
         queue_transport,
         runtime::Worker,
     },
-    protocol::{MAX_PREDICATE_DEPTH, Operation, ProtocolError},
+    protocol::{Operation, ProtocolError},
     scheduling::{MemoryCharge, ResourceScheduler},
     storage::{LoadedTableNamespace, ReaderPin, RuntimeStore, context::RequestContext},
     worker_pool::WorkerPool,
@@ -78,10 +78,10 @@ fn charge_stream_staging(
         .map_err(|_| wire::overloaded())
 }
 
-fn predicate_decode_bytes(wire_bytes: usize) -> u64 {
-    // A stream record may contain a large manifest. Only the bounded query
-    // inside it can retain a raw predicate copy at each decoding level.
-    (wire_bytes.min(wire::MAX_REQUEST_BYTES) * (MAX_PREDICATE_DEPTH + 8)) as u64
+fn plan_read_bytes(wire_bytes: usize) -> u64 {
+    // A stream record may contain a large manifest. Only the plan inside it, which is bounded,
+    // takes this much.
+    (wire_bytes.min(wire::MAX_REQUEST_BYTES) * nabedra_protocol::plan::PLAN_READ_FACTOR) as u64
 }
 
 #[derive(Serialize, Deserialize)]
@@ -750,7 +750,7 @@ impl Worker {
             response_cap,
             |length| {
                 let decode = match command {
-                    Command::StreamPage { .. } => predicate_decode_bytes(length),
+                    Command::StreamPage { .. } => plan_read_bytes(length),
                     _ => 0,
                 };
                 reserve(4 * length as u64 + 4096 + decode)
@@ -950,7 +950,7 @@ async fn handle(
         _ => worker.cpu.scheduler().charge_memory(0, bytes),
     };
     let decode = match expected.as_str() {
-        "stream_request" | "stream_install" => predicate_decode_bytes(length),
+        "stream_request" | "stream_install" => plan_read_bytes(length),
         _ => 0,
     };
     let _ingress =

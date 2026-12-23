@@ -18,18 +18,17 @@ pub(crate) fn operation_table_id(operation: &Operation) -> Option<Uuid> {
         Operation::DropColumn(p) => p.table_id,
         Operation::Insert(p) | Operation::Upsert(p) => p.table_id,
         Operation::InsertMany(p) => p.table_id,
-        Operation::InsertColumns(p) => p.table_id,
+        Operation::InsertRows(p) => p.table_id,
         Operation::Get(p) | Operation::Delete(p) => p.table_id,
         Operation::Update(p) => p.table_id,
-        Operation::Collect(p) | Operation::Count(p) | Operation::Explain(p) => p.table_id,
         Operation::Create(_)
         | Operation::Describe(_)
         | Operation::DescribeId(_)
         | Operation::List(_)
         | Operation::ListPage(_)
-        | Operation::CollectPlan(_)
-        | Operation::CountPlan(_)
-        | Operation::ExplainPlan(_)
+        | Operation::Collect(_)
+        | Operation::Count(_)
+        | Operation::Explain(_)
         | Operation::Next(_) => return None,
     })
 }
@@ -109,7 +108,7 @@ impl<B: ObjectStore + 'static> Engine<B> {
             .map_err(|error| match error {
                 StorageError::UnsupportedCatalog => failure(
                     ErrorCode::StorageUnavailable,
-                    "standalone OLAP requires the paged OLAP namespace",
+                    "this prefix was written by an older version of the database, and this one can't read it; load its tables into a new prefix",
                 ),
                 StorageError::Conflict => failure(
                     ErrorCode::Conflict,
@@ -532,7 +531,7 @@ impl<B: ObjectStore + 'static> Engine<B> {
             Operation::Create(_) | Operation::AddColumn(_) | Operation::DropColumn(_) => {
                 ExecuteResult::Descriptor(data(encoded)?)
             }
-            Operation::InsertMany(_) | Operation::InsertColumns(_) => {
+            Operation::InsertMany(_) => {
                 ExecuteResult::Mutation(MutationResult::Count(data(encoded)?))
             }
             Operation::Update(_) | Operation::Delete(_) => {
@@ -628,8 +627,8 @@ mod tests {
             request(
                 "table.create",
                 json!({
-                    "name":"t", "schema":{"id":"int64", "value":"utf8"}, "key":"id",
-                    "format":"parquet", "nullable_columns":["value"],
+                    "name":"t", "columns":[["id", "int"], ["value", "text?"]], "key":"id",
+                    "format":"parquet",
                 }),
             )
         };
@@ -639,7 +638,8 @@ mod tests {
         let insert = request(
             "table.insert_many",
             json!({
-                "table_id":table_id, "rows":[{"id":1},{"id":2,"value":"old"},{"id":3}],
+                "table_id":table_id, "columns":["id", "value"],
+                "values":[[1, 2, 3], [null, "old", null]],
             }),
         );
         let head_key = format!("sharded/{}", ObjectKey::table_head(table_id).as_str());
@@ -706,7 +706,7 @@ mod tests {
         execute(&engine, fence, &drop_column, None).await;
         let add_column = request(
             "table.add_column",
-            json!({"table_id":table_id, "column":"value", "type":"utf8"}),
+            json!({"table_id":table_id, "column": ["value", "text?"]}),
         );
         let evolved = execute(&engine, fence, &add_column, None).await;
         assert!(evolved["column_ids"]["value"].as_u64().unwrap() > old_id);

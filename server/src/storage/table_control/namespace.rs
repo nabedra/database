@@ -5,7 +5,7 @@ use super::namespace_snapshot::generation_deadline;
 use super::*;
 use crate::protocol::{ErrorCode, ErrorResponse, Outcome, ProtocolError};
 
-pub const TABLE_NAMESPACE_FORMAT: u32 = 8;
+pub const TABLE_NAMESPACE_FORMAT: u32 = 9;
 const MAX_CREATE_BYTES: usize = 2 * super::super::MAX_DECISION_BYTES + MAX_CATALOG_BYTES;
 const CAS_ATTEMPTS: usize = 8;
 #[cfg(not(test))]

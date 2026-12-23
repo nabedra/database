@@ -57,7 +57,7 @@ async fn fixture() -> (Engine<Fake>, WorkerThreads) {
     (engine, workers)
 }
 fn create(name: &str) -> Value {
-    json!({"name":name,"schema":{"id":"int64","text":"utf8"},"key":"id","format":"parquet"})
+    json!({"name":name,"columns":[["id", "int"], ["text", "text"]],"key":"id","format":"parquet"})
 }
 async fn data(engine: &Engine<Fake>, name: &str, payload: Value) -> Value {
     serde_json::to_value(engine.execute(operation(name, payload)).await.unwrap()).unwrap()
@@ -68,7 +68,7 @@ async fn parsed_workflow_dispatches_every_table_operation() {
     let (engine, workers) = fixture().await;
     let table = data(&engine, "table.create", create("items")).await;
     assert_eq!(table["name"], "items");
-    assert_eq!(table["schema"], create("items")["schema"]);
+    assert_eq!(table["columns"], create("items")["columns"]);
     assert_eq!(table["key"], "id");
     assert_eq!(table["format"], "parquet");
     let id = &table["id"];
@@ -89,10 +89,10 @@ async fn parsed_workflow_dispatches_every_table_operation() {
     let evolved = data(
         &engine,
         "table.add_column",
-        json!({"table_id":id,"column":"extra","type":"bool"}),
+        json!({"table_id":id,"column": ["extra", "bool?"]}),
     )
     .await;
-    assert_eq!(evolved["nullable_columns"], json!(["extra"]));
+    assert_eq!(evolved["columns"][2], json!(["extra", "bool?"]));
     assert_eq!(evolved["column_ids"]["id"], table["column_ids"]["id"]);
     let evolved = data(
         &engine,
@@ -110,7 +110,7 @@ async fn parsed_workflow_dispatches_every_table_operation() {
         data(
             &engine,
             "table.insert_many",
-            json!({"table_id":id,"rows":[{"id":2,"text":"two"},{"id":3,"text":"three"}]})
+            json!({"table_id":id,"columns": ["id", "text"], "values": [[2, 3], ["two", "three"]]})
         )
         .await,
         json!(2)

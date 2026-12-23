@@ -5,16 +5,16 @@ query nosort
 ----
 
 statement ok
-{"op":"table.create","name":"b","schema":{"id":"int64"},"key":"id","format":"parquet"}
+{"op":"table.create","name":"b","columns":[["id","int"]],"key":"id","format":"parquet"}
 
 statement ok
-{"op":"table.create","name":"a","schema":{"id":"utf8","n":"int64"},"key":"id","format":"parquet"}
+{"op":"table.create","name":"a","columns":[["id","text"],["n","int"]],"key":"id","format":"parquet"}
 
 query nosort
 {"op":"table.list"}
 ----
-a	id	id:utf8,n:int64
-b	id	id:int64
+a	id	id:text,n:int
+b	id	id:int
 
 statement ok
 {"op":"table.insert","table":"b","row":{"id":1}}
@@ -26,22 +26,22 @@ query nosort
 query nosort
 {"op":"table.list"}
 ----
-a	id	id:utf8,n:int64
+a	id	id:text,n:int
 
 statement error not_found
 {"op":"table.drop","table":"b"}
 
 statement error not_found
-{"op":"query.collect","table":"b"}
+{"op":"query.collect","table":"b","steps":[]}
 
 statement error not_found
 {"op":"table.describe","name":"b"}
 
 # The name is free again and the new table starts empty.
 statement ok
-{"op":"table.create","name":"b","schema":{"id":"int64"},"key":"id","format":"parquet"}
+{"op":"table.create","name":"b","columns":[["id","int"]],"key":"id","format":"parquet"}
 
 query nosort
-{"op":"query.count","table":"b"}
+{"op":"query.count","table":"b","steps":[]}
 ----
 0

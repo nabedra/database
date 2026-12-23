@@ -720,7 +720,7 @@ fn ns22_rocksdb_pools_and_legacy_stores_are_refused_untouched() {
             error.message
         );
         assert!(
-            error.message.contains("docs/oltp-rocksdb-upgrade.md"),
+            error.message.contains("load the rows again"),
             "{}",
             error.message
         );

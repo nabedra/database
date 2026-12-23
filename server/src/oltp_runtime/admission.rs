@@ -139,11 +139,6 @@ impl DurableAdmission {
                 let bound = crate::oltp::mvcc::request_decode_budget(held.as_ref())?
                     .checked_mul(4)
                     .and_then(|bytes| bytes.checked_add(64 << 10))
-                    .and_then(|bytes| {
-                        super::worker_endpoint::request_raw_clone_bytes(held.as_ref())
-                            .ok()
-                            .and_then(|extra| bytes.checked_add(extra))
-                    })
                     .ok_or_else(|| invalid("request decode budget overflow"))?;
                 let _working = shared.reserve_scratch(ByteClass::Data, bound)?;
                 let request = crate::protocol::parse_oltp_request(held.as_ref())?;
@@ -298,12 +293,7 @@ impl DurableAdmission {
             accepted_context: crate::oltp_replication::owned::serialized_digest(context)?,
         };
         self.timestamps
-            .bind_snapshot_context(
-                view,
-                read.identity.clone(),
-                read.storage_pin,
-                binding,
-            )
+            .bind_snapshot_context(view, read.identity.clone(), read.storage_pin, binding)
             .await?;
         Ok(binding)
     }

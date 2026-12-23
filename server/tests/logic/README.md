@@ -21,8 +21,7 @@ hand before committing. The runner prints the corpus assertion count as
 
 The ORM replays skip with `not-run: NABEDRA_LOGIC_URL unset` when no server is
 given. `NABEDRA_LOGIC_TOKEN` (default `NABEDRA_TOKEN`) is the bearer token.
-`NABEDRA_LOGIC_ENGINE` (`oltp` by default) selects which `require` sets run. The
-replays ask with queries of version 1, so only an OLTP server answers them.
+`NABEDRA_LOGIC_ENGINE` (`oltp` by default) selects which `require` sets run.
 Use a disposable database. The tests create tables and exercise mutations and
 deletes.
 
@@ -76,11 +75,10 @@ request the same way:
    they shorten the name and include a hash within the 64-character limit.
    Invalid names go to the server unchanged so the server validates them.
    The Rust runner uses one fresh engine per file and sends every name as written.
-4. For `query.collect`, `query.count` and `query.explain` without a `query`
-   key, the runner moves `select`, `filter`, `order_by` and `limit` into
-   `query`, and sets each missing one to `null`. With a `query` key, the payload
-   is sent as written, which lets a file test malformed queries. The Rust runner writes the same query as
-   a plan (`orm/contract/olap/PLAN.md`), sorted by the asked column and then by the primary key.
+4. For `query.collect`, `query.count` and `query.explain`, `table` and `steps` become `plan`, a plan
+   (`orm/contract/olap/PLAN.md`) of version 2 from that table. With a `plan` key the payload is sent as
+   written, which lets a file test malformed plans. In both, each table that `from` names is replaced by
+   its ID, also in the plans of a `join` or a `union`.
 
 A successful `table.create` records the table ID under the logical name.
 
@@ -90,16 +88,15 @@ Each operation result becomes a list of rows of strings:
 
 | Operation | Rows |
 | --- | --- |
-| `table.create`, `table.describe` | One row: logical name, key, schema. |
+| `table.create`, `table.describe` | One row: logical name, key, columns. |
 | `table.list` | One row per table whose name has the runner's prefix, sorted by name. |
 | `table.get` | No rows for `null`, otherwise one row like `query.collect`. |
-| `query.collect` | One row per result row. The runners check that each row has exactly the selected columns and render them in the order of `select`. Without a selection, they render columns in ascending name order. |
+| `query.collect` | One row per result row, with its values in the order of the columns of the result. |
 | `query.count` | One row with the count. |
 | `query.explain` | One row per plan line. |
 | Mutations and `table.drop` | No rows for `null`, otherwise one row with the value (a count or a found flag). |
 
-The schema renders as `col:type` pairs in ascending column order, joined by
-`,`. A logical name is the physical name with the prefix removed.
+The columns render as `col:type` pairs in their order, joined by `,`. A logical name is the physical name with the prefix removed.
 
 Values render as follows:
 
@@ -125,10 +122,8 @@ logical table name on the scan line.
 
 ## Notes on the data model
 
-The wire format has no NULL values. A row must contain every schema column,
-and a filter value must be a non-null scalar of the column's exact type. NULL
-tests therefore check that null is rejected, and `NULL` appears in output only
-for absent JSON values. Comparisons follow `server/protocol/src/query_semantics.rs`:
-strings compare by bytes, `false < true`, floats compare numerically with
-`-0.0 == 0.0`, and every sort breaks ties by the primary key. There are no
-aggregates other than `query.count` and no group-by.
+The columns in these files can't be empty, so the tests of NULL check that it is refused, and `NULL`
+appears in output only for absent JSON values. Comparisons follow
+`server/protocol/src/query_semantics.rs`: strings compare by bytes, `false < true`, and floats compare
+numerically with `-0.0 == 0.0`. A query whose order matters sorts by the primary key last. These files
+hold what both engines answer: the steps that only an OLAP table takes have their own tests.

@@ -8,7 +8,7 @@ fn table() -> TableDescriptor {
         "name": "memory",
         "key": "id",
         "format": "parquet",
-        "schema": {"id": "int64", "text": "utf8"},
+        "columns": [["id", "int"], ["text", "text"]],
     }))
     .unwrap()
 }

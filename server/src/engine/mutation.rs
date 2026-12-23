@@ -7,7 +7,6 @@ use crate::{
     storage::TableSnapshot,
 };
 use arrow_array::RecordBatch;
-use std::collections::BTreeSet;
 use uuid::Uuid;
 
 mod merge;
@@ -75,7 +74,6 @@ impl ChangeSize {
             Change::Rows(Operation::Insert(p) | Operation::Upsert(p)) => {
                 Self::of_rows(std::slice::from_ref(&p.row), None)
             }
-            Change::Rows(Operation::InsertMany(p)) => Self::of_rows(&p.rows, None),
             Change::Rows(Operation::Update(p)) => {
                 Self::of_rows(std::slice::from_ref(&p.values), Some(&p.key))
             }
@@ -144,24 +142,6 @@ pub(crate) fn evolve_snapshot(
     Ok(next)
 }
 
-pub(crate) fn validate_row_mutation(
-    table: &TableDescriptor,
-    operation: &Operation,
-) -> Result<(), ProtocolError> {
-    operation.validate_for_table(table)?;
-    if let Operation::InsertMany(payload) = operation {
-        let mut keys = BTreeSet::new();
-        if payload
-            .rows
-            .iter()
-            .any(|row| !keys.insert(row_key(table, row)))
-        {
-            return Err(error(ErrorCode::Conflict, "duplicate primary key"));
-        }
-    }
-    Ok(())
-}
-
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 #[serde(untagged)]
 /// Serializes directly as wire data: insert/upsert null, batch count, or
@@ -191,7 +171,6 @@ pub fn apply(
     operation.validate_for_table(table)?;
     crate::snapshot::check_rows_memory(table, &rows, 0)?;
     let added = match operation {
-        Operation::InsertMany(p) => p.rows.as_slice(),
         Operation::Insert(p) => std::slice::from_ref(&p.row),
         Operation::Upsert(p) => std::slice::from_ref(&p.row),
         Operation::Update(p) => std::slice::from_ref(&p.values),
@@ -224,18 +203,6 @@ pub fn apply(
             }
             rows.push(p.row.clone());
             (MutationResult::Null, true)
-        }
-        Operation::InsertMany(p) => {
-            // Transient uniqueness check only; no persistent index. All checks
-            // finish before extending the candidate, even for a late conflict.
-            let mut keys: BTreeSet<_> = rows.iter().map(|row| row_key(table, row)).collect();
-            for row in &p.rows {
-                if !keys.insert(row_key(table, row)) {
-                    return Err(error(ErrorCode::Conflict, "duplicate primary key"));
-                }
-            }
-            rows.extend(p.rows.iter().cloned());
-            (MutationResult::Count(p.rows.len()), !p.rows.is_empty())
         }
         Operation::Upsert(p) => {
             let changed = match rows

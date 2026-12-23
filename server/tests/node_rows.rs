@@ -38,7 +38,7 @@ impl Drop for Scratch {
 fn controls(count: u64, bytes: u64) -> (JobEnvelope, ResultEnvelope) {
     let file = json!({"kind":"legacy","payload":{"object":"tables/00000000-0000-0000-0000-000000000006/00000000-0000-0000-0000-000000000007.parquet","row_count":count.max(1)}});
     let task = json!({"kind":"get","payload":{"file":file,"key":1}});
-    let j = json!({"version":1,"cluster_id":"00000000-0000-0000-0000-000000000001","operation_id":"00000000-0000-0000-0000-000000000002","job_id":"00000000-0000-0000-0000-000000000003","attempt_id":"00000000-0000-0000-0000-000000000004","request_digest":"a".repeat(64),"snapshot":{"catalog_revision":2,"catalog_commit_id":"00000000-0000-0000-0000-000000000005","catalog_etag":"token"},"ordinal":0,"table":{"id":"00000000-0000-0000-0000-000000000006","name":"items","schema":{"id":"int64","score":"float64","text":"utf8","ok":"bool"},"key":"id","format":"parquet"},"task":task});
+    let j = json!({"version":1,"cluster_id":"00000000-0000-0000-0000-000000000001","operation_id":"00000000-0000-0000-0000-000000000002","job_id":"00000000-0000-0000-0000-000000000003","attempt_id":"00000000-0000-0000-0000-000000000004","request_digest":"a".repeat(64),"snapshot":{"catalog_revision":2,"catalog_commit_id":"00000000-0000-0000-0000-000000000005","catalog_etag":"token"},"ordinal":0,"table":{"id":"00000000-0000-0000-0000-000000000006","name":"items","columns":[["id", "int"], ["score", "float"], ["text", "text"], ["ok", "bool"]],"key":"id","format":"parquet"},"task":task});
     let mut r = j.clone();
     r.as_object_mut().unwrap().remove("table");
     r.as_object_mut().unwrap().remove("task");

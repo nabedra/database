@@ -1,0 +1,34 @@
+# name: ddl/text_key
+
+statement ok
+{"op":"table.create","name":"s","columns":[["k","text"],["n","int"]],"key":"k","format":"parquet"}
+
+statement ok
+{"op":"table.insert_many","table":"s","columns":["k","n"],"values":[["b","B","a","é","aa","","Z"],[1,2,3,4,5,6,7]]}
+
+# Primary-key order is UTF-8 byte order: empty, uppercase, lowercase, then non-ASCII.
+query nosort
+{"op":"query.collect","table":"s","steps":[{"do":"sort","by":[["asc",["col",0]]]}]}
+----
+(empty)	6
+B	2
+Z	7
+a	3
+aa	5
+b	1
+é	4
+
+query nosort
+{"op":"table.get","table":"s","key":"é"}
+----
+é	4
+
+statement error key type does not match schema
+{"op":"table.get","table":"s","key":1}
+
+query nosort
+{"op":"query.collect","table":"s","steps":[{"do":"where","all":[["gt",["col",0],["text","a"]]]},{"do":"sort","by":[["asc",["col",0]]]}]}
+----
+aa	5
+b	1
+é	4

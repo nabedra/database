@@ -1,6 +1,6 @@
 use nabedra_database_server::{
     engine::Engine,
-    protocol::TableDescriptor,
+    protocol::{Operation, Row, TableDescriptor},
     storage::{CatalogFence, IndexedShard, KeyRange, ObjectStore, Storage},
 };
 use uuid::Uuid;
@@ -37,4 +37,19 @@ pub async fn shards<B: ObjectStore>(
         shards.push(located.shard);
     }
     shards
+}
+
+/// `table.insert_many` of these rows, which goes by column.
+#[allow(dead_code)]
+pub fn insert_many(table: &TableDescriptor, rows: &[Row]) -> Operation {
+    let values = table
+        .schema
+        .keys()
+        .map(|name| rows.iter().map(|row| row.get(name)).collect::<Vec<_>>());
+    let payload = serde_json::json!({
+        "table_id": table.id,
+        "columns": table.schema.keys().collect::<Vec<_>>(),
+        "values": values.collect::<Vec<_>>(),
+    });
+    Operation::InsertMany(serde_json::from_value(payload).unwrap())
 }

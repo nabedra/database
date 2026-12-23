@@ -1464,7 +1464,7 @@ impl ReceiverProofs {
             "readiness" => format!(r#"{{"version":1,"challenge":"{}"}}"#, id(11)),
             "dependency_open" | "dependency_close" => format!(r#"{{"version":1,"permit_id":"{}"}}"#, id(10)),
             "drain" => format!(r#"{{"version":1,"drain_id":"{}"}}"#, id(11)),
-            "job" => serde_json::to_string(&json!({"version":1,"cluster_id":id(1),"operation_id":id(6),"job_id":id(8),"attempt_id":id(9),"request_digest":"a".repeat(64),"snapshot":{"catalog_revision":2,"catalog_commit_id":id(15),"catalog_etag":"token"},"ordinal":0,"table":{"id":id(16),"name":"items","schema":{"id":"int64"},"key":"id","format":"parquet"},"task":{"kind":"get","payload":{"file":{"kind":"legacy","payload":{"object":format!("tables/{}/{}.parquet",id(16),id(17)),"row_count":1}},"key":1}}})).unwrap(),
+            "job" => serde_json::to_string(&json!({"version":1,"cluster_id":id(1),"operation_id":id(6),"job_id":id(8),"attempt_id":id(9),"request_digest":"a".repeat(64),"snapshot":{"catalog_revision":2,"catalog_commit_id":id(15),"catalog_etag":"token"},"ordinal":0,"table":{"id":id(16),"name":"items","columns":[["id", "int"]],"key":"id","format":"parquet"},"task":{"kind":"get","payload":{"file":{"kind":"legacy","payload":{"object":format!("tables/{}/{}.parquet",id(16),id(17)),"row_count":1}},"key":1}}})).unwrap(),
             _ => unreachable!(),
         };
         let mut body = if scope == "job" {
@@ -6548,9 +6548,13 @@ async fn c06_f03_parallel_outbound_streams_retain_one_operation_and_transfer_sta
             lower: None,
             upper: None,
         },
-        mutation: super::super::job::RowMutation::InsertMany(crate::protocol::BatchPayload {
-            table_id: expected.table.id,
-            rows: Vec::new(),
+        mutation: super::super::job::RowMutation::InsertMany(super::super::job::ColumnsMutation {
+            rows: 0,
+            payload_bytes: 0,
+            insert: serde_json::from_value(serde_json::json!({
+                "table_id": expected.table.id, "columns": ["id"], "values": [[]],
+            }))
+            .unwrap(),
         }),
         target_bytes: 4096,
     };

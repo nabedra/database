@@ -92,7 +92,7 @@ async fn captured_prepare_null_empty_split_and_range_atomicity() {
             crate::node::job::Effect::Found { value: false },
         ),
         (
-            json!({"kind":"insert_many","payload":{"table_id":f.job.table.id,"rows":[{"id":1,"v":true},{"id":2,"v":true},{"id":3,"v":true}]}}),
+            json!({"kind":"insert_many","payload":{"table_id":f.job.table.id,"columns": ["id", "v"], "values": [[1, 2, 3], [true, true, true]]}}),
             false,
             Some(3),
             crate::node::job::Effect::Count { value: 3 },
@@ -131,7 +131,7 @@ async fn captured_prepare_null_empty_split_and_range_atomicity() {
     lease.dispose().await.unwrap();
     let mut j = prepare(
         &f.job,
-        json!({"kind":"insert_many","payload":{"table_id":f.job.table.id,"rows":[{"id":1,"v":true},{"id":9,"v":true}]}}),
+        json!({"kind":"insert_many","payload":{"table_id":f.job.table.id,"columns": ["id", "v"], "values": [[1, 9], [true, true]]}}),
         false,
     );
     let Task::Prepare { range, .. } = &mut j.task else {
@@ -145,7 +145,7 @@ async fn captured_prepare_null_empty_split_and_range_atomicity() {
     let f = LocalFixture::with_files(2).await;
     let j = prepare(
         &f.job,
-        json!({"kind":"insert_many","payload":{"table_id":f.job.table.id,"rows":[{"id":1,"v":true},{"id":2,"v":true},{"id":3,"v":true}]}}),
+        json!({"kind":"insert_many","payload":{"table_id":f.job.table.id,"columns": ["id", "v"], "values": [[1, 2, 3], [true, true, true]]}}),
         false,
     );
     assert!(f.run(j).await.is_err());

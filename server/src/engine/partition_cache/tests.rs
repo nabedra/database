@@ -431,7 +431,7 @@ async fn u01_u02_captured_get_bypasses_object_read_and_isolates_replacement() {
                 "table.create",
                 json!({
                     "name": "items", "key": "id", "format": "parquet",
-                    "schema": {"id": "int64", "text": "utf8"}
+                    "columns": [["id", "int"], ["text", "text"]]
                 }),
             ),
             fence,

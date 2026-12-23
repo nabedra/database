@@ -233,7 +233,8 @@ async fn escaped_get_streams_between_distinct_pools() {
     other_op.ready().await.unwrap();
     let (j, r) = controls();
     let mut j = serde_json::to_value(j).unwrap();
-    j["table"]["schema"]["s"] = "utf8".into();
+    let columns = j["table"]["columns"].as_array_mut().unwrap();
+    columns.push(serde_json::json!(["s", "text"]));
     let job: Box<JobEnvelope> = Box::new(serde_json::from_value(j).unwrap());
     let mut r = serde_json::to_value(r).unwrap();
     r["result"]["payload"]["found"] = true.into();

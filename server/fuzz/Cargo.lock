@@ -1470,14 +1470,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "nabedra-columnar"
+version = "0.5.1"
+dependencies = [
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-ipc",
+ "arrow-schema",
+ "arrow-select",
+ "chrono",
+ "chrono-tz",
+ "hashbrown",
+ "num-bigint",
+ "regex",
+ "serde",
+ "sha2 0.11.1",
+]
+
+[[package]]
 name = "nabedra-database"
 version = "0.5.1"
 dependencies = [
  "arrow-array",
+ "arrow-buffer",
  "arrow-ipc",
  "arrow-schema",
+ "arrow-select",
  "axum",
  "axum-server",
+ "base64 0.23.1",
  "bytes",
  "clap",
  "clock-bound-client",
@@ -1489,9 +1510,11 @@ dependencies = [
  "hyper-util",
  "libc",
  "mime",
+ "nabedra-columnar",
  "nabedra-protocol",
  "nabedra-resources",
  "nabedra-rt",
+ "nabedra-swim",
  "openraft 0.10.0",
  "parquet",
  "ring",
@@ -1500,10 +1523,12 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "smallvec",
+ "socket2",
  "tokio",
  "tokio-rustls",
  "tokio-util",
  "toml",
+ "tower-service",
  "tracing",
  "tracing-subscriber",
  "uuid",
@@ -1551,6 +1576,7 @@ dependencies = [
  "libfuzzer-sys",
  "nabedra-database",
  "nabedra-events",
+ "nabedra-protocol",
  "serde_json",
  "tokio",
  "tower",
@@ -1570,6 +1596,7 @@ dependencies = [
 name = "nabedra-protocol"
 version = "0.5.1"
 dependencies = [
+ "base64 0.23.1",
  "num-bigint",
  "serde",
  "serde_json",
@@ -1595,6 +1622,16 @@ name = "nabedra-rt"
 version = "0.5.1"
 dependencies = [
  "libc",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "nabedra-swim"
+version = "0.5.1"
+dependencies = [
+ "nabedra-rt",
+ "ring",
  "tokio",
  "uuid",
 ]

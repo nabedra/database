@@ -122,10 +122,7 @@ async fn fixture_with_pool(
 
 async fn insert_many(engine: &Engine<Backend>, table: &TableDescriptor, rows: Vec<Row>) {
     engine
-        .mutate(Operation::InsertMany(BatchPayload {
-            table_id: table.id,
-            rows,
-        }))
+        .mutate(sharded::insert_many(table, &rows))
         .await
         .unwrap();
 }

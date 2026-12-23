@@ -407,7 +407,8 @@ doesn't fit. A question that needs more disk than there is fails with
 | `NABEDRA_TEMP_BYTES` | The most bytes that one query has there. By default nine tenths of what is free on that disk when it starts |
 
 Temporary files are gone when the query ends, fails or is cancelled, and when the
-server is killed. OLTP takes queries of version 1, with `table_id` and `query`.
+server is killed. An OLTP server answers the same requests with fewer steps, and never as Arrow: [the
+plan](../../orm/contract/olap/PLAN.md) lists them.
 
 ## Storage behavior and limits
 
@@ -433,7 +434,7 @@ reconcile the durable decision before choosing another logical write. A complete
 shutdown loses outstanding in-memory work. A table-head PUT already sent can
 still publish before the new run fences it. The ORM sends each write once.
 
-Schemas contain 1 to 128 columns. The base types are `utf8`, signed `int64`, finite `float64` and `bool`. A primary key is required and has type `utf8` or `int64`. A row can omit a nullable column or set it to null. In a partial update, omitting a column preserves its value. Adding a nullable column makes it read as null in older shards. Dropping and re-adding a name assigns the new column a distinct identity. Table and column names are case-sensitive and match `[A-Za-z_][A-Za-z0-9_]{0,63}`.
+A table has 1 to 128 columns, in the order that `table.create` gave them. [The plan](../../orm/contract/olap/PLAN.md) lists their types. A primary key is required and has type `text` or `int`. A row can omit a column whose type ends with `?`, or set it to null. In a partial update, omitting a column preserves its value. An added column reads as null in older shards. Dropping and re-adding a name assigns the new column a distinct identity. Table and column names are case-sensitive and match `[A-Za-z_][A-Za-z0-9_]{0,63}`.
 
 | Resource | Bound |
 | --- | --- |

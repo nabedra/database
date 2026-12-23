@@ -1094,7 +1094,7 @@ impl NativePlanner {
                         .checked_add(
                             self.cpu(owner.clone(), move || {
                                 crate::oltp::query::check_body(
-                                    &*described(&copy.descriptor),
+                                    &copy.descriptor,
                                     protocol::MAX_BODY_BYTES,
                                 )
                             })
@@ -1166,7 +1166,7 @@ impl Serialize for TableList<'_> {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let mut seq = s.serialize_seq(Some(self.0.len()))?;
         for t in self.0 {
-            seq.serialize_element(&*described(&t.descriptor))?;
+            seq.serialize_element(&t.descriptor)?;
         }
         seq.end()
     }

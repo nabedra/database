@@ -116,7 +116,7 @@ mod tests {
         let job=job::parse_job(&serde_json::to_vec(&serde_json::json!({"version":1,
             "cluster_id":Uuid::from_u128(3),"operation_id":Uuid::from_u128(4),"job_id":Uuid::from_u128(5),"attempt_id":Uuid::from_u128(6),"request_digest":"a".repeat(64),
             "snapshot":{"catalog_revision":1,"catalog_commit_id":snapshot,"catalog_etag":"token"},"ordinal":0,
-            "table":{"id":table,"name":"items","schema":{"id":"int64"},"key":"id","format":"parquet"},
+            "table":{"id":table,"name":"items","columns":[["id", "int"]],"key":"id","format":"parquet"},
             "task":{"kind":"get","payload":{"file":{"kind":"legacy","payload":{"object":object,"row_count":1}},"key":1}}})).unwrap()).unwrap();
         assert!(task_bytes(&job).unwrap() <= WorkerResources::default().task_memory_limit_bytes);
         let storage = std::sync::Arc::new(Storage::new(
@@ -170,7 +170,7 @@ mod tests {
         job::parse_job(&serde_json::to_vec(&serde_json::json!({"version":1,
             "cluster_id":Uuid::from_u128(3),"operation_id":Uuid::from_u128(4),"job_id":Uuid::from_u128(5),"attempt_id":Uuid::from_u128(6),"request_digest":"a".repeat(64),
             "snapshot":{"catalog_revision":1,"catalog_commit_id":Uuid::from_u128(2),"catalog_etag":"token"},"ordinal":0,
-            "table":{"id":table,"name":"items","schema":{"id":"int64","payload":"utf8"},"key":"id","format":"parquet"},
+            "table":{"id":table,"name":"items","columns":[["id", "int"], ["payload", "text"]],"key":"id","format":"parquet"},
             "task":{"kind":"get","payload":{"file":file,"key":1}}})).unwrap()).unwrap()
     }
 
@@ -203,7 +203,7 @@ mod tests {
             .collect();
         let key = ObjectKey::partition(table, Uuid::from_u128(9), 0);
         let descriptor: TableDescriptor = serde_json::from_value(serde_json::json!({
-            "id": table, "name": "items", "schema": {"id": "int64", "payload": "utf8"},
+            "id": table, "name": "items", "columns": [["id", "int"], ["payload", "text"]],
             "key": "id", "format": "parquet"
         }))
         .unwrap();

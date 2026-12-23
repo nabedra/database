@@ -149,7 +149,7 @@ impl World {
             &writer,
             "table.create",
             json!({
-                "name": "items", "schema": {"id": "int64", "text": "utf8"},
+                "name": "items", "columns": [["id", "int"], ["text", "text"]],
                 "key": "id", "format": "parquet"
             }),
         )
@@ -185,26 +185,18 @@ impl World {
             let take = (1 + g.below(16) as usize).min(rest.len());
             let (chunk, tail) = rest.split_at(take);
             rest = tail;
-            let rows: Vec<Value> = chunk
+            let texts: Vec<String> = chunk
                 .iter()
-                .map(|key| {
-                    let text = format!("r{key}-{}", g.ascii(12));
-                    json!({"id": key, "text": text})
-                })
+                .map(|key| format!("r{key}-{}", g.ascii(12)))
                 .collect();
             operation(
                 &world.writer,
                 "table.insert_many",
-                json!({"table_id": world.table, "rows": rows}),
+                json!({"table_id": world.table, "columns": ["id", "text"], "values": [chunk, texts]}),
             )
             .await
             .unwrap();
-            for row in rows {
-                world.model.insert(
-                    row["id"].as_i64().unwrap(),
-                    row["text"].as_str().unwrap().to_owned(),
-                );
-            }
+            world.model.extend(chunk.iter().copied().zip(texts));
         }
         world
     }

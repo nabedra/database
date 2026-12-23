@@ -43,7 +43,9 @@ use crate::{
             WorkerEnrollment, WorkerIdentity,
         },
     },
-    protocol::{ColumnType, ErrorCode, Key, Outcome, ProtocolError, Schema, TableDescriptor, TableFormat},
+    protocol::{
+        ColumnType, ErrorCode, Key, Outcome, ProtocolError, Schema, TableDescriptor, TableFormat,
+    },
 };
 use openraft::type_config::async_runtime::watch::WatchReceiver;
 use sha2::{Digest as _, Sha256};
@@ -213,13 +215,12 @@ fn descriptor(table: Uuid) -> TableDescriptor {
     TableDescriptor {
         id: table,
         name: "items".into(),
-        schema: Schema::declared(vec![
+        schema: Schema::from_iter(vec![
             ("id".to_string(), ColumnType::Int64),
             ("value".to_string(), ColumnType::Int64),
             ("tag".to_string(), ColumnType::Utf8),
             ("score".to_string(), ColumnType::Float64),
-        ])
-        .unwrap(),
+        ]),
         key: "id".into(),
         format: TableFormat::Parquet,
         nullable_columns: Default::default(),
@@ -313,7 +314,7 @@ impl Cluster {
                 dir.0.join(format!("pool{node}")),
                 PoolIdentity {
                     engine: "oltp".into(),
-                    pool_format_version: 2,
+                    pool_format_version: crate::oltp::pool::POOL_FORMAT_VERSION,
                     cluster_id,
                     worker_id: worker.worker_id,
                     pool_id: members[&node].pool_id,
@@ -541,7 +542,8 @@ impl Cluster {
         operation: &str,
         payload: serde_json::Value,
     ) -> DirectResponse {
-        self.run(voter, nabedra_rt::ids::uuid_v4(), operation, payload).await
+        self.run(voter, nabedra_rt::ids::uuid_v4(), operation, payload)
+            .await
     }
     fn row_key(&self, id: i64) -> MvccKey {
         MvccKey::Row {
@@ -2743,7 +2745,8 @@ async fn o06_d05_rd1_a_leader_without_a_quorum_serves_no_read() {
     }
     assert!(
         !matches!(
-            nabedra_rt::time::timeout(Duration::from_secs(5), consensus.lease_read_position()).await,
+            nabedra_rt::time::timeout(Duration::from_secs(5), consensus.lease_read_position())
+                .await,
             Ok(Ok(_))
         ),
         "no lease position without a quorum"

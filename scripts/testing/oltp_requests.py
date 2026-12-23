@@ -14,7 +14,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'server/tests'), str(ROOT / 'orm/python/src')]
-from oltp_direct_cluster import Http, operation, uid
+from oltp_direct_cluster import Http, call, operation, uid
 
 OPERATIONS = '/v1/operations'
 ROWS_PER_CATEGORY = 20
@@ -82,6 +82,26 @@ class Forms:
         return self.where('category', category, [self.row(category + n * categories) for n in range(ROWS_PER_CATEGORY)])
 
 
+def create_index(url, token, table, name, column, covering):
+    index_id, build_id = uid(), uid()
+    definition = dict(table_id=table, index_id=index_id, name=name, columns=[column], covering=covering)
+
+    def ask(kind, payload, request_id=None):
+        return call(url, '/v1/cluster/operations', operation(kind, payload, request_id), token=token, timeout=180)
+
+    status, reply = ask('storage.index.create', definition, build_id)
+    assert status == 200, reply
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline:
+        status, reply = ask('storage.index.status', dict(table_id=table, index_id=index_id, build_id=build_id, attempt=1))
+        if status == 200 and reply['data']['state'] == 'ready':
+            return
+        # A status read can meet the write that makes the index ready.
+        assert status in (200, 429, 503), reply
+        time.sleep(0.5)
+    raise AssertionError(f'the index {name} is not ready after 2 minutes')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary', type=Path, required=True)
@@ -92,7 +112,6 @@ def main():
     args = parser.parse_args()
     os.environ['NABEDRA_TEST_DIRECT_OLTP'] = args.direct
     from oltp_runtime_acceptance import RuntimeServer, wait_direct_active
-    from oltp_upgrade_acceptance import create_index
 
     args.output.mkdir(parents=True, exist_ok=True)
     kinds = ('get', 'update', 'insert', 'query_key', 'query_index')
@@ -105,8 +124,7 @@ def main():
             forms = Forms(client, args.rows)
             forms.create()
             # On the empty table: building an index of this many rows takes longer than the rest of the round.
-            table = argparse.Namespace(id=forms.table)
-            create_index(server.url, token, table, 'by_category', 'category', ['label'])
+            create_index(server.url, token, forms.table, 'by_category', 'category', ['label'])
             for start in range(0, args.rows, 1_000):
                 name, payload, count = forms.insert([forms.row(key) for key in range(start, min(start + 1_000, args.rows))])
                 assert forms.data(name, payload) == count

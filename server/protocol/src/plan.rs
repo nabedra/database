@@ -26,6 +26,9 @@ pub const MAX_PLAN_COLUMNS: usize = 1024;
 /// Functions, columns and values in one plan.
 pub const MAX_PLAN_EXPRESSIONS: usize = 100_000;
 pub const MAX_EXPRESSION_DEPTH: usize = 64;
+/// Bytes that reading a plan takes at most for each byte of its text. A number of one digit is the
+/// worst: 2 bytes with its comma, and a node with a text of its own once it is read.
+pub const PLAN_READ_FACTOR: usize = 40;
 /// A join or a union inside the other side of a join or a union.
 pub const MAX_SOURCE_DEPTH: usize = 8;
 const MAX_NAME_BYTES: usize = 256;

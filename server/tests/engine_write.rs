@@ -273,10 +273,7 @@ fn insert(table: &TableDescriptor, row: Row) -> Operation {
     })
 }
 fn batch(table: &TableDescriptor, rows: Vec<Row>) -> Operation {
-    Operation::InsertMany(BatchPayload {
-        table_id: table.id,
-        rows,
-    })
+    sharded::insert_many(table, &rows)
 }
 fn upsert(table: &TableDescriptor, row: Row) -> Operation {
     Operation::Upsert(RowPayload {

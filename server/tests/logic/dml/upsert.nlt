@@ -1,7 +1,7 @@
 # name: dml/upsert
 
 statement ok
-{"op":"table.create","name":"t","schema":{"id":"int64","v":"utf8","f":"float64","b":"bool"},"key":"id","format":"parquet"}
+{"op":"table.create","name":"t","columns":[["id","int"],["v","text"],["f","float"],["b","bool"]],"key":"id","format":"parquet"}
 
 query nosort
 {"op":"table.upsert","table":"t","row":{"id":1,"v":"new","f":1.0,"b":true}}
@@ -15,11 +15,11 @@ statement error complete row must contain every schema column
 {"op":"table.upsert","table":"t","row":{"id":1,"v":"partial"}}
 
 query nosort
-{"op":"query.collect","table":"t"}
+{"op":"query.collect","table":"t","steps":[{"do":"sort","by":[["asc",["col",0]]]}]}
 ----
-false	-2.5	1	replaced
+1	replaced	-2.5	false
 
 query nosort
-{"op":"query.count","table":"t"}
+{"op":"query.count","table":"t","steps":[]}
 ----
 1

@@ -62,10 +62,10 @@ impl Spec {
             Self::Insert(k, v) => ("table.insert", json!({"table_id":table,"row":row(*k,v)})),
             Self::Upsert(k, v) => ("table.upsert", json!({"table_id":table,"row":row(*k,v)})),
             Self::Delete(k) => ("table.delete", json!({"table_id":table,"key":k})),
-            Self::Batch(rows) => (
-                "table.insert_many",
-                json!({"table_id":table,"rows":rows.iter().map(|(k,v)|row(*k,v)).collect::<Vec<_>>()}),
-            ),
+            Self::Batch(rows) => ("table.insert_many", {
+                let (keys, texts): (Vec<_>, Vec<_>) = rows.iter().cloned().unzip();
+                json!({"table_id":table,"columns":["id","text"],"values":[keys,texts]})
+            }),
             Self::Get(k) => ("table.get", json!({"table_id":table,"key":k})),
         };
         serde_json::to_vec(&json!({"request_id":request,"operation":operation,"payload":payload}))
@@ -788,7 +788,7 @@ async fn u03_seeded_queue_resources_membership_and_fenced_catalog_match_serial_o
             .await
             .unwrap();
         let setup = id((seed as u128) << 64);
-        let body=serde_json::to_vec(&json!({"request_id":setup,"operation":"table.create","payload":{"name":"items","schema":{"id":"int64","text":"utf8"},"key":"id","format":"parquet"}})).unwrap();
+        let body=serde_json::to_vec(&json!({"request_id":setup,"operation":"table.create","payload":{"name":"items","columns":[["id", "int"], ["text", "text"]],"key":"id","format":"parquet"}})).unwrap();
         let created = engine
             .execute_table_request(&body, fence, None)
             .await
@@ -1114,10 +1114,10 @@ async fn u01_q01_q02_cpu_saturated_local_router_retains_every_accepted_query() {
         false,
     )
     .unwrap();
-    let created=router_exchange(app.clone(),"/v1/operations",Some(json!({"request_id":id(1),"operation":"table.create","payload":{"name":"items","schema":{"id":"int64","text":"utf8"},"key":"id","format":"parquet"}})),true).await;
+    let created=router_exchange(app.clone(),"/v1/operations",Some(json!({"request_id":id(1),"operation":"table.create","payload":{"name":"items","columns":[["id", "int"], ["text", "text"]],"key":"id","format":"parquet"}})),true).await;
     assert_eq!(created.0, 200);
     let table = created.1["data"]["id"].clone();
-    let inserted=router_exchange(app.clone(),"/v1/operations",Some(json!({"request_id":id(2),"operation":"table.insert_many","payload":{"table_id":table,"rows":[{"id":1,"text":"a"},{"id":2,"text":"b"},{"id":3,"text":"c"}]}})),true).await;
+    let inserted=router_exchange(app.clone(),"/v1/operations",Some(json!({"request_id":id(2),"operation":"table.insert_many","payload":{"table_id":table,"columns": ["id", "text"], "values": [[1, 2, 3], ["a", "b", "c"]]}})),true).await;
     assert_eq!(inserted.0, 200);
     // Observe that all detached warm-up admission guards settled without stopping
     // the executor that will own the subsequently queued queries.

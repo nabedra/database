@@ -133,7 +133,7 @@ async fn exercise_shared_worker(two_workers: bool, partition_outage: bool) {
  worker.queue.install_fixture_queue(RequestQueue::new_olap(fence.run_id,1,root.revision,QueueLimits{max_pending_requests:64,max_queue_bytes_per_replica:16<<20,max_retained_result_bytes_per_worker:16<<20,result_retention_ms:300000},root.nodes.iter().map(|n|n.node_id).collect()).unwrap());
  let mut app=Router::new();for path in ["operations","jobs","dependencies/open","dependencies/close"] {app=app.route(&format!("/internal/v1/{path}"),post(internal));}let worker_for_server=worker.clone();let server=nabedra_rt::task::spawn(async move { axum::serve(listener,app.with_state(worker_for_server)).await.unwrap() });
     let request_id = id(100);
-    let body=serde_json::to_vec(&json!({"request_id":request_id,"operation":"table.create","payload":{"name":"same","schema":{"id":"int64","value":"utf8"},"key":"id","format":"parquet"}})).unwrap();
+    let body=serde_json::to_vec(&json!({"request_id":request_id,"operation":"table.create","payload":{"name":"same","columns":[["id", "int"], ["value", "text"]],"key":"id","format":"parquet"}})).unwrap();
 
     let tenants = [&a, &b];
     let table_id = Box::pin(check_metadata(

@@ -22,7 +22,7 @@ use nabedra_database_server::{
     storage::{Namespace, Storage},
     worker_pool::{WorkerPool, WorkerThreads},
 };
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -227,8 +227,6 @@ fn parse(text: &str) -> Result<File, String> {
 struct Translator {
     prefix: String,
     tables: BTreeMap<String, String>,
-    /// The columns of each table with their types, in order, and its key.
-    columns: BTreeMap<String, (Vec<(String, String)>, String)>,
 }
 
 impl Translator {
@@ -236,7 +234,6 @@ impl Translator {
         Self {
             prefix: prefix.into(),
             tables: BTreeMap::new(),
-            columns: BTreeMap::new(),
         }
     }
 
@@ -249,65 +246,57 @@ impl Translator {
         let Some(Value::String(op)) = payload.remove("op") else {
             return Err("operation needs a string `op`".into());
         };
-        if let Some(Value::String(name)) = payload.remove("table") {
-            let id = self
-                .tables
-                .get(&name)
-                .map_or(MISSING_TABLE_ID, String::as_str);
-            payload.insert("table_id".into(), Value::String(id.into()));
+        let table = payload.remove("table");
+        if let Some(Value::String(name)) = &table
+            && !payload.contains_key("steps")
+        {
+            payload.insert("table_id".into(), self.id(name));
         }
         if (op == "table.create" || op == "table.describe")
             && let Some(Value::String(name)) = payload.get_mut("name")
         {
             *name = format!("{}{name}", self.prefix);
         }
-        if op.starts_with("query.") && !payload.contains_key("query") {
-            let table = payload.remove("table_id").unwrap_or(Value::Null);
-            payload = self.plan(&table, &payload);
+        if op.starts_with("query.") {
+            if let Some(steps) = payload.remove("steps") {
+                payload.insert(
+                    "plan".into(),
+                    json!({"version": 2, "from": {"table": table}, "steps": steps}),
+                );
+            }
+            if let Some(plan) = payload.get_mut("plan") {
+                self.identify(plan);
+            }
         }
         Ok((op, Value::Object(payload)))
     }
 
-    /// The plan of a query that is written with `select`, `filter`, `order_by` and `limit`. Rows with
-    /// the same value are in the order of the key.
-    fn plan(&self, table: &Value, query: &Map<String, Value>) -> Map<String, Value> {
-        let none = (Vec::new(), String::new());
-        let (columns, key) = table
-            .as_str()
-            .and_then(|id| self.columns.get(id))
-            .unwrap_or(&none);
-        let column = |name: &Value| {
-            let at = columns
-                .iter()
-                .position(|(one, _)| name.as_str() == Some(one));
-            json!(["col", at.unwrap_or(columns.len())])
-        };
-        let mut steps = Vec::new();
-        if let Some(filter) = query.get("filter") {
-            steps.push(json!({"do": "where", "all": [condition(filter, columns, &column)]}));
-        }
-        if !columns.is_empty() {
-            let mut by = Vec::new();
-            if let Some(order) = query.get("order_by") {
-                let descending = order["desc"] == true;
-                let way = if descending { "desc" } else { "asc" };
-                by.push(json!([way, column(&order["column"])]));
+    fn id(&self, name: &str) -> Value {
+        let id = self
+            .tables
+            .get(name)
+            .map_or(MISSING_TABLE_ID, String::as_str);
+        id.into()
+    }
+
+    /// Writes the ID of each table that a plan names, also in the plans it joins.
+    fn identify(&self, part: &mut Value) {
+        match part {
+            Value::Array(steps) => steps.iter_mut().for_each(|step| self.identify(step)),
+            Value::Object(plan) => {
+                if let Some(table) = plan.get_mut("from").and_then(|from| from.get_mut("table"))
+                    && let Some(name) = table.as_str()
+                {
+                    *table = self.id(name);
+                }
+                for inner in ["steps", "with"] {
+                    if let Some(inner) = plan.get_mut(inner) {
+                        self.identify(inner);
+                    }
+                }
             }
-            by.push(json!(["asc", column(&json!(key))]));
-            steps.push(json!({"do": "sort", "by": by}));
+            _ => {}
         }
-        if let Some(rows) = query.get("limit") {
-            steps.push(json!({"do": "limit", "rows": rows}));
-        }
-        if let Some(Value::Array(select)) = query.get("select") {
-            let select: Vec<_> = select
-                .iter()
-                .map(|name| json!([name, column(name)]))
-                .collect();
-            steps.push(json!({"do": "select", "columns": select}));
-        }
-        let plan = json!({"plan": {"version": 2, "from": {"table": table}, "steps": steps}});
-        plan.as_object().unwrap().clone()
     }
 
     fn observe(&mut self, op: &str, data: &Value) {
@@ -317,15 +306,6 @@ impl Translator {
         {
             let logical = name.strip_prefix(&self.prefix).unwrap_or(name);
             self.tables.insert(logical.into(), id.clone());
-            let mut columns: Vec<(String, String)> = data["schema"]
-                .as_object()
-                .into_iter()
-                .flatten()
-                .map(|(name, kind)| (name.clone(), kind.as_str().unwrap_or("?").into()))
-                .collect();
-            columns.sort();
-            let key = data["key"].as_str().unwrap_or("?").into();
-            self.columns.insert(id.clone(), (columns, key));
         }
     }
 
@@ -336,15 +316,12 @@ impl Translator {
     fn descriptor_row(&self, d: &Value) -> Result<Vec<String>, String> {
         let name = d["name"].as_str().ok_or("descriptor without name")?;
         let key = d["key"].as_str().ok_or("descriptor without key")?;
-        let schema = d["schema"].as_object().ok_or("descriptor without schema")?;
-        let mut columns: Vec<_> = schema.iter().collect();
-        columns.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-        let schema = columns
+        let columns = pairs(&d["columns"])?
             .iter()
-            .map(|(c, t)| format!("{c}:{}", t.as_str().unwrap_or("?")))
+            .map(|(name, kind)| format!("{name}:{kind}"))
             .collect::<Vec<_>>()
             .join(",");
-        Ok(vec![render_string(self.logical(name)), key.into(), schema])
+        Ok(vec![render_string(self.logical(name)), key.into(), columns])
     }
 
     fn render(&self, op: &str, payload: &Value, data: &Value) -> Result<Vec<Vec<String>>, String> {
@@ -370,19 +347,28 @@ impl Translator {
                 Ok(rows)
             }
             "query.collect" => {
-                let columns = data["columns"].as_array().ok_or("no columns")?;
-                let values = data["values"].as_array().ok_or("no values")?;
+                let columns = pairs(&data["columns"])?;
+                let values = data["values"].as_array().ok_or("result without values")?;
                 let asked = payload["plan"]["steps"].as_array().and_then(|steps| {
                     let last = steps.last().filter(|last| last["do"] == "select")?;
                     last["columns"].as_array()
                 });
                 if asked.is_some_and(|asked| {
-                    asked.len() != columns.len()
-                        || asked.iter().zip(columns).any(|(a, b)| a[0] != b[0])
+                    !asked
+                        .iter()
+                        .map(|one| one[0].as_str())
+                        .eq(columns.iter().map(|one| Some(one.0)))
                 }) {
                     return Err(format!("expected columns {asked:?}, got {columns:?}"));
                 }
                 let rows = values.first().and_then(Value::as_array).map_or(0, Vec::len);
+                let even = |one: &Value| one.as_array().is_some_and(|one| one.len() == rows);
+                if values.len() != columns.len() || !values.iter().all(even) {
+                    return Err(format!(
+                        "wrong result: {} columns, {values:?}",
+                        columns.len()
+                    ));
+                }
                 (0..rows)
                     .map(|row| values.iter().map(|one| render_value(&one[row])).collect())
                     .collect()
@@ -404,38 +390,16 @@ impl Translator {
     }
 }
 
-fn condition(
-    filter: &Value,
-    columns: &[(String, String)],
-    column: &impl Fn(&Value) -> Value,
-) -> Value {
-    let inner = |one: &Value| condition(one, columns, column);
-    let joined =
-        |args: &Value| -> Vec<Value> { args.as_array().into_iter().flatten().map(inner).collect() };
-    match filter["op"].as_str().unwrap_or("?") {
-        "not" => json!(["not", inner(&filter["arg"])]),
-        op @ ("and" | "or") => {
-            let always = json!(["bool", op == "and"]);
-            let all = joined(&filter["args"]).into_iter();
-            all.reduce(|a, b| json!([op, a, b])).unwrap_or(always)
-        }
-        "is_null" => json!(["is_null", column(&filter["column"])]),
-        "is_not_null" => json!(["not", ["is_null", column(&filter["column"])]]),
-        op => {
-            let kind = columns
-                .iter()
-                .find(|(name, _)| filter["column"] == **name)
-                .map_or("?", |(_, kind)| kind);
-            let value = match &filter["value"] {
-                Value::Number(n) if n.is_f64() || kind == "float64" => json!(["float", n]),
-                Value::Number(n) => json!(["int", n.to_string()]),
-                Value::Bool(b) => json!(["bool", b]),
-                Value::Null => json!(["null", "text"]),
-                other => json!(["text", other]),
-            };
-            json!([op, column(&filter["column"]), value])
-        }
-    }
+/// The names and types of `[[name, type]…]`.
+fn pairs(columns: &Value) -> Result<Vec<(&str, &str)>, String> {
+    columns
+        .as_array()
+        .and_then(|all| {
+            all.iter()
+                .map(|one| Some((one[0].as_str()?, one[1].as_str()?)))
+                .collect()
+        })
+        .ok_or_else(|| "columns are not pairs of a name and a type".into())
 }
 
 fn render_string(s: &str) -> String {
@@ -885,10 +849,10 @@ const BASE: &str = "# name: sensitivity
 require olap
 
 statement ok
-{\"op\":\"table.create\",\"name\":\"t\",\"schema\":{\"id\":\"int64\",\"v\":\"utf8\"},\"key\":\"id\",\"format\":\"parquet\"}
+{\"op\":\"table.create\",\"name\":\"t\",\"columns\":[[\"id\", \"int\"], [\"v\", \"text\"]],\"key\":\"id\",\"format\":\"parquet\"}
 
 statement ok
-{\"op\":\"table.insert_many\",\"table\":\"t\",\"rows\":[{\"id\":1,\"v\":\"b\"},{\"id\":2,\"v\":\"a\"}]}
+{\"op\":\"table.insert_many\",\"table\":\"t\",\"columns\": [\"id\", \"v\"], \"values\": [[1, 2], [\"b\", \"a\"]]}
 ";
 
 async fn failures_of(extra: &str) -> Vec<String> {
@@ -904,12 +868,12 @@ async fn failures_of(extra: &str) -> Vec<String> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sensitivity_correct_answers_pass() {
     let ok = failures_of(
-        "query nosort\n{\"op\":\"query.collect\",\"table\":\"t\",\"order_by\":{\"column\":\"v\",\"desc\":false}}\n----\n1\tb\n2\ta\n",
+        "query nosort\n{\"op\":\"query.collect\",\"table\":\"t\",\"steps\":[{\"do\":\"sort\",\"by\":[[\"asc\",[\"col\",1]]]}]}\n----\n1\tb\n2\ta\n",
     )
     .await;
     assert_eq!(ok.len(), 1, "a wrong-order guard must fail: {ok:?}");
     let ok = failures_of(
-        "query nosort\n{\"op\":\"query.collect\",\"table\":\"t\",\"order_by\":{\"column\":\"v\",\"desc\":false}}\n----\n2\ta\n1\tb\n\nquery rowsort label-x\n{\"op\":\"query.collect\",\"table\":\"t\",\"select\":[\"id\"]}\n\nquery rowsort label-x\n{\"op\":\"query.collect\",\"table\":\"t\",\"select\":[\"id\"],\"filter\":{\"op\":\"ge\",\"column\":\"id\",\"value\":0}}\n",
+        "query nosort\n{\"op\":\"query.collect\",\"table\":\"t\",\"steps\":[{\"do\":\"sort\",\"by\":[[\"asc\",[\"col\",1]]]}]}\n----\n2\ta\n1\tb\n\nquery rowsort label-x\n{\"op\":\"query.collect\",\"table\":\"t\",\"steps\":[{\"do\":\"select\",\"columns\":[[\"id\",[\"col\",0]]]}]}\n\nquery rowsort label-x\n{\"op\":\"query.collect\",\"table\":\"t\",\"steps\":[{\"do\":\"where\",\"all\":[[\"ge\",[\"col\",0],[\"int\",\"0\"]]]},{\"do\":\"select\",\"columns\":[[\"id\",[\"col\",0]]]}]}\n",
     )
     .await;
     assert!(ok.is_empty(), "{ok:?}");
@@ -918,7 +882,7 @@ async fn sensitivity_correct_answers_pass() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sensitivity_wrong_expected_row_fails() {
     let failures = failures_of(
-        "query rowsort\n{\"op\":\"query.collect\",\"table\":\"t\"}\n----\n1\tb\n2\tWRONG\n",
+        "query rowsort\n{\"op\":\"query.collect\",\"table\":\"t\",\"steps\":[]}\n----\n1\tb\n2\tWRONG\n",
     )
     .await;
     assert_eq!(failures.len(), 1, "{failures:?}");
@@ -930,13 +894,14 @@ async fn sensitivity_wrong_expected_row_fails() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sensitivity_row_order_under_nosort_fails() {
     // Primary-key order is 1, 2; the expected block lists 2, 1.
-    let failures =
-        failures_of("query nosort\n{\"op\":\"query.collect\",\"table\":\"t\"}\n----\n2\ta\n1\tb\n")
-            .await;
+    let failures = failures_of(
+        "query nosort\n{\"op\":\"query.collect\",\"table\":\"t\",\"steps\":[]}\n----\n2\ta\n1\tb\n",
+    )
+    .await;
     assert_eq!(failures.len(), 1, "{failures:?}");
     // The same rows pass under rowsort.
     let failures = failures_of(
-        "query rowsort\n{\"op\":\"query.collect\",\"table\":\"t\"}\n----\n2\ta\n1\tb\n",
+        "query rowsort\n{\"op\":\"query.collect\",\"table\":\"t\",\"steps\":[]}\n----\n2\ta\n1\tb\n",
     )
     .await;
     assert!(failures.is_empty(), "{failures:?}");
@@ -945,7 +910,7 @@ async fn sensitivity_row_order_under_nosort_fails() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sensitivity_label_disagreement_fails() {
     let failures = failures_of(
-        "query rowsort label-x\n{\"op\":\"query.collect\",\"table\":\"t\",\"select\":[\"id\"]}\n\nquery rowsort label-x\n{\"op\":\"query.collect\",\"table\":\"t\",\"select\":[\"id\"],\"filter\":{\"op\":\"gt\",\"column\":\"id\",\"value\":1}}\n",
+        "query rowsort label-x\n{\"op\":\"query.collect\",\"table\":\"t\",\"steps\":[{\"do\":\"select\",\"columns\":[[\"id\",[\"col\",0]]]}]}\n\nquery rowsort label-x\n{\"op\":\"query.collect\",\"table\":\"t\",\"steps\":[{\"do\":\"where\",\"all\":[[\"gt\",[\"col\",0],[\"int\",\"1\"]]]},{\"do\":\"select\",\"columns\":[[\"id\",[\"col\",0]]]}]}\n",
     )
     .await;
     assert_eq!(failures.len(), 1, "{failures:?}");
@@ -959,7 +924,7 @@ async fn sensitivity_label_disagreement_fails() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sensitivity_wrong_hash_and_error_fail() {
     let failures = failures_of(
-        "query rowsort hash\n{\"op\":\"query.collect\",\"table\":\"t\"}\n----\n4 values hashing to 00\n\nstatement error not_found\n{\"op\":\"query.count\",\"table\":\"t\"}\n\nstatement error validation_error\n{\"op\":\"query.count\",\"table\":\"nope\"}\n",
+        "query rowsort hash\n{\"op\":\"query.collect\",\"table\":\"t\",\"steps\":[]}\n----\n4 values hashing to 00\n\nstatement error not_found\n{\"op\":\"query.count\",\"table\":\"t\",\"steps\":[]}\n\nstatement error validation_error\n{\"op\":\"query.count\",\"table\":\"nope\",\"steps\":[]}\n",
     )
     .await;
     assert_eq!(failures.len(), 3, "{failures:?}");
@@ -1002,16 +967,20 @@ fn rendering_and_translation() {
     let mut tr = Translator::new("p_");
     tr.observe(
         "table.create",
-        &json!({"name": "p_t", "id": "abc", "schema": {"id": "int64"}, "key": "id"}),
+        &json!({"name": "p_t", "id": "abc", "columns": [["id", "int"]], "key": "id"}),
     );
     let (op, payload) = tr
-        .translate(r#"{"op":"query.count","table":"t","limit":3}"#)
+        .translate(
+            r#"{"op":"query.count","table":"t","steps":[
+                {"do":"union","with":{"from":{"table":"gone"},"steps":[]}},{"do":"limit","rows":3}]}"#,
+        )
         .unwrap();
     assert_eq!(op, "query.count");
     assert_eq!(
         payload,
         json!({"plan":{"version":2,"from":{"table":"abc"},"steps":[
-            {"do":"sort","by":[["asc",["col",0]]]},{"do":"limit","rows":3}]}})
+            {"do":"union","with":{"from":{"table":MISSING_TABLE_ID},"steps":[]}},
+            {"do":"limit","rows":3}]}})
     );
     let (_, payload) = tr
         .translate(r#"{"op":"table.get","table":"missing","key":1}"#)
@@ -1021,6 +990,12 @@ fn rendering_and_translation() {
         .translate(r#"{"op":"table.describe","name":"t"}"#)
         .unwrap();
     assert_eq!(payload["name"], "p_t");
+    let uneven = json!({"columns":[["id","int"],["extra","int"]],"values":[[2]],"next":null});
+    assert!(
+        tr.render("query.collect", &json!({}), &uneven)
+            .unwrap_err()
+            .starts_with("wrong result")
+    );
     let asked = json!({"plan":{"steps":[{"do":"select","columns":[["id",["col",0]]]}]}});
     let other = json!({"columns":[["extra","int"]],"values":[[2]],"next":null});
     assert!(

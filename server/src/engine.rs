@@ -23,7 +23,6 @@ pub(crate) use kept_files::KeptFiles;
 pub use mutation::MutationResult;
 pub(crate) use mutation::{
     Change, ChangeSize, create_descriptor, evolve_snapshot, staged_part_memory,
-    validate_row_mutation,
 };
 pub(crate) use partition::row_key;
 pub(crate) use partition::validate_partition_rows;

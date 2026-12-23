@@ -1,0 +1,1 @@
+{"version":2,"from":{"table":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"},"steps":[{"do":"where","all":[["le",["col",1],["float",-0.0]]]}]}

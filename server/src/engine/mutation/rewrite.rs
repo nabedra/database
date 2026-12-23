@@ -1,7 +1,6 @@
 //! Bounded replacement of one captured partition.
 use super::{
     Change, ChangeSize, MutationResult, RowKey, apply, cell, error, merge, row_key, same_scalar,
-    validate_row_mutation,
 };
 use crate::{
     engine::{partition, point::BatchRow},
@@ -199,18 +198,13 @@ fn edits<'a>(
     operation: &'a Operation,
     point: impl FnOnce(&Key) -> Result<Option<Row>, ProtocolError>,
 ) -> Result<(MutationResult, Vec<Edit<'a>>), ProtocolError> {
-    validate_row_mutation(table, operation)?;
+    operation.validate_for_table(table)?;
     let insert = |row: &'a Row| Edit {
         key: row_key(table, row),
         value: EditValue::Insert(row),
     };
     let result = match operation {
         Operation::Insert(p) => (MutationResult::Null, vec![insert(&p.row)]),
-        Operation::InsertMany(p) => {
-            let mut edits: Vec<_> = p.rows.iter().map(insert).collect();
-            edits.sort_unstable_by(|a, b| a.key.cmp(&b.key));
-            (MutationResult::Count(edits.len()), edits)
-        }
         Operation::Upsert(p) => {
             let key = partition::row_key(table, &p.row);
             let unchanged = point(&key)?.is_some_and(|row| {

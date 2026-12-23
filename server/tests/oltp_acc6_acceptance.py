@@ -74,7 +74,7 @@ def o02(binary, test_executable):
         original = json.loads(manifest.read_text())
         for field, foreign, diagnostic in (
                 ('engine', 'olap', 'identity mismatch'),
-                ('pool_format_version', 1, 'pool_format_version 1')):
+                ('pool_format_version', 2, 'pool_format_version 2')):
             changed = json.dumps({**original, field: foreign})
             manifest.write_text(changed)
             refused = subprocess.run(

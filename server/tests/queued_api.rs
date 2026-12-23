@@ -39,7 +39,7 @@ async fn send(app: Router, path: &str, body: Option<Value>, token: &str) -> (Sta
     (status, serde_json::from_slice(&bytes).unwrap())
 }
 fn create(id: Uuid, name: &str) -> Value {
-    json!({"request_id":id,"operation":"table.create","payload":{"name":name,"schema":{"id":"int64"},"key":"id","format":"parquet"}})
+    json!({"request_id":id,"operation":"table.create","payload":{"name":name,"columns":[["id", "int"]],"key":"id","format":"parquet"}})
 }
 fn gate_read(storage: &Storage<Fake>, namespace: &str, key: ObjectKey) -> Arc<ReadGate> {
     let gate = Arc::new(ReadGate::default());
@@ -581,7 +581,7 @@ async fn q06_large_rows_come_in_parts() {
         operations,
         Some(
             json!({"request_id":Uuid::new_v4(),"operation":"table.create",
-            "payload":{"name":"items","schema":{"id":"int64","payload":"utf8"},
+            "payload":{"name":"items","columns":[["id", "int"], ["payload", "text"]],
                        "key":"id","format":"parquet"}}),
         ),
         token,

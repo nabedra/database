@@ -1,13 +1,13 @@
 # name: types/int_extremes
 
 statement ok
-{"op":"table.create","name":"i","schema":{"id":"int64","x":"int64"},"key":"id","format":"parquet"}
+{"op":"table.create","name":"i","columns":[["id","int"],["x","int"]],"key":"id","format":"parquet"}
 
 statement ok
-{"op":"table.insert_many","table":"i","rows":[{"id":9223372036854775807,"x":1},{"id":-9223372036854775808,"x":2},{"id":0,"x":3},{"id":-1,"x":4}]}
+{"op":"table.insert_many","table":"i","columns":["id","x"],"values":[[9223372036854775807,-9223372036854775808,0,-1],[1,2,3,4]]}
 
 query nosort
-{"op":"query.collect","table":"i"}
+{"op":"query.collect","table":"i","steps":[{"do":"sort","by":[["asc",["col",0]]]}]}
 ----
 -9223372036854775808	2
 -1	4
@@ -29,7 +29,7 @@ statement error validation_error
 {"op":"table.insert","table":"i","row":{"id":1,"x":1e3}}
 
 query nosort
-{"op":"query.collect","table":"i","select":["x"],"order_by":{"column":"id","desc":true}}
+{"op":"query.collect","table":"i","steps":[{"do":"sort","by":[["desc",["col",0]]]},{"do":"select","columns":[["x",["col",1]]]}]}
 ----
 1
 3

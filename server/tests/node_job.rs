@@ -17,7 +17,7 @@ fn job(task: Value) -> Value {
         "request_digest":"a".repeat(64),"snapshot":{"catalog_revision":2,
         "catalog_commit_id":"00000000-0000-0000-0000-000000000005","catalog_etag":"\"token\""},
         "ordinal":0,"table":{"id":"00000000-0000-0000-0000-000000000006","name":"items",
-        "schema":{"id":"int64","score":"float64"},"key":"id","format":"parquet"},"task":task})
+        "columns":[["id", "int"], ["score", "float"]],"key":"id","format":"parquet"},"task":task})
 }
 fn file() -> Value {
     json!({"kind":"legacy","payload":{"object":"tables/00000000-0000-0000-0000-000000000006/00000000-0000-0000-0000-000000000007.parquet","row_count":1}})
@@ -82,7 +82,7 @@ fn rejects_mismatch_and_invalid_control_records() {
     let text = serde_json::to_string(&jv).unwrap();
     for bad in [
         text.replacen("\"ordinal\":0", "\"ordinal\":0,\"ordinal\":0", 1),
-        text.replacen("\"id\":\"int64\"", "\"id\":\"int64\",\"id\":\"int64\"", 1),
+        text.replacen("[\"id\",\"int\"]", "[\"id\",\"int\"],[\"id\",\"int\"]", 1),
         text.replacen("\"row_count\":1", "\"row_count\":100001", 1),
         text.replacen("\"version\":1", "\"version\":1,\"extra\":true", 1),
         text.replacen("\"ordinal\":0", "\"ordinal\":0.0", 1),
@@ -106,7 +106,7 @@ fn preparation_metadata_and_mutation_contracts() {
         ),
         (
             "insert_many",
-            json!({"table_id":table_id,"rows":[{"id":1,"score":-0.0}]}),
+            json!({"table_id":table_id,"columns": ["id", "score"], "values": [[1], [-0.0]]}),
             json!({"kind":"count","payload":{"value":1}}),
         ),
         (
@@ -286,7 +286,7 @@ fn nested_wire_objects_and_error_records_are_strict() {
 #[test]
 fn internal_get_row_can_exceed_public_response_cap() {
     let mut jv = job(json!({"kind":"get","payload":{"file":file(),"key":1}}));
-    jv["table"]["schema"]["score"] = json!("utf8");
+    jv["table"]["columns"][1] = json!(["score", "text"]);
     let j = parse_job(&serde_json::to_vec(&jv).unwrap()).unwrap();
     let rv = result(
         &jv,
@@ -394,7 +394,7 @@ fn captured_shard_job_binds_the_table_schema_pin_and_digest() {
             "key":1
         }
     }));
-    wire["table"]["nullable_columns"] = json!(["score"]);
+    wire["table"]["columns"][1] = json!(["score", "float?"]);
     wire["table"]["column_ids"] = json!({"id":1,"score":7});
     wire["snapshot"]["table_capture"] = json!({
         "root":"61".repeat(32),
