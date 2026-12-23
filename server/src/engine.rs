@@ -23,6 +23,8 @@ mod write;
 pub(crate) use write::splice_shard;
 
 pub(crate) use export::export;
+#[doc(hidden)]
+pub use files::count_text;
 pub(crate) use identified::operation_table_id;
 pub(crate) use kept_files::KeptFiles;
 pub use mutation::MutationResult;

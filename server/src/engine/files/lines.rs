@@ -232,6 +232,11 @@ impl Chunks {
                 self.held.drain(..skip);
                 self.at += skip as u64;
                 self.skip = 0;
+                // The names are longer than this part, and the next one has the rows after them.
+                if self.until.is_some_and(|until| self.at > until) {
+                    self.ended = true;
+                    return Ok(None);
+                }
             }
             if self.inside {
                 let Some(end) = first(&self.held, b'\n') else {

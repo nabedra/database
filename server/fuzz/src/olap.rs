@@ -1,7 +1,10 @@
 use nabedra_database_server::{
+    columns::{files::FileReader, unpack},
+    engine::count_text,
     protocol::{MAX_BODY_BYTES, Predicate, parse_request},
     storage::{ClusterCatalog, StorageError},
 };
+use std::io::Read;
 
 /// Returns `accept` or `reject`.
 pub fn fuzz_olap_operation(data: &[u8]) -> String {
@@ -48,6 +51,109 @@ pub fn fuzz_olap_catalog(data: &[u8]) -> String {
     }
 }
 
+/// What a compressed file is read to at most.
+const UNPACKED_BYTES: usize = 4 << 20;
+
+/// A page of a known size and a file that is read piece by piece have the same bytes.
+fn unpacked(whole: Option<Vec<u8>>, pieces: impl Read) -> String {
+    let mut bytes = Vec::new();
+    let ended = pieces.take(UNPACKED_BYTES as u64).read_to_end(&mut bytes);
+    if bytes.len() == UNPACKED_BYTES {
+        return "larger than what is read here".to_owned();
+    }
+    match ended {
+        Ok(_) => {
+            assert!(whole.is_some_and(|whole| whole == bytes));
+            format!("{} bytes", bytes.len())
+        }
+        Err(_) => "reject".to_owned(),
+    }
+}
+
+fn length(pieces: impl Read) -> usize {
+    let mut bytes = Vec::new();
+    let _ = pieces.take(UNPACKED_BYTES as u64).read_to_end(&mut bytes);
+    bytes.len()
+}
+
+/// Returns the number of bytes or `reject`.
+pub fn fuzz_olap_gzip(data: &[u8]) -> String {
+    let expected = length(unpack::gzip_stream(data));
+    let short = expected
+        .checked_sub(1)
+        .and_then(|less| unpack::gzip(data, less));
+    assert!(short.is_none(), "it holds more than it was asked for");
+    unpacked(unpack::gzip(data, expected), unpack::gzip_stream(data))
+}
+
+/// Returns the number of bytes or `reject`.
+pub fn fuzz_olap_zstd(data: &[u8]) -> String {
+    let expected = length(unpack::zstd_stream(data));
+    let short = expected
+        .checked_sub(1)
+        .and_then(|less| unpack::zstd(data, less));
+    assert!(short.is_none(), "it holds more than it was asked for");
+    unpacked(unpack::zstd(data, expected), unpack::zstd_stream(data))
+}
+
+/// Returns `accept` or `reject`. The first two bytes are the size that the page says it has.
+pub fn fuzz_olap_snappy(data: &[u8]) -> String {
+    let Some((size, data)) = data.split_first_chunk::<2>() else {
+        return "reject".to_owned();
+    };
+    let expected = usize::from(u16::from_le_bytes(*size));
+    match unpack::snappy(data, expected) {
+        Some(bytes) => {
+            assert_eq!(bytes.len(), expected);
+            "accept".to_owned()
+        }
+        None => "reject".to_owned(),
+    }
+}
+
+/// Returns the number of rows and columns, or `reject`.
+pub fn fuzz_olap_parquet(data: &[u8]) -> String {
+    let Ok(reader) = FileReader::open(data.to_vec().into(), 1024) else {
+        return "reject".to_owned();
+    };
+    let (columns, mut rows) = (reader.columns().len(), 0);
+    for batch in reader {
+        let Ok(batch) = batch else {
+            return "reject".to_owned();
+        };
+        assert_eq!(batch.num_columns(), columns);
+        rows += batch.num_rows();
+        // A page can say that it has very many rows with the same value.
+        if rows > 1 << 20 {
+            return "more rows than are read here".to_owned();
+        }
+    }
+    format!("{rows} rows, {columns} columns")
+}
+
+fn text(data: &[u8], json: bool) -> String {
+    let Ok(Some((rows, bad))) = count_text(data, json, 1) else {
+        return "reject".to_owned();
+    };
+    // Parts of a file have the same rows, or it is noticed that rows don't start where they do.
+    for parts in [2, 5] {
+        if let Ok(Some(found)) = count_text(data, json, parts) {
+            assert_eq!(found, (rows, bad), "in {parts} parts");
+        }
+    }
+    format!("{rows} rows, {bad} bad")
+}
+
+/// Returns the number of rows, or `reject`.
+pub fn fuzz_olap_csv(data: &[u8]) -> String {
+    text(data, false)
+}
+
+/// Returns the number of rows, or `reject`.
+pub fn fuzz_olap_json(data: &[u8]) -> String {
+    text(data, true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -77,8 +183,10 @@ mod tests {
             .is_ok()
         );
         assert!(
-            ClusterCatalog::decode(include_bytes!("../corpus/olap_catalog/v6-indexed-head.json"))
-                .is_ok()
+            ClusterCatalog::decode(include_bytes!(
+                "../corpus/olap_catalog/v6-indexed-head.json"
+            ))
+            .is_ok()
         );
         assert_eq!(
             ClusterCatalog::decode(include_bytes!("../corpus/olap_catalog/v3-empty.json")),

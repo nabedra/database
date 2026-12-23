@@ -41,6 +41,10 @@ impl Outside {
         match self.0 {}
     }
 
+    pub async fn delete(&self, _: &str, _: &str) -> Result<(), Failure> {
+        match self.0 {}
+    }
+
     pub async fn create(&self, _: &str, _: &str, _: Bytes) -> Result<(), Failure> {
         match self.0 {}
     }

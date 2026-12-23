@@ -49,6 +49,10 @@ cargo +nightly-2026-11-20 fuzz run "$target" --no-default-features --features "$
 | `olap_operation` | `events,olap,libfuzzer` | `/v1/operations` JSON envelope and operation. Accepted requests round-trip when the encoded body fits the size limit. |
 | `olap_predicate` | `events,olap,libfuzzer` | Query predicate JSON. Accepted predicates round-trip, including nested nodes and numeric scalar types. |
 | `olap_catalog` | `events,olap,libfuzzer` | Cluster catalog JSON. Accepted v3, v4 and v5 records round-trip when the encoded catalog fits the size limit. |
+| `olap_gzip`, `olap_zstd` | `events,olap,libfuzzer` | Decompression. A page of a known size and a file that is read piece by piece give the same bytes, and never more than was asked for. |
+| `olap_snappy` | `events,olap,libfuzzer` | Decompression of a page. The first two bytes are the size it says it has. |
+| `olap_parquet` | `events,olap,libfuzzer` | Footer, pages and values of a Parquet file of another system. |
+| `olap_csv`, `olap_json` | `events,olap,libfuzzer` | A text file, also compressed. Its columns are recognised, and it has as many rows and bad rows when it is read in several parts. |
 
 Events uses the actual HTTP router and test grants. Its in-process backend returns 404 at route
 resolution, after the wire decoder has accepted the request. The harness checks parsing up to

@@ -110,3 +110,51 @@ test = false
 doc = false
 bench = false
 required-features = ["libfuzzer", "olap"]
+
+[[bin]]
+name = "olap_csv"
+path = "fuzz_targets/olap_csv.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer", "olap"]
+
+[[bin]]
+name = "olap_gzip"
+path = "fuzz_targets/olap_gzip.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer", "olap"]
+
+[[bin]]
+name = "olap_json"
+path = "fuzz_targets/olap_json.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer", "olap"]
+
+[[bin]]
+name = "olap_parquet"
+path = "fuzz_targets/olap_parquet.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer", "olap"]
+
+[[bin]]
+name = "olap_snappy"
+path = "fuzz_targets/olap_snappy.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer", "olap"]
+
+[[bin]]
+name = "olap_zstd"
+path = "fuzz_targets/olap_zstd.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer", "olap"]

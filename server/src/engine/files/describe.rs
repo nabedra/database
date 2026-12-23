@@ -18,6 +18,7 @@ use arrow_array::{Array, StringArray};
 use bytes::Bytes;
 use futures_util::{StreamExt, stream};
 use nabedra_protocol::{
+    check::Column,
     plan::{BadRows, FileFormat, Files},
     types::{MAX_TYPE_DEPTH as MOST_DEPTH, Typed},
 };
@@ -442,6 +443,19 @@ impl Shape {
 }
 
 /// The columns of a text file, by its first bytes.
+/// The columns of a whole file.
+pub(super) fn columns_of(bytes: &Bytes, format: FileFormat) -> Result<Vec<Column>, ProtocolError> {
+    let Shape::Record(columns) = text(bytes, true, format)? else {
+        unreachable!("every file has columns")
+    };
+    let column = |(name, shape): (String, Shape)| Column {
+        name,
+        ty: shape.column(1),
+        nullable: true,
+    };
+    Ok(columns.into_iter().map(column).collect())
+}
+
 fn text(bytes: &Bytes, whole: bool, format: FileFormat) -> Result<Shape, ProtocolError> {
     let packed = Packed::of(bytes)?;
     let (bytes, whole) = super::beginning(bytes, whole, packed, MOST_BYTES as usize)?;

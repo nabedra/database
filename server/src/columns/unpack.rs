@@ -43,6 +43,10 @@ fn whole(mut decoder: impl Unpack, expected: usize) -> Option<Vec<u8>> {
     (ended && out.len() == expected).then_some(out)
 }
 
+pub fn snappy(input: &[u8], expected: usize) -> Option<Vec<u8>> {
+    super::snappy::decompress(input, expected)
+}
+
 pub fn gzip(input: &[u8], expected: usize) -> Option<Vec<u8>> {
     whole(Gzip::new(input), expected)
 }

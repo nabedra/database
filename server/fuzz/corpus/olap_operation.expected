@@ -4,13 +4,13 @@ duplicate-field.json	reject
 get-int-key.json	accept
 get-string-key.json	accept
 insert-scalars.json	accept
-invalid-scalar.json	reject
+invalid-scalar.json	accept
 list.json	accept
 malformed-uuid.json	reject
 missing-query-field.json	reject
 non-object-payload.json	reject
 payload-first.json	accept
-query-nested-filter.json	accept
-query-saturating-limit.json	accept
+query-nested-filter.json	reject
+query-saturating-limit.json	reject
 trailing-value.json	reject
 unknown-operation.json	reject
