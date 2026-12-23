@@ -21,8 +21,9 @@ returns its state, result, and protocol error. Both interfaces use the data bear
 token. A 202 response confirms replication to all ready workers, never successful
 mutation publication.
 
-In supervised deployments, the synchronous endpoint allows 25 seconds for
-submission and receipt observation after the request body is read. A read
+In supervised deployments, the synchronous endpoint allows 25 seconds after
+the request body is read. The machine that gets an OLAP read answers it itself and
+keeps no receipt; a change is submitted and its receipt observed. A read
 that cannot finish within the server's observation budget can return HTTP 503
 `storage_unavailable` with outcome `not_applied`. Persistent partition read
 failures settle with a storage error. A mutation whose result cannot be
@@ -426,7 +427,8 @@ The sweeper can reclaim those files once the stream reaches its original
 30-minute deadline and a four-second clock-skew allowance has elapsed.
 A reader that closes normally releases its protection as soon as its reads settle.
 
-Accepted requests deduplicate by their exact identity and body. An identical
+Accepted requests deduplicate by their exact identity and body. A synchronous OLAP read is not
+accepted: sent twice, it runs twice. An identical
 same-run submission attaches to a retained execution or receipt. A different
 body conflicts. After a read record retires, that ID can execute on a fresh
 snapshot. Mutations also retain durable decisions, so recovery reconciles
