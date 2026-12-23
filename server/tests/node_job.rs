@@ -337,7 +337,7 @@ fn preparation_metadata_stream_scales_and_requires_complete_cover() {
             };
             v.push(&p).unwrap();
         }
-        v.finish().unwrap(); // Encoded aggregate exceeds 80 MiB deliberately.
+        v.finish().unwrap(); // Encoded aggregate exceeds 160 MiB deliberately.
     }
     assert!(control(MAX_PREPARATION_ROWS as u32 + 1).is_err());
     let p: PartMeta = serde_json::from_value(json!({"range":{"lower":null,"upper":null},"row_count":1,"payload_bytes":64,"byte_size":1024,"content_digest":"a".repeat(64)})).unwrap();
@@ -345,7 +345,7 @@ fn preparation_metadata_stream_scales_and_requires_complete_cover() {
     for bad in [
         wire.replace("\"row_count\":1", "\"row_count\":1,\"row_count\":1"),
         wire.replace("\"row_count\":1", "\"row_count\":0"),
-        wire.replace("\"payload_bytes\":64", "\"payload_bytes\":67108865"),
+        wire.replace("\"payload_bytes\":64", "\"payload_bytes\":8589934593"),
         wire.replace("\"lower\":null,", ""),
         wire.replace("\"lower\":null", "\"lower\":0.0"),
         wire.replace(&"a".repeat(64), &"A".repeat(64)),
