@@ -82,9 +82,7 @@ impl ReplicaPlacement {
         plan: &ReplicaMove,
         action: Action,
     ) -> Result<(T, Arc<ScratchLease>), ProtocolError> {
-        let (reply, request) = self
-            .remote_request(plan, plan.request.worker, action)
-            .await?;
+        let (reply, request) = self.remote_request(plan, plan.request.worker, action).await?;
         let value = decode_remote_placement_reply(
             &reply,
             self.factory.control.identity(),
@@ -129,9 +127,7 @@ impl ReplicaPlacement {
         &self,
         plan: &ReplicaMove,
     ) -> Result<VerifiedRemoteRetirement, ProtocolError> {
-        let (reply, request) = self
-            .remote_request(plan, plan.source_worker(), Action::RetireSource)
-            .await?;
+        let (reply, request) = self.remote_request(plan, plan.source_worker(), Action::RetireSource).await?;
         VerifiedRemoteRetirement::from_authenticated(
             &reply,
             self.factory.control.identity(),
@@ -206,14 +202,7 @@ impl ReplicaPlacement {
         worker: WorkerIdentity,
         action: Action,
     ) -> Result<(ReceivedReply, Digest), ProtocolError> {
-        remote_request(
-            &self.factory.manager,
-            self.factory.control.identity(),
-            plan,
-            worker,
-            action,
-        )
-        .await
+        remote_request(&self.factory.manager, self.factory.control.identity(), plan, worker, action).await
     }
 }
 
@@ -224,27 +213,12 @@ async fn remote_request(
     worker: WorkerIdentity,
     action: Action,
 ) -> Result<(ReceivedReply, Digest), ProtocolError> {
-    let request = Request {
-        id: plan.id,
-        binding: plan.binding()?,
-        action,
-    };
+    let request = Request { id: plan.id, binding: plan.binding()?, action };
     let digest = serialized_digest(&request)?;
-    let header = manager
-        .resources()
-        .encode_in(ByteClass::Progress, &request, HEADER)?;
-    let reply = manager
-        .client()
-        .request_classified(
-            control,
-            worker,
-            Purpose::ReplicaPlacement,
-            header,
-            [None, None, None],
-            DECODE,
-        )
-        .await
-        .map_err(ProtocolError::from)?;
+    let header = manager.resources().encode_in(ByteClass::Progress, &request, HEADER)?;
+    let reply = manager.client().request_classified(
+        control, worker, Purpose::ReplicaPlacement, header, [None, None, None], DECODE,
+    ).await.map_err(ProtocolError::from)?;
     Ok((reply, digest))
 }
 
@@ -407,16 +381,11 @@ impl RemotePlacementTarget {
             Action::RetireSource => plan.remote_source.as_ref().is_some_and(|source| {
                 source.worker == local
                     && source.mount_public_key == self.key.public_key()
-                    && plan.removed().is_some_and(|member| {
-                        self.generation(member.pool_id) == Some(source.pool_generation)
-                    })
+                    && plan.removed().is_some_and(|member| self.generation(member.pool_id) == Some(source.pool_generation))
                     && matches!(plan.phase, ReplicaMovePhase::Published { .. })
             }),
-            _ => {
-                plan.request.worker == local
-                    && self.generation(plan.request.target.pool_id)
-                        == Some(plan.request.pool_generation)
-            }
+            _ => plan.request.worker == local
+                && self.generation(plan.request.target.pool_id) == Some(plan.request.pool_generation),
         };
         if !view.eligible
             || plan.binding()? != request.binding
@@ -427,15 +396,10 @@ impl RemotePlacementTarget {
         }
         if matches!(request.action, Action::LearnerApplied { .. }) {
             let peer = session.remote();
-            let node = plan
-                .old
-                .iter()
-                .find(|member| member.worker_id == peer.worker_id)
-                .ok_or_else(unauthorized)?
-                .node_id;
+            let node = plan.old.iter().find(|member| member.worker_id == peer.worker_id)
+                .ok_or_else(unauthorized)?.node_id;
             let voter = self.control.remote_replica_voter(plan.id, node).await?;
-            if voter.1 != peer
-                || voter.0.binding()? != request.binding
+            if voter.1 != peer || voter.0.binding()? != request.binding
                 || voter.0.phase != ReplicaMovePhase::Moving
             {
                 return Err(unauthorized());
@@ -452,48 +416,28 @@ impl RemotePlacementTarget {
         request: &VoteRequest,
     ) -> Result<Membership, ProtocolError> {
         let local = self.manager.client().local_identity();
-        let current = self
-            .control
-            .remote_replica_voter(request.id, request.node)
-            .await?;
+        let current = self.control.remote_replica_voter(request.id, request.node).await?;
         let (plan, voter) = &*current;
-        if *voter != local
-            || plan.owner != session.remote()
-            || plan.authority.run_id != self.intent.run_id
-        {
+        if *voter != local || plan.owner != session.remote() || plan.authority.run_id != self.intent.run_id {
             return Err(unauthorized());
         }
-        let target_applied =
-            |minimum| -> Pin<Box<dyn Future<Output = Result<(), ProtocolError>> + Send + '_>> {
-                Box::pin(async move {
-                    if plan.request.worker == local {
-                        self.learner_applied(plan, minimum).await
-                    } else {
-                        let (reply, request) = remote_request(
-                            &self.manager,
-                            &self.control_group,
-                            plan,
-                            plan.request.worker,
-                            Action::LearnerApplied { minimum },
-                        )
-                        .await?;
-                        decode_remote_placement_reply::<()>(
-                            &reply,
-                            &self.control_group,
-                            plan.request.worker,
-                            request,
-                        )
-                    }
-                })
-            };
+        let target_applied = |minimum| -> Pin<
+            Box<dyn Future<Output = Result<(), ProtocolError>> + Send + '_>,
+        > {
+            Box::pin(async move {
+                if plan.request.worker == local {
+                    self.learner_applied(plan, minimum).await
+                } else {
+                    let (reply, request) = remote_request(
+                        &self.manager, &self.control_group, plan, plan.request.worker,
+                        Action::LearnerApplied { minimum },
+                    ).await?;
+                    decode_remote_placement_reply::<()>(&reply, &self.control_group, plan.request.worker, request)
+                }
+            })
+        };
         let target_applied: &PlacementCatchUp<'_> = &target_applied;
-        let observed = native_vote(
-            &self.manager,
-            plan,
-            request.node,
-            plan.remote_target().then_some(target_applied),
-        )
-        .await?;
+        let observed = native_vote(&self.manager, plan, request.node, plan.remote_target().then_some(target_applied)).await?;
         Ok(Membership {
             group: observed.group,
             replicas: observed.replicas,
@@ -506,28 +450,19 @@ impl RemotePlacementTarget {
     }
 
     fn read_pool(slot: &std::sync::Mutex<Option<OltpPool>>) -> Result<OltpPool, ProtocolError> {
-        slot.lock()
-            .map_err(|_| unavailable())?
-            .clone()
-            .ok_or_else(unavailable)
+        slot.lock().map_err(|_| unavailable())?.clone().ok_or_else(unavailable)
     }
 
     #[doc(hidden)]
     pub async fn readiness_mount(&self) -> Result<MountedPoolObservation, ProtocolError> {
         let pool = self.live_pool()?;
-        self.observe(pool, &self.intent.mount, self.mounted_bytes)
-            .await
+        self.observe(pool, &self.intent.mount, self.mounted_bytes).await
     }
 
     #[doc(hidden)]
-    pub async fn readiness_added_mount(
-        &self,
-    ) -> Result<Option<MountedPoolObservation>, ProtocolError> {
+    pub async fn readiness_added_mount(&self) -> Result<Option<MountedPoolObservation>, ProtocolError> {
         match &self.added {
-            Some((slot, mount)) => Ok(Some(
-                self.observe(Self::read_pool(slot)?, &mount.expected, mount.total_bytes)
-                    .await?,
-            )),
+            Some((slot, mount)) => Ok(Some(self.observe(Self::read_pool(slot)?, &mount.expected, mount.total_bytes).await?)),
             None => Ok(None),
         }
     }
@@ -536,19 +471,14 @@ impl RemotePlacementTarget {
         if pool == self.intent.mount.identity.pool_id {
             Some(self.intent.mount.generation)
         } else {
-            self.added
-                .as_ref()
-                .filter(|(_, mount)| mount.expected.identity.pool_id == pool)
+            self.added.as_ref().filter(|(_, mount)| mount.expected.identity.pool_id == pool)
                 .map(|(_, mount)| mount.expected.generation)
         }
     }
 
-    async fn observe(
-        &self,
-        pool: OltpPool,
-        expected: &crate::oltp::pool::mount::PoolMountExpectation,
-        total: u64,
-    ) -> Result<MountedPoolObservation, ProtocolError> {
+    async fn observe(&self, pool: OltpPool, expected: &crate::oltp::pool::mount::PoolMountExpectation, total: u64)
+        -> Result<MountedPoolObservation, ProtocolError>
+    {
         let mount = self
             .manager
             .resources()
@@ -566,32 +496,18 @@ impl RemotePlacementTarget {
         Ok(self.writable_mount(id).await?.0)
     }
 
-    async fn writable_mount(
-        &self,
-        id: Uuid,
-    ) -> Result<(OltpPool, MountedPoolObservation), ProtocolError> {
+    async fn writable_mount(&self, id: Uuid) -> Result<(OltpPool, MountedPoolObservation), ProtocolError> {
         let (pool, mount) = if id == self.intent.mount.identity.pool_id {
             let pool = self.live_pool()?;
-            let mount = self
-                .observe(pool.clone(), &self.intent.mount, self.mounted_bytes)
-                .await?;
+            let mount = self.observe(pool.clone(), &self.intent.mount, self.mounted_bytes).await?;
             (pool, mount)
         } else {
-            let (slot, mount) = self
-                .added
-                .as_ref()
-                .filter(|(_, mount)| mount.expected.identity.pool_id == id)
+            let (slot, mount) = self.added.as_ref().filter(|(_, mount)| mount.expected.identity.pool_id == id)
                 .ok_or_else(unauthorized)?;
             let pool = Self::read_pool(slot)?;
-            (
-                pool.clone(),
-                self.observe(pool.clone(), &mount.expected, mount.total_bytes)
-                    .await?,
-            )
+            (pool.clone(), self.observe(pool.clone(), &mount.expected, mount.total_bytes).await?)
         };
-        if mount.available_bytes == 0 {
-            return Err(unavailable());
-        }
+        if mount.available_bytes == 0 { return Err(unavailable()); }
         Ok((pool, mount))
     }
 
@@ -599,9 +515,7 @@ impl RemotePlacementTarget {
         &self,
         voter: &SplitVoter,
     ) -> Result<(OltpPool, MountedPoolObservation), ProtocolError> {
-        let generation = self
-            .generation(voter.member.pool_id)
-            .ok_or_else(unauthorized)?;
+        let generation = self.generation(voter.member.pool_id).ok_or_else(unauthorized)?;
         if voter.worker != WorkerIdentity::from(&self.intent.enrollment)
             || voter.registered_pool_generation != Some(generation)
         {
@@ -623,27 +537,10 @@ impl RemotePlacementTarget {
         let (pool, _) = self.split_pool(voter).await?;
         let local = &voter.member;
         let running = start_data_group(
-            &self.manager,
-            &self.config,
-            &pool,
-            group,
-            local,
-            voters,
-            true,
-        )
-        .await?;
-        if !state
-            .split_services
-            .contains(&(group.group_id, local.node_id))
-        {
-            wire_participant(
-                &self.manager,
-                &self.control,
-                &self.topology,
-                group,
-                local.node_id,
-                running,
-            )?;
+            &self.manager, &self.config, &pool, group, local, voters, true,
+        ).await?;
+        if !state.split_services.contains(&(group.group_id, local.node_id)) {
+            wire_participant(&self.manager, &self.control, &self.topology, group, local.node_id, running)?;
             state.split_services.insert((group.group_id, local.node_id));
         }
         Ok(())
@@ -651,25 +548,19 @@ impl RemotePlacementTarget {
 
     #[doc(hidden)]
     pub async fn close_drained_worker(
-        &self,
-        record: &WorkerDrainRecord,
+        &self, record: &WorkerDrainRecord,
     ) -> Result<WorkerCloseAttestation, ProtocolError> {
         if !matches!(record.phase, WorkerDrainPhase::QueueRemoved { .. })
             || record.intent.worker != WorkerIdentity::from(&self.intent.enrollment)
             || record.intent.run_id != self.intent.run_id
             || record.growth_claim != self.intent.claim_id
-            || record
-                .retained_eks_pool
-                .as_ref()
-                .map(|retained| &retained.pool.mount)
+            || record.retained_eks_pool.as_ref().map(|retained| &retained.pool.mount)
                 != self.added.as_ref().map(|(_, mount)| &mount.expected)
         {
             return Err(unauthorized());
         }
         let mut state = self.state.lock().await;
-        if state.activation.is_some() {
-            return Err(busy());
-        }
+        if state.activation.is_some() { return Err(busy()); }
         state.closing = true;
 
         // Before transferring either handle, check every remaining native
@@ -678,10 +569,7 @@ impl RemotePlacementTarget {
         for slot in [
             state.closed.is_none().then_some(&self.pool),
             added.filter(|_| state.closed_added.is_none()),
-        ]
-        .into_iter()
-        .flatten()
-        {
+        ].into_iter().flatten() {
             Self::read_pool(slot)?
                 .check_retired_groups(|proof| self.control.verify_pool_replica_retired(proof))
                 .await?;
@@ -702,21 +590,11 @@ impl RemotePlacementTarget {
     }
 
     async fn close_pool(
-        &self,
-        slot: &std::sync::Mutex<Option<OltpPool>>,
-        id: Uuid,
+        &self, slot: &std::sync::Mutex<Option<OltpPool>>, id: Uuid,
     ) -> Result<VerifiedPoolClosed, ProtocolError> {
-        let prepared = self
-            .manager
-            .resources()
-            .prepare(ExecutionClass::Control)
-            .await?;
+        let prepared = self.manager.resources().prepare(ExecutionClass::Control).await?;
         let compute = prepared.reserve_compute(0, 0).await?;
-        let pool = slot
-            .lock()
-            .map_err(|_| unavailable())?
-            .take()
-            .ok_or_else(unavailable)?;
+        let pool = slot.lock().map_err(|_| unavailable())?.take().ok_or_else(unavailable)?;
         match pool.close_with_native(id, prepared, compute).await? {
             PoolCloseOutcome::Closed(verified) => Ok(verified),
             PoolCloseOutcome::StillOwned(pool) => {
@@ -736,8 +614,7 @@ impl RemotePlacementTarget {
             return Err(conflict());
         }
         let store = self
-            .writable_pool(plan.request.target.pool_id)
-            .await?
+            .writable_pool(plan.request.target.pool_id).await?
             .placement_learner(plan.request.group.clone(), plan.binding()?)
             .await?;
         self.manager
@@ -877,16 +754,9 @@ impl RemotePlacementTarget {
         })
     }
 
-    async fn retire_source(
-        &self,
-        plan: &ReplicaMove,
-    ) -> Result<RemoteRetirementAttestation, ProtocolError> {
+    async fn retire_source(&self, plan: &ReplicaMove) -> Result<RemoteRetirementAttestation, ProtocolError> {
         let mut state = self.state.lock().await;
-        if state
-            .activation
-            .as_ref()
-            .is_some_and(|held| held.id == plan.id)
-        {
+        if state.activation.as_ref().is_some_and(|held| held.id == plan.id) {
             return Err(unavailable());
         }
         if state.closing || state.activation.is_some() {
@@ -897,17 +767,11 @@ impl RemotePlacementTarget {
         let pool = if removed.pool_id == self.intent.mount.identity.pool_id {
             self.live_pool()?
         } else {
-            self.added
-                .as_ref()
-                .filter(|(_, mount)| mount.expected.identity.pool_id == removed.pool_id)
-                .ok_or_else(unauthorized)
-                .and_then(|(slot, _)| Self::read_pool(slot))?
+            self.added.as_ref().filter(|(_, mount)| mount.expected.identity.pool_id == removed.pool_id)
+                .ok_or_else(unauthorized).and_then(|(slot, _)| Self::read_pool(slot))?
         };
-        let retired =
-            retire_native_source(&self.manager, &pool, plan, permit, &self.config).await?;
-        state
-            .split_services
-            .remove(&(plan.request.group.group_id, removed.node_id));
+        let retired = retire_native_source(&self.manager, &pool, plan, permit, &self.config).await?;
+        state.split_services.remove(&(plan.request.group.group_id, removed.node_id));
         retirement_attestation(&self.control_group, plan, &retired, &self.key)
     }
 }
@@ -1049,18 +913,10 @@ impl Endpoint for RemotePlacementTarget {
                     let result = self.vote(&session, &request).await;
                     let header = self.manager.resources().encode_in(
                         ByteClass::Progress,
-                        &VoteReply {
-                            id: request.id,
-                            node: request.node,
-                            nonce: session.nonce(),
-                            result,
-                        },
+                        &VoteReply { id: request.id, node: request.node, nonce: session.nonce(), result },
                         HEADER,
                     )?;
-                    return Ok(ChargedReply {
-                        header,
-                        sections: [None, None, None],
-                    });
+                    return Ok(ChargedReply { header, sections: [None, None, None] });
                 }
             };
             let view = self.plan(&session, &request).await?;
@@ -1068,35 +924,26 @@ impl Endpoint for RemotePlacementTarget {
             let digest = serialized_digest(&request)?;
             let nonce = session.nonce();
             match request.action {
-                Action::CheckUnused if plan.phase == ReplicaMovePhase::Claimed => reply(
-                    &self.manager,
-                    nonce,
-                    digest,
-                    self.writable_pool(plan.request.target.pool_id)
-                        .await?
-                        .unused_placement_target(plan.request.group.clone())
-                        .await,
-                ),
+                Action::CheckUnused if plan.phase == ReplicaMovePhase::Claimed => {
+                    reply(
+                        &self.manager,
+                        nonce,
+                        digest,
+                        self.writable_pool(plan.request.target.pool_id).await?
+                            .unused_placement_target(plan.request.group.clone())
+                            .await,
+                    )
+                }
                 Action::CheckUnused => Err(conflict()),
                 Action::HostLearner => reply(&self.manager, nonce, digest, self.host(plan).await),
-                Action::LearnerApplied { minimum } => reply(
-                    &self.manager,
-                    nonce,
-                    digest,
-                    self.learner_applied(plan, minimum).await,
-                ),
-                Action::StableMembership => {
-                    reply(&self.manager, nonce, digest, self.stable(plan).await)
+                Action::LearnerApplied { minimum } => {
+                    reply(&self.manager, nonce, digest, self.learner_applied(plan, minimum).await)
                 }
-                Action::Activate { minimum } => reply(
-                    &self.manager,
-                    nonce,
-                    digest,
-                    self.activate(plan, minimum).await,
-                ),
-                Action::RetireSource => {
-                    reply(&self.manager, nonce, digest, self.retire_source(plan).await)
+                Action::StableMembership => reply(&self.manager, nonce, digest, self.stable(plan).await),
+                Action::Activate { minimum } => {
+                    reply(&self.manager, nonce, digest, self.activate(plan, minimum).await)
                 }
+                Action::RetireSource => reply(&self.manager, nonce, digest, self.retire_source(plan).await),
             }
         })
     }

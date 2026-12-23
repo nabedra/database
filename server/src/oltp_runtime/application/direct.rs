@@ -969,13 +969,11 @@ impl DirectGateway {
                     .expect("bounded voters");
                 pending[slot] = Some(voter.node_id);
                 #[cfg(feature = "sim")]
-                nabedra_oltp_types::sim_probe::emit(|| {
-                    nabedra_oltp_types::sim_probe::Probe::GatewayAttempt {
-                        request_id: request.request_id,
-                        group: request.group,
-                        voter: voter.node_id,
-                        remaining_us: u64::try_from(left.as_micros()).unwrap_or(u64::MAX),
-                    }
+                nabedra_oltp_types::sim_probe::emit(|| nabedra_oltp_types::sim_probe::Probe::GatewayAttempt {
+                    request_id: request.request_id,
+                    group: request.group,
+                    voter: voter.node_id,
+                    remaining_us: u64::try_from(left.as_micros()).unwrap_or(u64::MAX),
                 });
                 let group = range.clone();
                 attempts.push(async move {
@@ -998,24 +996,24 @@ impl DirectGateway {
             } else {
                 deadline
             };
-            let (slot, voter, reply) =
-                match nabedra_rt::time::timeout_at(attempt, attempts.next()).await {
-                    Ok(Some(settled)) => settled,
-                    Ok(None) => return Err(deadline_error(&table, forward, *uncertain)),
-                    Err(_) if waiting_for_probe && attempt < deadline => continue,
-                    Err(_) => {
-                        *uncertain = true;
-                        GatewayStats::bump(&self.stats.peer_timeouts);
-                        if attempt == deadline {
-                            return Err(deadline_error(&table, forward, true));
-                        }
-                        GatewayStats::bump(&self.stats.resends);
-                        if let Some((_, voter)) = next {
-                            range.forget_leader(voter.node_id);
-                        }
-                        continue;
+            let (slot, voter, reply) = match nabedra_rt::time::timeout_at(attempt, attempts.next()).await
+            {
+                Ok(Some(settled)) => settled,
+                Ok(None) => return Err(deadline_error(&table, forward, *uncertain)),
+                Err(_) if waiting_for_probe && attempt < deadline => continue,
+                Err(_) => {
+                    *uncertain = true;
+                    GatewayStats::bump(&self.stats.peer_timeouts);
+                    if attempt == deadline {
+                        return Err(deadline_error(&table, forward, true));
                     }
-                };
+                    GatewayStats::bump(&self.stats.resends);
+                    if let Some((_, voter)) = next {
+                        range.forget_leader(voter.node_id);
+                    }
+                    continue;
+                }
+            };
             pending[slot] = None;
             #[cfg(test)]
             if std::env::var_os("T6_TRACE").is_some() {
@@ -1419,7 +1417,8 @@ async fn catalog_header(
         }
         _ => return Err(route_unavailable()),
     };
-    if table.descriptor.id != table_id {
+    if table.descriptor.id != table_id
+    {
         return Err(route_unavailable());
     }
     Ok(Some(CatalogHeader {

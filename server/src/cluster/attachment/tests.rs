@@ -549,7 +549,10 @@ async fn startup_creates_the_bootstrap_record_catalog_and_control_only_in_an_emp
     let (attached, new) = attach(&s, &f, &f.input(), proposed).await.unwrap();
     assert!(new);
     assert_eq!(attached.root().name, "Fleet_1");
-    assert_eq!(s.load_table_namespace().await.unwrap().fence(), proposed);
+    assert_eq!(
+        s.load_table_namespace().await.unwrap().fence(),
+        proposed
+    );
     assert_eq!(
         s.backend().state.lock().unwrap().put_keys,
         [BOOTSTRAP, "test/catalog.json", KEY]

@@ -466,11 +466,7 @@ where
                         .await
                         .map_err(disk)?
                 };
-                responder.send(
-                    crate::oltp_replication::authority::consensus::owned_applied(
-                        position, reply, owner,
-                    ),
-                );
+                responder.send(crate::oltp_replication::authority::consensus::owned_applied(position, reply, owner));
             }
         }
         Ok(())
@@ -956,14 +952,15 @@ pub(crate) mod proposal_clock {
     static FIRST: AtomicU64 = AtomicU64::new(0);
     fn now_us() -> u64 {
         static BASE: OnceLock<Instant> = OnceLock::new();
-        nabedra_rt::time::elapsed(*BASE.get_or_init(nabedra_rt::time::now_std)).as_micros() as u64
-            + 1
+        nabedra_rt::time::elapsed(*BASE.get_or_init(nabedra_rt::time::now_std)).as_micros() as u64 + 1
     }
     pub(super) fn proposed() {
         LAST.store(now_us(), Ordering::Relaxed);
     }
     pub(super) fn applying() {
-        mark(nabedra_resources::perf_stage!("raft.data.propose_to_apply"));
+        mark(nabedra_resources::perf_stage!(
+            "raft.data.propose_to_apply"
+        ));
     }
     /// Records the time since the latest Data proposal in `stage`, once per
     /// proposal: the first follower's acknowledgement (RD3).
@@ -1032,13 +1029,11 @@ where
             .timer();
             let response = self.state.machine.client_write(&self.raft, command).await?;
             let (position, reply, owner) = response.data.into_parts()?;
-            Ok(
-                crate::oltp_replication::authority::consensus::owned_applied(
-                    position,
-                    reply.ok_or_else(unavailable)?,
-                    owner,
-                ),
-            )
+            Ok(crate::oltp_replication::authority::consensus::owned_applied(
+                position,
+                reply.ok_or_else(unavailable)?,
+                owner,
+            ))
         })
     }
     fn ensure_linearizable(&self) -> ConsensusFuture<'_, ReadBarrier> {
@@ -1150,7 +1145,8 @@ where
             &kind,
         )
         .record(std::time::Duration::ZERO);
-        crate::oltp_replication::by_kind(&kind, if leased { lease } else { index }).timer()
+        crate::oltp_replication::by_kind(&kind, if leased { lease } else { index })
+            .timer()
     }
     /// `read_barrier`'s Raft half: the index a read must have applied. The
     /// caller checks it against its own snapshot (`lease_read_index`).

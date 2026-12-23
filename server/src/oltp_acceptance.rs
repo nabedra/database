@@ -116,8 +116,7 @@ fn acceptance_o09() {
 #[test]
 #[ignore = "requires an OLTP server and Linux network namespaces with passwordless sudo"]
 fn o06_o18_packet_drop_failover() {
-    let output =
-        std::env::temp_dir().join(format!("nabedra-blackhole-{}", nabedra_rt::ids::uuid_v4()));
+    let output = std::env::temp_dir().join(format!("nabedra-blackhole-{}", nabedra_rt::ids::uuid_v4()));
     let status = process_driver("oltp_blackhole.py")
         .arg("--binary")
         .arg(process_binary().expect("shared-build OLTP binary"))

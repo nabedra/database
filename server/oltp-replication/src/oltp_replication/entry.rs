@@ -359,8 +359,7 @@ pub(super) fn activation_membership_matches(
     let stored = stored_membership(bytes)?;
     let membership = stored.membership();
     let joint = membership.get_joint_config();
-    if joint.len() != 1 || (exact && stored.log_id().map(super::hosted::position) != Some(minimum))
-    {
+    if joint.len() != 1 || (exact && stored.log_id().map(super::hosted::position) != Some(minimum)) {
         return Ok(false);
     }
     let voting = &joint[0];
@@ -468,8 +467,10 @@ fn invalid(message: &'static str) -> ProtocolError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::oltp::{mvcc::CanonicalJson, pool::SharedResourceConfig};
     use nabedra_resources::config::WorkerResources;
+    use crate::{
+        oltp::{mvcc::CanonicalJson, pool::SharedResourceConfig},
+    };
     #[derive(Serialize, Deserialize)]
     struct Command {
         value: CanonicalJson,

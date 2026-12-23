@@ -1,13 +1,7 @@
-use super::{
-    DrainMount, RestartMountKey, data_worker::DataWorkerRegistration, model::unavailable,
-    restart::RestartMountProof,
-};
+use super::{DrainMount, RestartMountKey, data_worker::DataWorkerRegistration, model::unavailable, restart::RestartMountProof};
 use crate::{
     oltp::pool::{VerifiedPoolClosed, mount::PoolMountProfile},
-    oltp_deployment::{
-        controller::{GrowthPhase, GrowthRecord, MountedGrowthStamp},
-        planner::Action,
-    },
+    oltp_deployment::{controller::{GrowthPhase, GrowthRecord, MountedGrowthStamp}, planner::Action},
     oltp_replication::{owned::serialized_digest, types::*},
     protocol::{ErrorCode, Outcome, ProtocolError},
 };
@@ -125,8 +119,7 @@ impl WorkerDrainIntent {
         if self.worker.validate().is_err()
             || self.run_id.is_nil()
             || self.replacement_growth_claim.is_some_and(|claim| {
-                claim.is_nil()
-                    || !matches!(self.native_target, Some(NativeWorkerTarget::Eks { .. }))
+                claim.is_nil() || !matches!(self.native_target, Some(NativeWorkerTarget::Eks { .. }))
             })
             || self.retained_replacement_drain.is_some_and(|drain| {
                 drain.is_nil()
@@ -210,17 +203,9 @@ impl RetainedEksPool {
     ) -> Option<Self> {
         let added = registration.replacement.as_ref()?;
         let permit = published.permit(previous).ok()?;
-        let retained = Self {
-            claim_id: permit.add_pool_claim,
-            pool: permit.added,
-        };
-        let Some(NativeWorkerTarget::Eks {
-            statefulset_uid,
-            pod_uid,
-            pvc_uid,
-            pv_uid,
-            ..
-        }) = registration.intent.native_target.as_ref()
+        let retained = Self { claim_id: permit.add_pool_claim, pool: permit.added };
+        let Some(NativeWorkerTarget::Eks { statefulset_uid, pod_uid, pvc_uid, pv_uid, .. }) =
+            registration.intent.native_target.as_ref()
         else {
             return None;
         };
@@ -231,11 +216,11 @@ impl RetainedEksPool {
             && previous.intent.replacement_growth_claim == Some(retained.claim_id)
             && growth.intent.worker == previous.intent.worker
             && retained.pool.pvc_uid != retained.pool.pv_uid
-            && [&retained.pool.pvc_uid, &retained.pool.pv_uid]
-                .iter()
-                .all(|uid| !uid.is_nil() && !primary_uids.contains(uid))
+            && [&retained.pool.pvc_uid, &retained.pool.pv_uid].iter().all(|uid| {
+                !uid.is_nil() && !primary_uids.contains(uid)
+            })
             && retained.matches_claim(added, growth, zone))
-        .then_some(retained)
+            .then_some(retained)
     }
 
     pub(super) fn matches_claim(
@@ -293,12 +278,8 @@ impl WorkerDrainRecord {
                     && first.mount_id != second.mount_id
                     && (first.device_major, first.device_minor)
                         != (second.device_major, second.device_minor)
-                    && ((first == mount
-                        && second.expected == retained.pool.mount
-                        && observed(second))
-                        || (second == mount
-                            && first.expected == retained.pool.mount
-                            && observed(first)))
+                    && ((first == mount && second.expected == retained.pool.mount && observed(second))
+                        || (second == mount && first.expected == retained.pool.mount && observed(first)))
             }
             _ => false,
         }
@@ -352,17 +333,9 @@ impl WorkerCloseAttestation {
             None
         };
         if !record.matches_closure(&mount.expected, &mount, native_mounts.as_deref()) {
-            return Err(unavailable(
-                "native closure set differs from the worker drain",
-            ));
+            return Err(unavailable("native closure set differs from the worker drain"));
         }
-        let proof = key.sign_message(message(
-            group,
-            record,
-            ready,
-            &mount,
-            native_mounts.as_deref(),
-        )?);
+        let proof = key.sign_message(message(group, record, ready, &mount, native_mounts.as_deref())?);
         Ok(Self {
             id: record.id,
             worker,
@@ -380,13 +353,7 @@ impl WorkerCloseAttestation {
         key: Digest,
     ) -> Result<(), ProtocolError> {
         self.proof.verify_message(
-            message(
-                group,
-                record,
-                self.ready,
-                &self.mount,
-                self.native_mounts.as_deref(),
-            )?,
+            message(group, record, self.ready, &self.mount, self.native_mounts.as_deref())?,
             key,
         )
     }
@@ -461,12 +428,7 @@ impl WorkerStopPermit {
         record: WorkerDrainRecord,
         native: Option<(String, Digest)>,
     ) -> Result<Self, ProtocolError> {
-        let WorkerDrainPhase::Closed {
-            mount,
-            native_mounts,
-            ..
-        } = &record.phase
-        else {
+        let WorkerDrainPhase::Closed { mount, native_mounts, .. } = &record.phase else {
             return Err(unavailable("worker native closure is absent"));
         };
         if record.intent.native_target.is_some() != native.is_some()
@@ -714,18 +676,9 @@ mod tests {
         };
         let legacy = serialized_digest(&(
             b"nabedra/data-worker-stop/v1".as_slice(),
-            &group,
-            record.id,
-            &record.intent,
-            record.growth_claim,
-            ready,
-            &primary,
-        ))
-        .unwrap();
-        assert_eq!(
-            legacy,
-            message(&group, &record, ready, &primary, None).unwrap()
-        );
+            &group, record.id, &record.intent, record.growth_claim, ready, &primary,
+        )).unwrap();
+        assert_eq!(legacy, message(&group, &record, ready, &primary, None).unwrap());
         record.intent.retained_replacement_drain = Some(Uuid::from_u128(19));
         record.retained_eks_pool = Some(Box::new(RetainedEksPool {
             claim_id: Uuid::from_u128(20),
@@ -739,12 +692,9 @@ mod tests {
         assert!(record.matches_closure(&enrolled.mount, &primary, Some(&sorted)));
         assert!(!record.matches_closure(&enrolled.mount, &primary, None));
         assert!(!record.matches_closure(
-            &enrolled.mount,
-            &primary,
-            Some(&[primary.clone(), added.clone()])
+            &enrolled.mount, &primary, Some(&[primary.clone(), added.clone()])
         ));
-        let signature =
-            key.sign_message(message(&group, &record, ready, &primary, Some(&sorted)).unwrap());
+        let signature = key.sign_message(message(&group, &record, ready, &primary, Some(&sorted)).unwrap());
         let mut proof = WorkerCloseAttestation {
             id: record.id,
             worker: enrolled.worker(),
@@ -759,11 +709,7 @@ mod tests {
         assert!(!record.matches_closure(&enrolled.mount, &primary, Some(mounts.as_ref())));
         assert!(proof.verify(&group, &record, key.public_key()).is_err());
         added.device_minor = primary.device_minor;
-        assert!(!record.matches_closure(
-            &enrolled.mount,
-            &primary,
-            Some(&[added, primary.clone()])
-        ));
+        assert!(!record.matches_closure(&enrolled.mount, &primary, Some(&[added, primary.clone()])));
     }
 
     #[test]
@@ -843,98 +789,52 @@ mod tests {
             intent: GrowthIntent {
                 policy_id: Uuid::from_u128(13),
                 claim_id: old.claim_id,
-                action: Action::AddWorker {
-                    zone: "zone-a".into(),
-                    bytes: 100,
-                },
-                worker: old.worker(),
-                pool_id: old.mount.identity.pool_id,
-                pool_generation: old.mount.generation,
-                quoted_monthly_cost: 1,
-                monthly_spend_ceiling: 100,
-                max_attempts: 2,
-                cooldown_seconds: 1,
+                action: Action::AddWorker { zone: "zone-a".into(), bytes: 100 },
+                worker: old.worker(), pool_id: old.mount.identity.pool_id,
+                pool_generation: old.mount.generation, quoted_monthly_cost: 1,
+                monthly_spend_ceiling: 100, max_attempts: 2, cooldown_seconds: 1,
             },
-            phase: GrowthPhase::Complete,
-            attempts: 1,
-            last_attempt: Some(1),
+            phase: GrowthPhase::Complete, attempts: 1, last_attempt: Some(1),
             provider_resource: Some(old.mount.provider_volume_id.clone()),
-            mounted_total_bytes: Some(100),
-            prior_total_bytes: None,
+            mounted_total_bytes: Some(100), prior_total_bytes: None,
         };
         let mut growth = original.clone();
         growth.intent.claim_id = Uuid::from_u128(24);
         growth.intent.pool_id = add_pool_id;
-        growth.intent.action = Action::AddPool {
-            worker: old.worker().worker_id,
-            zone: "zone-a".into(),
-            bytes: 100,
-        };
+        growth.intent.action = Action::AddPool { worker: old.worker().worker_id, zone: "zone-a".into(), bytes: 100 };
         growth.provider_resource = Some("vol-0123456789abcdef1".into());
         growth.phase = GrowthPhase::AwaitingMount;
         growth.mounted_total_bytes = None;
         let drain = WorkerDrainRecord {
-            id: Uuid::from_u128(25),
-            growth_claim: old.claim_id,
-            intent: WorkerDrainIntent {
-                worker: old.worker(),
-                run_id: old.run_id,
-                native_target: old.native_target.clone(),
-                docker_container_id: None,
+            id: Uuid::from_u128(25), growth_claim: old.claim_id,
+            intent: WorkerDrainIntent { worker: old.worker(), run_id: old.run_id,
+                native_target: old.native_target.clone(), docker_container_id: None,
                 replacement_growth_claim: Some(growth.intent.claim_id),
                 retained_replacement_drain: None,
             },
             retained_eks_pool: None,
             phase: WorkerDrainPhase::Closed {
                 ready: ReadyMembership {
-                    view: AuthorityView {
-                        run_id: old.run_id,
-                        owner_term: 1,
-                        membership_revision: 5,
-                    },
-                    ready_root: Digest::from_bytes([8; 32]),
-                    ready_count: 3,
+                    view: AuthorityView { run_id: old.run_id, owner_term: 1, membership_revision: 5 },
+                    ready_root: Digest::from_bytes([8; 32]), ready_count: 3,
                 },
                 mount: Box::new(observed(&old).into()),
                 native_mounts: None,
             },
         };
         let exclusion = EksExclusion {
-            drain_id: drain.id,
-            launch_digest: Digest::from_bytes([9; 32]),
-            attachment_revision: "891".into(),
-            describe_volumes_request_id: Uuid::from_u128(26),
+            drain_id: drain.id, launch_digest: Digest::from_bytes([9; 32]),
+            attachment_revision: "891".into(), describe_volumes_request_id: Uuid::from_u128(26),
         };
         let operation = Uuid::from_u128(27);
-        let statement = eks_statement(
-            &group,
-            operation,
-            &drain,
-            &old,
-            &original,
-            &growth,
-            &EksReplacementAction::Exclude(exclusion.clone()),
-            None,
-        )
-        .unwrap();
+        let statement = eks_statement(&group, operation, &drain, &old, &original, &growth,
+            &EksReplacementAction::Exclude(exclusion.clone()), None).unwrap();
         let signature = verifier.sign_message(statement);
-        signature
-            .verify_message(statement, verifier.public_key())
-            .unwrap();
-        assert!(
-            signature
-                .verify_message(statement, mount_key.public_key())
-                .is_err()
-        );
+        signature.verify_message(statement, verifier.public_key()).unwrap();
+        assert!(signature.verify_message(statement, mount_key.public_key()).is_err());
         let mut record = EksReplacementRecord {
-            drain_id: drain.id,
-            add_pool_claim: growth.intent.claim_id,
-            exclusion_operation: operation,
-            exclusion,
-            exclusion_signature: signature,
-            authorization: None,
-            published: false,
-            zone: "zone-a".into(),
+            drain_id: drain.id, add_pool_claim: growth.intent.claim_id, exclusion_operation: operation,
+            exclusion, exclusion_signature: signature, authorization: None, published: false, zone: "zone-a".into(),
         };
 
         let mut next = old.clone();
@@ -943,14 +843,7 @@ mod tests {
         next.enrollment.certificate_sha256 = Digest::from_bytes([10; 32]);
         next.mount.worker = next.worker();
         next.mount.generation += 1;
-        let Some(NativeWorkerTarget::Eks {
-            statefulset_uid,
-            pod_uid,
-            ..
-        }) = next.native_target.as_mut()
-        else {
-            unreachable!();
-        };
+        let Some(NativeWorkerTarget::Eks { statefulset_uid, pod_uid, .. }) = next.native_target.as_mut() else { unreachable!(); };
         *statefulset_uid = Uuid::from_u128(29);
         *pod_uid = Uuid::from_u128(30);
         let mut added = next.mount.clone();
@@ -960,33 +853,16 @@ mod tests {
         added.provider_volume_id = growth.provider_resource.clone().unwrap();
         added.mount_path = "/added".into();
         let candidate = Box::new(EksCandidate {
-            drain_id: drain.id,
-            launch_digest: record.exclusion.launch_digest,
-            exclusion_operation: operation,
-            next,
-            added: EksAddedPool {
-                mount: added,
-                pvc_uid: Uuid::from_u128(32),
-                pv_uid: Uuid::from_u128(33),
-            },
-            pod_revision: "892".into(),
-            service_account_uid: Uuid::from_u128(34),
-            node_uid: Uuid::from_u128(35),
-            projected_token_sha256: Digest::from_bytes([11; 32]),
-            projected_token_expires_at: 600,
+            drain_id: drain.id, launch_digest: record.exclusion.launch_digest,
+            exclusion_operation: operation, next,
+            added: EksAddedPool { mount: added, pvc_uid: Uuid::from_u128(32), pv_uid: Uuid::from_u128(33) },
+            pod_revision: "892".into(), service_account_uid: Uuid::from_u128(34), node_uid: Uuid::from_u128(35),
+            projected_token_sha256: Digest::from_bytes([11; 32]), projected_token_expires_at: 600,
         });
         let authorize_operation = Uuid::from_u128(36);
         let check = |candidate: Box<EksCandidate>, prior: Option<&EksReplacementRecord>| {
-            eks_statement(
-                &group,
-                authorize_operation,
-                &drain,
-                &old,
-                &original,
-                &growth,
-                &EksReplacementAction::Authorize(candidate),
-                prior,
-            )
+            eks_statement(&group, authorize_operation, &drain, &old, &original, &growth,
+                &EksReplacementAction::Authorize(candidate), prior)
         };
         assert!(check(candidate.clone(), None).is_err());
         let statement = check(candidate.clone(), Some(&record)).unwrap();
@@ -994,33 +870,13 @@ mod tests {
         let mut different = candidate.clone();
         different.projected_token_sha256 = Digest::from_bytes([12; 32]);
         let changed = check(different, Some(&record)).unwrap();
-        assert!(
-            signature
-                .verify_message(changed, verifier.public_key())
-                .is_err()
-        );
-        record.authorization = Some(EksAuthorization {
-            operation: authorize_operation,
-            candidate,
-            signature,
-        });
-        assert!(
-            check(
-                record.authorization.as_ref().unwrap().candidate.clone(),
-                Some(&record)
-            )
-            .is_err()
-        );
+        assert!(signature.verify_message(changed, verifier.public_key()).is_err());
+        record.authorization = Some(EksAuthorization { operation: authorize_operation, candidate, signature });
+        assert!(check(record.authorization.as_ref().unwrap().candidate.clone(), Some(&record)).is_err());
         let permit = record.permit(&drain).unwrap();
         let primary = observed(&permit.next);
-        let secondary = MountedPoolObservation {
-            expected: permit.added.mount.clone(),
-            device_minor: 4,
-            ..primary.clone()
-        };
-        let mut mounted =
-            EksMountedReplacement::from_native(&group, &permit, &primary, &secondary, &mount_key)
-                .unwrap();
+        let secondary = MountedPoolObservation { expected: permit.added.mount.clone(), device_minor: 4, ..primary.clone() };
+        let mut mounted = EksMountedReplacement::from_native(&group, &permit, &primary, &secondary, &mount_key).unwrap();
         mounted.verify(&group, &permit, &original, &growth).unwrap();
         let mut registration = DataWorkerRegistration {
             intent: permit.next.clone(),
@@ -1030,34 +886,17 @@ mod tests {
         let mut complete = growth.clone();
         complete.phase = GrowthPhase::Complete;
         complete.mounted_total_bytes = Some(mounted.added.total_bytes);
-        assert!(
-            RetainedEksPool::from_published(&drain, &record, &registration, &complete, "zone-a")
-                .is_none()
-        );
+        assert!(RetainedEksPool::from_published(&drain, &record, &registration, &complete, "zone-a").is_none());
         record.published = true;
-        let retained =
-            RetainedEksPool::from_published(&drain, &record, &registration, &complete, "zone-a")
-                .unwrap();
+        let retained = RetainedEksPool::from_published(&drain, &record, &registration, &complete, "zone-a").unwrap();
         assert_eq!(retained.pool, permit.added);
-        assert!(
-            RetainedEksPool::from_published(&drain, &record, &registration, &growth, "zone-a")
-                .is_none()
-        );
+        assert!(RetainedEksPool::from_published(&drain, &record, &registration, &growth, "zone-a").is_none());
         registration.intent.enrollment.enrollment_revision += 1;
-        assert!(
-            RetainedEksPool::from_published(&drain, &record, &registration, &complete, "zone-a")
-                .is_none()
-        );
+        assert!(RetainedEksPool::from_published(&drain, &record, &registration, &complete, "zone-a").is_none());
         mounted.added.total_bytes += 1;
         assert!(mounted.verify(&group, &permit, &original, &growth).is_err());
-        let alias = MountedPoolObservation {
-            device_minor: primary.device_minor,
-            ..secondary
-        };
-        assert!(
-            EksMountedReplacement::from_native(&group, &permit, &primary, &alias, &mount_key)
-                .is_err()
-        );
+        let alias = MountedPoolObservation { device_minor: primary.device_minor, ..secondary };
+        assert!(EksMountedReplacement::from_native(&group, &permit, &primary, &alias, &mount_key).is_err());
         assert_eq!(growth.intent.worker, old.worker());
     }
 }

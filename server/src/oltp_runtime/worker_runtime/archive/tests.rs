@@ -173,10 +173,9 @@ async fn o19_native_committed_images_pitr_uuid_and_checked_refusals() {
             &self.0
         }
     }
-    let directory = TestDirectory(std::env::temp_dir().join(format!(
-        "nabedra-native-archive-{}",
-        nabedra_rt::ids::uuid_v4()
-    )));
+    let directory = TestDirectory(
+        std::env::temp_dir().join(format!("nabedra-native-archive-{}", nabedra_rt::ids::uuid_v4())),
+    );
     std::fs::create_dir(directory.path()).unwrap();
     let source_path = directory.path().join("source");
     let execution = ExecutionConfig {
@@ -434,10 +433,11 @@ async fn o19_native_committed_images_pitr_uuid_and_checked_refusals() {
             .await
             .is_err()
     );
-    let cancellation = publication::read_cancellation(&repository, failed_key, failed_owner, None)
-        .await
-        .unwrap()
-        .statement();
+    let cancellation =
+        publication::read_cancellation(&repository, failed_key, failed_owner, None)
+            .await
+            .unwrap()
+            .statement();
     assert_eq!(cancellation.archive_id, failed_archive);
     // Discard the first cancel acknowledgement and replay through the
     // no-active-pin recovery path using only the exact stored record.
@@ -877,10 +877,7 @@ async fn o12_o19_native_index_closure_pitr_and_repeat_restore() {
         closure.expect("original Catalog closure missing in archive")
     }
 
-    let path = std::env::temp_dir().join(format!(
-        "nabedra-index-archive-{}",
-        nabedra_rt::ids::uuid_v4()
-    ));
+    let path = std::env::temp_dir().join(format!("nabedra-index-archive-{}", nabedra_rt::ids::uuid_v4()));
     std::fs::create_dir(&path).unwrap();
     let execution = ExecutionConfig {
         max_pending_requests: 8,
@@ -1280,10 +1277,7 @@ async fn o12_o19_native_index_closure_pitr_and_repeat_restore() {
 /// `d03_o19_dedup_records_survive_backup_images_and_restore`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn o19_incremental_backups_are_refused_while_direct_commits_are_active() {
-    let path = std::env::temp_dir().join(format!(
-        "nabedra-direct-backup-{}",
-        nabedra_rt::ids::uuid_v4()
-    ));
+    let path = std::env::temp_dir().join(format!("nabedra-direct-backup-{}", nabedra_rt::ids::uuid_v4()));
     std::fs::create_dir(&path).unwrap();
     struct Cleanup(PathBuf);
     impl Drop for Cleanup {
@@ -1360,10 +1354,7 @@ async fn o19_incremental_backups_are_refused_while_direct_commits_are_active() {
 /// gate, and incremental backups are refused from then on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn o02_o19_t7_a_lone_worker_activates_data_direct_v1_and_refuses_incremental_backups() {
-    let path = std::env::temp_dir().join(format!(
-        "nabedra-direct-activation-{}",
-        nabedra_rt::ids::uuid_v4()
-    ));
+    let path = std::env::temp_dir().join(format!("nabedra-direct-activation-{}", nabedra_rt::ids::uuid_v4()));
     std::fs::create_dir(&path).unwrap();
     struct Cleanup(PathBuf);
     impl Drop for Cleanup {
@@ -1387,10 +1378,7 @@ async fn o02_o19_t7_a_lone_worker_activates_data_direct_v1_and_refuses_increment
     )
     .await
     .unwrap();
-    let switch = source
-        .direct_switch()
-        .expect("every runtime has a switch")
-        .clone();
+    let switch = source.direct_switch().expect("every runtime has a switch").clone();
     // True in every release build; false only in T9's `NABEDRA_TEST_DIRECT_OLTP=off` run.
     assert_eq!(
         switch.direct_oltp(),
@@ -1399,18 +1387,12 @@ async fn o02_o19_t7_a_lone_worker_activates_data_direct_v1_and_refuses_increment
     );
     let deadline = nabedra_rt::time::now() + std::time::Duration::from_secs(60);
     while !switch.is_direct_active() {
-        assert!(
-            nabedra_rt::time::now() < deadline,
-            "data.direct.v1 never activated"
-        );
+        assert!(nabedra_rt::time::now() < deadline, "data.direct.v1 never activated");
         nabedra_rt::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     assert!(switch.requires_forward());
     assert_eq!(switch.routes_direct(), switch.direct_oltp());
-    assert!(
-        source.direct_commits_active(),
-        "activation set the backup gate"
-    );
+    assert!(source.direct_commits_active(), "activation set the backup gate");
     assert!(switch.refresh().await.unwrap(), "Control reports it active");
     let backup_id = nabedra_rt::ids::uuid_v4();
     let base = source

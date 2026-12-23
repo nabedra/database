@@ -51,7 +51,10 @@ impl ControlHandle {
     }
 
     #[doc(hidden)]
-    pub async fn worker_drain(&self, id: Uuid) -> Result<Option<WorkerDrainRecord>, ProtocolError> {
+    pub async fn worker_drain(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<WorkerDrainRecord>, ProtocolError> {
         let raw = self
             .read(move |view| {
                 let record = load::<WorkerDrainRecord>(view, &record_key(id))?;
@@ -62,7 +65,9 @@ impl ControlHandle {
     }
 
     #[doc(hidden)]
-    pub async fn active_worker_drain(&self) -> Result<Option<WorkerDrainRecord>, ProtocolError> {
+    pub async fn active_worker_drain(
+        &self,
+    ) -> Result<Option<WorkerDrainRecord>, ProtocolError> {
         let raw = self
             .read(move |view| {
                 let record = match load::<Uuid>(view, ACTIVE)? {
@@ -283,12 +288,7 @@ fn native_stop_enrollment(
     view: &mut GroupRead<'_>,
     record: &WorkerDrainRecord,
 ) -> Result<(String, Digest), ProtocolError> {
-    let WorkerDrainPhase::Closed {
-        mount,
-        native_mounts,
-        ..
-    } = &record.phase
-    else {
+    let WorkerDrainPhase::Closed { mount, native_mounts, .. } = &record.phase else {
         return Err(stale());
     };
     let registration = load::<DataWorkerRegistration>(
@@ -404,9 +404,7 @@ fn check_group(
                     &super::super::growth::key(registration.intent.claim_id),
                 )?
                 .ok_or_else(stale)?;
-                if !registration.completed(&claim)
-                    || registration.mounted_pool(member.pool_id).is_none()
-                {
+                if !registration.completed(&claim) || registration.mounted_pool(member.pool_id).is_none() {
                     return Err(stale());
                 }
                 match claim.intent.action {
@@ -499,20 +497,14 @@ fn drain_view(
         let growth =
             load::<GrowthRecord>(view, &super::super::growth::key(id))?.ok_or_else(stale)?;
         if growth.intent.worker == target {
-            let original =
-                load::<GrowthRecord>(view, &super::super::growth::key(expected.growth_claim))?
-                    .ok_or_else(stale)?;
-            if !super::super::worker_drain::eligible_add_pool(&expected.intent, &original, &growth)
-            {
+            let original = load::<GrowthRecord>(view, &super::super::growth::key(expected.growth_claim))?
+                .ok_or_else(stale)?;
+            if !super::super::worker_drain::eligible_add_pool(&expected.intent, &original, &growth) {
                 return Err(blocked("worker has pending storage provisioning"));
             }
         }
     }
-    if expected
-        .intent
-        .replacement_growth_claim
-        .is_some_and(|id| Some(id) != active_growth)
-    {
+    if expected.intent.replacement_growth_claim.is_some_and(|id| Some(id) != active_growth) {
         return Err(stale());
     }
     let policy = load::<GrowthPolicy>(view, super::super::growth::POLICY)?

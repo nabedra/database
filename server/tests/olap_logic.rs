@@ -262,14 +262,7 @@ impl Translator {
         }
         if op.starts_with("query.") && !payload.contains_key("query") {
             let mut query = Map::new();
-            for key in [
-                "select",
-                "filter",
-                "group_by",
-                "aggregates",
-                "order_by",
-                "limit",
-            ] {
+            for key in ["select", "filter", "group_by", "aggregates", "order_by", "limit"] {
                 query.insert(key.into(), payload.remove(key).unwrap_or(Value::Null));
             }
             payload.insert("query".into(), Value::Object(query));

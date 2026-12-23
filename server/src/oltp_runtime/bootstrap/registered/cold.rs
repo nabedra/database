@@ -19,17 +19,11 @@ pub(super) async fn begin(
     let profile = cold.profile;
     let local = WorkerIdentity::from(&worker.enrollment);
     let fence = loop {
-        let state = startup_read(deadline, errors, "cold Control authority", || {
-            control.inspect()
-        })
-        .await?
-        .ok_or_else(|| failure("cold restart requires a retained Control authority"))?;
-        if state.ready.view.run_id != profile.previous_run
-            || state.policy != worker.bootstrap_policy
-        {
-            return Err(failure(
-                "cold restart expected a different previous run or topology policy",
-            ));
+        let state = startup_read(deadline, errors, "cold Control authority", || control.inspect())
+            .await?
+            .ok_or_else(|| failure("cold restart requires a retained Control authority"))?;
+        if state.ready.view.run_id != profile.previous_run || state.policy != worker.bootstrap_policy {
+            return Err(failure("cold restart expected a different previous run or topology policy"));
         }
         if let Some(Pending::Fence(fence)) = state.pending {
             if !fence.cold
@@ -37,9 +31,7 @@ pub(super) async fn begin(
                 || fence.next.view.run_id != profile.next_run
                 || fence.expected != state.ready
             {
-                return Err(failure(
-                    "cold restart conflicts with the pending Control fence",
-                ));
+                return Err(failure("cold restart conflicts with the pending Control fence"));
             }
             break fence;
         }
@@ -66,9 +58,7 @@ pub(super) async fn begin(
     })
     .await?;
     if prior_holder.is_some_and(|holder| holder != cold.previous) {
-        return Err(failure(
-            "cold restart mount differs from the previous queue holder",
-        ));
+        return Err(failure("cold restart mount differs from the previous queue holder"));
     }
     let previous = startup_read(deadline, errors, "previous worker enrollment", || {
         control.worker(local.worker_id)
@@ -95,10 +85,7 @@ pub(super) async fn begin(
         )
     })
     .await?;
-    eprintln!(
-        "nabedra-db: cold worker {} enrollment applied",
-        local.worker_id
-    );
+    eprintln!("nabedra-db: cold worker {} enrollment applied", local.worker_id);
     Ok(Recovery {
         fence,
         prior_holder,
@@ -112,13 +99,8 @@ async fn prior_holder(
 ) -> Result<Option<WorkerIdentity>, ProtocolError> {
     let local = worker.enrollment.worker_id;
     let voters = &worker.placements.control;
-    let mut holder = fence
-        .extra_exclusion
-        .filter(|previous| previous.worker_id == local);
-    if fence
-        .extra_exclusion
-        .is_some_and(|previous| voters.local(previous.worker_id).is_none())
-    {
+    let mut holder = fence.extra_exclusion.filter(|previous| previous.worker_id == local);
+    if fence.extra_exclusion.is_some_and(|previous| voters.local(previous.worker_id).is_none()) {
         return Err(failure("previous cold join holder has no configured mount"));
     }
     let mut after = None;
@@ -132,14 +114,10 @@ async fn prior_holder(
             serde_json::from_slice(bytes.as_slice()).map_err(|_| unavailable())?;
         for previous in page.items.iter() {
             if voters.local(previous.worker_id).is_none() {
-                return Err(failure(
-                    "previous cold ready holder has no configured mount",
-                ));
+                return Err(failure("previous cold ready holder has no configured mount"));
             }
             if previous.worker_id == local && holder.replace(*previous).is_some() {
-                return Err(failure(
-                    "previous cold holder has multiple eligible incarnations",
-                ));
+                return Err(failure("previous cold holder has multiple eligible incarnations"));
             }
         }
         if page.done {
@@ -172,9 +150,7 @@ pub(super) async fn verify_system_groups(
         // the resulting group record. The retained topology can name only
         // the exact next voters in that committed plan.
         if worker.cold.is_none() {
-            return Err(failure(
-                "retained system group placement differs from configuration",
-            ));
+            return Err(failure("retained system group placement differs from configuration"));
         }
         if replacement.is_none() {
             replacement = startup_read(deadline, errors, "mounted system replacement", || {
@@ -217,14 +193,9 @@ pub(super) async fn verify_workers(
     let configured = &worker.placements.control;
     if !page.done
         || page.items.len() != configured.voters.len()
-        || page
-            .items
-            .iter()
-            .any(|old| configured.local(old.worker_id).is_none())
+        || page.items.iter().any(|old| configured.local(old.worker_id).is_none())
     {
-        return Err(failure(
-            "registered cold restart requires every enrolled worker mount",
-        ));
+        return Err(failure("registered cold restart requires every enrolled worker mount"));
     }
     Ok(())
 }

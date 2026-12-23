@@ -353,13 +353,10 @@ impl WorkerRuntime {
                     }
                     self.services
                         .pools
-                        .register_growth(
-                            SecondaryPoolConfig {
-                                mount,
-                                growth_claim: c.claim_id,
-                            },
-                            control,
-                        )
+                        .register_growth(SecondaryPoolConfig {
+                            mount,
+                            growth_claim: c.claim_id,
+                        }, control)
                         .await?;
                 }
                 let pool = self.services.pools.growth_target(&record)?;
@@ -370,9 +367,7 @@ impl WorkerRuntime {
             "storage.growth.prepare_worker" => {
                 let intent: DataWorkerIntent = parse(raw)?;
                 intent.validate(control.identity())?;
-                control
-                    .prepare_data_worker(permit, operation_id, intent)
-                    .await?
+                control.prepare_data_worker(permit, operation_id, intent).await?
             }
             _ => return Err(invalid_growth()),
         };
@@ -387,9 +382,7 @@ impl WorkerRuntime {
             ControlReply::DataWorkerPrepared(identity) => {
                 self.services.refresh_enrollment().await?;
                 Ok(response::encode_success(
-                    operation_id,
-                    &serde_json::json!({"identity": identity}),
-                    true,
+                    operation_id, &serde_json::json!({"identity": identity}), true,
                 ))
             }
             ControlReply::Rejected(fault) => Err(ProtocolError::new(

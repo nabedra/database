@@ -518,4 +518,5 @@ mod tests {
         assert_eq!(cache.pinned_bytes(), 0);
         assert!(cache.usage_bytes() <= cache.capacity_bytes());
     }
+
 }

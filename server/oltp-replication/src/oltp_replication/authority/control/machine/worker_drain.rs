@@ -8,10 +8,7 @@ use super::super::{
 };
 use super::*;
 use crate::{
-    oltp_deployment::{
-        controller::{GrowthPolicy, GrowthRecord},
-        planner::Action,
-    },
+    oltp_deployment::{controller::{GrowthPolicy, GrowthRecord}, planner::Action},
     oltp_replication::owned::serialized_digest,
 };
 
@@ -75,36 +72,27 @@ pub(super) fn begin(
     let Some(claim) = load::<GrowthRecord>(tx, &growth::key(registration.intent.claim_id))? else {
         return fault(Fault::NotFound);
     };
-    if !registration.completed(&claim) || !intent.matches_registration(&registration.intent) {
+    if !registration.completed(&claim) || !intent.matches_registration(&registration.intent)
+    {
         return fault(Fault::Unauthorized);
     }
-    let retained_eks_pool = match (
-        registration.replacement.as_ref(),
-        intent.retained_replacement_drain,
-    ) {
+    let retained_eks_pool = match (registration.replacement.as_ref(), intent.retained_replacement_drain) {
         (None, None) => None,
         (Some(_), Some(previous_id)) if previous_id != id => {
-            let Some(published) =
-                load::<EksReplacementRecord>(tx, &replacement::record_key(previous_id))?
-            else {
+            let Some(published) = load::<EksReplacementRecord>(tx, &replacement::record_key(previous_id))? else {
                 return fault(Fault::Unauthorized);
             };
             let Some(previous) = load::<WorkerDrainRecord>(tx, &record_key(previous_id))? else {
                 return fault(Fault::Unauthorized);
             };
-            let Some(growth) = load::<GrowthRecord>(tx, &growth::key(published.add_pool_claim))?
-            else {
+            let Some(growth) = load::<GrowthRecord>(tx, &growth::key(published.add_pool_claim))? else {
                 return fault(Fault::Unauthorized);
             };
             let Action::AddWorker { zone, .. } = &claim.intent.action else {
                 return fault(Fault::Unauthorized);
             };
             let Some(retained) = RetainedEksPool::from_published(
-                &previous,
-                &published,
-                &registration,
-                &growth,
-                zone,
+                &previous, &published, &registration, &growth, zone,
             ) else {
                 return fault(Fault::Unauthorized);
             };
@@ -249,11 +237,7 @@ pub(super) fn close(
         || !record.intent.matches_registration(&registration.intent)
         || record.growth_claim != registration.intent.claim_id
         || record.retained_eks_pool.is_some() != registration.replacement.is_some()
-        || !record.matches_closure(
-            &registration.intent.mount,
-            &proof.mount,
-            proof.native_mounts.as_deref(),
-        )
+        || !record.matches_closure(&registration.intent.mount, &proof.mount, proof.native_mounts.as_deref())
         || proof
             .verify(scope, &record, registration.intent.mount_public_key)
             .is_err()

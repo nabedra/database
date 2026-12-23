@@ -39,10 +39,7 @@ impl WorkerReplica {
         let record = self
             .record(scope.request.request_id)
             .ok_or(QueueError::NotFound)?;
-        let bytes = record
-            .pinned_catalog
-            .as_deref()
-            .ok_or(QueueError::Invalid)?;
+        let bytes = record.pinned_catalog.as_deref().ok_or(QueueError::Invalid)?;
         let context: AcceptedContext = serde_json::from_slice(bytes).map_err(invalid)?;
         if !record.accepted
             || !matches!(
@@ -205,10 +202,7 @@ impl WorkerReplica {
     fn invalidate_terminal_barrier(&mut self, id: Uuid) {
         // A grant revision is part of the frame digest, even if the queue
         // record's numeric version did not change.
-        if self
-            .record(id)
-            .is_some_and(|record| record.state.terminal())
-        {
+        if self.record(id).is_some_and(|record| record.state.terminal()) {
             self.barriers.remove(&id);
         }
     }

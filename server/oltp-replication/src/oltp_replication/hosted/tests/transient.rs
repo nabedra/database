@@ -383,9 +383,7 @@ async fn o06_rv_apply_leader_membership_append_waits_for_log_metadata() {
     let raft = node.consensus.raft.clone();
     let member = layout.member();
     let initialize =
-        nabedra_rt::task::spawn(
-            async move { raft.initialize(BTreeMap::from([(1, member)])).await },
-        );
+        nabedra_rt::task::spawn(async move { raft.initialize(BTreeMap::from([(1, member)])).await });
     nabedra_rt::time::sleep(Duration::from_millis(800)).await;
     assert!(running(&node), "a log metadata refusal stopped the core");
     assert_eq!(

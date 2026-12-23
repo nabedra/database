@@ -6,9 +6,9 @@ use crate::{
     protocol::{ErrorCode, Outcome},
     request_queue::RequestState,
 };
-use nabedra_rt::time::timeout;
 use serde_json::json;
 use std::path::PathBuf;
+use nabedra_rt::time::timeout;
 use tokio::sync::Semaphore;
 
 pub(super) struct CleanupPause {

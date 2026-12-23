@@ -298,7 +298,12 @@ impl DurableAdmission {
             accepted_context: crate::oltp_replication::owned::serialized_digest(context)?,
         };
         self.timestamps
-            .bind_snapshot_context(view, read.identity.clone(), read.storage_pin, binding)
+            .bind_snapshot_context(
+                view,
+                read.identity.clone(),
+                read.storage_pin,
+                binding,
+            )
             .await?;
         Ok(binding)
     }

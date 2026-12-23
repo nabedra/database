@@ -5,10 +5,7 @@ use super::worker_runtime::WorkerRuntime;
 use crate::{
     oltp::pool::ExecutionClass,
     oltp_replication::{
-        authority::control::{
-            ApiEnrollment, ControlReply, DataWorkerIntent, EksReplacementAction, ReplacementIntent,
-            RestartIntent, ScopedQueueCapability, SignedEksReplacement, WorkerDrainIntent,
-        },
+        authority::control::{ApiEnrollment, ControlReply, DataWorkerIntent, EksReplacementAction, ReplacementIntent, RestartIntent, ScopedQueueCapability, SignedEksReplacement, WorkerDrainIntent},
         types::*,
     },
     protocol::{ErrorCode, Outcome, ProtocolError},
@@ -69,10 +66,7 @@ impl WorkerRuntime {
                         return Err(invalid());
                     }
                     intent.validate()?;
-                } else if matches!(
-                    request.operation.as_str(),
-                    "worker.system_replacement.check" | "worker.system_replacement.status"
-                ) {
+                } else if matches!(request.operation.as_str(), "worker.system_replacement.check" | "worker.system_replacement.status") {
                     let check: super::worker_runtime::system_recovery::ReplacementCheck =
                         serde_json::from_str(request.payload.get()).map_err(|_| invalid())?;
                     check.validate()?;
@@ -90,24 +84,18 @@ impl WorkerRuntime {
                     }
                     intent.validate()?;
                 } else if request.operation == "worker.drain" {
-                    let intent: WorkerDrainIntent =
-                        serde_json::from_str(request.payload.get()).map_err(|_| invalid())?;
+                    let intent: WorkerDrainIntent = serde_json::from_str(request.payload.get()).map_err(|_| invalid())?;
                     intent.validate()?;
                 } else if request.operation == "worker.replacement.check" {
-                    serde_json::from_str::<DataWorkerIntent>(request.payload.get())
-                        .map_err(|_| invalid())?;
+                    serde_json::from_str::<DataWorkerIntent>(request.payload.get()).map_err(|_| invalid())?;
                 } else if request.operation == "worker.replacement.challenge" {
-                    serde_json::from_str::<EksReplacementAction>(request.payload.get())
-                        .map_err(|_| invalid())?;
+                    serde_json::from_str::<EksReplacementAction>(request.payload.get()).map_err(|_| invalid())?;
                 } else if request.operation == "worker.replacement.apply" {
-                    serde_json::from_str::<SignedEksReplacement>(request.payload.get())
-                        .map_err(|_| invalid())?;
+                    serde_json::from_str::<SignedEksReplacement>(request.payload.get()).map_err(|_| invalid())?;
                 } else if request.operation == "queue.scoped.admission" {
-                    serde_json::from_str::<ScopedAdmissionChange>(request.payload.get())
-                        .map_err(|_| invalid())?;
+                    serde_json::from_str::<ScopedAdmissionChange>(request.payload.get()).map_err(|_| invalid())?;
                 } else if request.operation == "queue.scoped.transfer" {
-                    let transfer: ScopedTransfer =
-                        serde_json::from_str(request.payload.get()).map_err(|_| invalid())?;
+                    let transfer: ScopedTransfer = serde_json::from_str(request.payload.get()).map_err(|_| invalid())?;
                     if transfer.group_id.is_nil() || transfer.next_owner.validate().is_err() {
                         return Err(invalid());
                     }
@@ -115,22 +103,10 @@ impl WorkerRuntime {
                 } else if Self::validate_archive_admin(&request.operation, request.payload.get())? {
                 } else if Self::validate_split_admin(&request.operation, request.payload.get())? {
                 } else if Self::validate_index_admin(&request.operation, request.payload.get())? {
-                } else if Self::validate_pool_drain_admin(
-                    &request.operation,
-                    request.payload.get(),
-                )? {
-                } else if Self::validate_placement_admin(&request.operation, request.payload.get())?
-                {
-                } else if !matches!(
-                    request.operation.as_str(),
-                    "cluster.connection"
-                        | "query.statistics"
-                        | "worker.drain.status"
-                        | "worker.stop_permit"
-                        | "worker.replacement.status"
-                        | "queue.scoped.status"
-                        | "worker.system_replacement.enable"
-                ) || request.payload.get().trim() != "{}"
+                } else if Self::validate_pool_drain_admin(&request.operation, request.payload.get())? {
+                } else if Self::validate_placement_admin(&request.operation, request.payload.get())? {
+                } else if !matches!(request.operation.as_str(), "cluster.connection" | "query.statistics" | "worker.drain.status" | "worker.stop_permit" | "worker.replacement.status" | "queue.scoped.status" | "worker.system_replacement.enable")
+                    || request.payload.get().trim() != "{}"
                 {
                     return Err(invalid());
                 }
@@ -151,52 +127,29 @@ impl WorkerRuntime {
             let control = self.scoped_operator_client()?;
             return match request.operation.as_str() {
                 "queue.scoped.status" => Ok(response::encode_success(
-                    request.request_id,
-                    &control.scoped_queue_capability().await?,
-                    false,
+                    request.request_id, &control.scoped_queue_capability().await?, false,
                 )),
                 "queue.scoped.admission" => {
                     let payload: ScopedAdmissionChange =
                         serde_json::from_str(request.payload.get()).map_err(|_| invalid())?;
-                    control
-                        .set_scoped_queue_admission(
-                            request.request_id,
-                            payload.expected,
-                            payload.enabled,
-                        )
-                        .await?;
+                    control.set_scoped_queue_admission(
+                        request.request_id, payload.expected, payload.enabled,
+                    ).await?;
                     Ok(response::encode_success(
-                        request.request_id,
-                        &control.scoped_queue_capability().await?,
-                        true,
+                        request.request_id, &control.scoped_queue_capability().await?, true,
                     ))
                 }
                 "queue.scoped.transfer" => {
                     let payload: ScopedTransfer =
                         serde_json::from_str(request.payload.get()).map_err(|_| invalid())?;
-                    let previous = control
-                        .scoped_queue_predecessor(payload.group_id)
-                        .await?
-                        .ok_or_else(|| {
-                            ProtocolError::new(
-                                ErrorCode::NotFound,
-                                "scoped queue placement unavailable",
-                                Outcome::NotApplied,
-                            )
-                        })?;
-                    let transfer = control
-                        .begin_scoped_queue_transfer(
-                            request.request_id,
-                            previous,
-                            payload.next_owner,
-                            payload.replaces,
-                        )
-                        .await?;
-                    Ok(response::encode_success(
-                        request.request_id,
-                        &transfer,
-                        true,
-                    ))
+                    let previous = control.scoped_queue_predecessor(payload.group_id).await?
+                        .ok_or_else(|| ProtocolError::new(
+                            ErrorCode::NotFound, "scoped queue placement unavailable", Outcome::NotApplied,
+                        ))?;
+                    let transfer = control.begin_scoped_queue_transfer(
+                        request.request_id, previous, payload.next_owner, payload.replaces,
+                    ).await?;
+                    Ok(response::encode_success(request.request_id, &transfer, true))
                 }
                 _ => Err(invalid()),
             };
@@ -207,15 +160,11 @@ impl WorkerRuntime {
         }
         if request.operation == "worker.system_replacement.status" {
             let check = serde_json::from_str(request.payload.get()).map_err(|_| invalid())?;
-            return self
-                .system_replacement_status(request.request_id, check)
-                .await;
+            return self.system_replacement_status(request.request_id, check).await;
         }
         if request.operation == "worker.system_replacement.check" {
             let check = serde_json::from_str(request.payload.get()).map_err(|_| invalid())?;
-            return self
-                .check_system_replacement(request.request_id, check)
-                .await;
+            return self.check_system_replacement(request.request_id, check).await;
         }
         if request.operation == "worker.system_replacement.enable" {
             return self.enable_system_replacement(request.request_id).await;
@@ -233,9 +182,7 @@ impl WorkerRuntime {
         }
         if request.operation == "worker.drain" {
             let intent = serde_json::from_str(request.payload.get()).map_err(|_| invalid())?;
-            return self
-                .begin_worker_drain_admin(request.request_id, intent)
-                .await;
+            return self.begin_worker_drain_admin(request.request_id, intent).await;
         }
         if request.operation == "worker.drain.status" {
             return self.worker_drain_status_admin(request.request_id).await;
@@ -245,59 +192,35 @@ impl WorkerRuntime {
         }
         if request.operation == "worker.replacement.check" {
             let next = serde_json::from_str(request.payload.get()).map_err(|_| invalid())?;
-            return self
-                .check_worker_replacement_admin(request.request_id, next)
-                .await;
+            return self.check_worker_replacement_admin(request.request_id, next).await;
         }
         if request.operation == "worker.replacement.status" {
             return self.read_eks_replacement_admin(request.request_id).await;
         }
         if request.operation == "worker.replacement.challenge" {
             let action = serde_json::from_str(request.payload.get()).map_err(|_| invalid())?;
-            return self
-                .challenge_eks_replacement_admin(request.request_id, action)
-                .await;
+            return self.challenge_eks_replacement_admin(request.request_id, action).await;
         }
         if request.operation == "worker.replacement.apply" {
             let signed = serde_json::from_str(request.payload.get()).map_err(|_| invalid())?;
-            return self
-                .apply_eks_replacement_admin(request.request_id, signed)
-                .await;
+            return self.apply_eks_replacement_admin(request.request_id, signed).await;
         }
         if request.operation == "storage.shard.split" {
-            return self
-                .split_admin(request.request_id, request.payload.get())
-                .await;
+            return self.split_admin(request.request_id, request.payload.get()).await;
         }
         if request.operation == "storage.shard.split.status" {
             return self.automatic_split_status(request.request_id);
         }
         if request.operation.starts_with("storage.index.") {
             return self
-                .index_admin(
-                    request.request_id,
-                    &request.operation,
-                    request.payload.get(),
-                )
+                .index_admin(request.request_id, &request.operation, request.payload.get())
                 .await;
         }
         if request.operation.starts_with("storage.pool.") {
-            return self
-                .pool_drain_admin(
-                    request.request_id,
-                    &request.operation,
-                    request.payload.get(),
-                )
-                .await;
+            return self.pool_drain_admin(request.request_id, &request.operation, request.payload.get()).await;
         }
         if request.operation.starts_with("storage.replica.") {
-            return self
-                .placement_admin(
-                    request.request_id,
-                    &request.operation,
-                    request.payload.get(),
-                )
-                .await;
+            return self.placement_admin(request.request_id, &request.operation, request.payload.get()).await;
         }
         if request.operation.starts_with("archive.") {
             return self

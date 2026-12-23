@@ -1,5 +1,6 @@
 //! Consensus-backed timestamp service. Every mutation below returns only after
 //! its native state and applied metadata have committed in the same sync batch.
+use nabedra_oltp_types::queue::OriginalAuthorization;
 use super::super::status::ScopedAdmission;
 use super::*;
 use crate::{
@@ -9,7 +10,6 @@ use crate::{
         queue_access::TerminalQueueReader,
     },
 };
-use nabedra_oltp_types::queue::OriginalAuthorization;
 
 #[derive(Clone)]
 #[doc(hidden)]
@@ -364,12 +364,7 @@ impl TimestampHandle {
                 }
                 let observation = reader
                     .queue
-                    .terminal_observation(
-                        worker,
-                        scope.clone(),
-                        &statement,
-                        self.identity().group_id,
-                    )
+                    .terminal_observation(worker, scope.clone(), &statement, self.identity().group_id)
                     .await?;
                 let (member, observed, nonce) = observation.into_parts();
                 if observed != statement {
@@ -433,9 +428,7 @@ impl TimestampHandle {
             .machine
             .store()
             .read_metadata(BUDGET, move |view| {
-                if point_decision::record_exists(permit.statement().txn.request_id, |key| {
-                    view.get(key)
-                })? {
+                if point_decision::record_exists(permit.statement().txn.request_id, |key| view.get(key))? {
                     return Err(unknown());
                 }
                 let key = commit_key(
@@ -538,8 +531,7 @@ impl TimestampHandle {
                     || stored
                         .terminal_digest
                         .is_some_and(|digest| check.terminal_digest != Some(digest))
-                    || ((terminal_version == check.terminal_version)
-                        != (stored.ready == check.ready))
+                    || ((terminal_version == check.terminal_version) != (stored.ready == check.ready))
                 {
                     return Err(invalid());
                 }
@@ -596,16 +588,14 @@ impl TimestampHandle {
         origin: OriginalAuthorization,
     ) -> Result<(StoragePin, OriginalAuthorization), ProtocolError> {
         match self
-            .submit(TimestampCommand::ScopedSnapshot(
-                scoped_admission::Command::Begin {
-                    epoch,
-                    view,
-                    identity,
-                    reservation,
-                    pin_id: nabedra_rt::ids::uuid_v4(),
-                    origin,
-                },
-            ))
+            .submit(TimestampCommand::ScopedSnapshot(scoped_admission::Command::Begin {
+                epoch,
+                view,
+                identity,
+                reservation,
+                pin_id: nabedra_rt::ids::uuid_v4(),
+                origin,
+            }))
             .await?
             .reply
         {
@@ -643,15 +633,13 @@ impl TimestampHandle {
         epoch: ScopedTimestampEpoch,
     ) -> Result<(), ProtocolError> {
         match self
-            .submit(TimestampCommand::ScopedSnapshot(
-                scoped_admission::Command::Bind {
-                    epoch,
-                    view,
-                    identity,
-                    pin,
-                    request,
-                },
-            ))
+            .submit(TimestampCommand::ScopedSnapshot(scoped_admission::Command::Bind {
+                epoch,
+                view,
+                identity,
+                pin,
+                request,
+            }))
             .await?
             .reply
         {

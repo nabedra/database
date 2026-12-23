@@ -1,14 +1,14 @@
 //! Recovery dispatch consumes surviving RAM records, never durable identity
 //! history as executable input. The existing actor budget bounds each attempt.
 use super::*;
+use crate::oltp_runtime::authority_fence::{fence_groups, publish_fence, transition_id};
 use crate::oltp_replication::{
     authority::control::{
-        ControlReply, FencePending, InventoryPage, Pending, ReadyChange, ReadyPending, ReadyPhase,
-        ServiceAction,
+        ControlReply, FencePending, InventoryPage, Pending, ReadyChange, ReadyPending,
+        ReadyPhase, ServiceAction,
     },
     service_rpc::TimestampClient,
 };
-use crate::oltp_runtime::authority_fence::{fence_groups, publish_fence, transition_id};
 use crate::oltp_runtime::worker_endpoint::{PeerReachability, QueuePeerClient};
 
 #[derive(Default)]
@@ -125,19 +125,14 @@ impl WorkerRuntime {
         if state.owner == Some(self.services.local) {
             let control = &self.services.control;
             if let Some(record) = control.active_worker_drain().await?
-                && record.phase
-                    == crate::oltp_replication::authority::control::WorkerDrainPhase::Draining
+                && record.phase == crate::oltp_replication::authority::control::WorkerDrainPhase::Draining
             {
-                match control
-                    .begin_worker_drain_removal(&self.services.operator, &record, state.ready)
-                    .await
-                {
+                match control.begin_worker_drain_removal(&self.services.operator, &record, state.ready).await {
                     Ok(()) => return Ok(()),
                     Err(error) if error.code == ErrorCode::Conflict => {
                         #[cfg(test)]
                         if let Some(dir) = std::env::var_os("NABEDRA_OLTP_TEST_BARRIER_DIR") {
-                            let path = std::path::PathBuf::from(dir)
-                                .join(format!("worker-drain-blocked-{}", record.id));
+                            let path = std::path::PathBuf::from(dir).join(format!("worker-drain-blocked-{}", record.id));
                             let _ = std::fs::write(path, error.message.as_bytes());
                         }
                         tracing::debug!(drain_id=%record.id, message=error.message, "worker drain is waiting for its placement requirements");
@@ -155,8 +150,7 @@ impl WorkerRuntime {
         if let Some((fence, target, expected)) = removal {
             let mut fenced = expected;
             fenced.view.owner_term = fenced.view.owner_term.checked_add(1).ok_or_else(unknown)?;
-            let owns_fenced_view =
-                state.owner == Some(self.services.local) && state.ready == fenced;
+            let owns_fenced_view = state.owner == Some(self.services.local) && state.ready == fenced;
             if state.ready == expected || owns_fenced_view {
                 // A quorum fence can take long enough for the exact peer to
                 // recover. Confirm it again before changing ready membership.
@@ -262,13 +256,7 @@ impl WorkerRuntime {
                 if candidate == target {
                     continue;
                 }
-                if self
-                    .services
-                    .control
-                    .data_worker(candidate)
-                    .await?
-                    .is_some()
-                {
+                if self.services.control.data_worker(candidate).await?.is_some() {
                     continue;
                 }
                 if candidate == self.services.local {
@@ -306,13 +294,7 @@ impl WorkerRuntime {
 
     async fn advance_owner_fence(&self, fence: &FencePending) -> Result<(), ProtocolError> {
         let control = &self.services.control;
-        fence_groups(
-            control,
-            &self.services.manager,
-            &self.services.control_client,
-            fence,
-        )
-        .await?;
+        fence_groups(control, &self.services.manager, &self.services.control_client, fence).await?;
         publish_fence(control, &self.services.operator, fence).await
     }
 
@@ -404,11 +386,7 @@ impl WorkerRuntime {
                     target: pending.target,
                     source_ready: pending.expected,
                 };
-                let proof = self
-                    .services
-                    .queue
-                    .copy_removal(ticket, &peer, self.services.status.as_ref())
-                    .await?;
+                let proof = self.services.queue.copy_removal(ticket, &peer, self.services.status.as_ref()).await?;
                 accepted_control(
                     control
                         .publish_ready(
@@ -428,9 +406,7 @@ impl WorkerRuntime {
         {
             let replica = self.services.replica.lock().map_err(|_| unknown())?;
             let active = self.active.lock().map_err(|_| unknown())?;
-            if replica.authority().owner != self.services.local
-                || !replica.has_recovery_work(now(), &active)
-            {
+            if replica.authority().owner != self.services.local || !replica.has_recovery_work(now(), &active) {
                 return Ok(());
             }
         }
@@ -463,9 +439,7 @@ impl WorkerRuntime {
             ids
         };
         for id in ids {
-            let Ok(gate) = self.gate(id)?.try_lock_owned() else {
-                continue;
-            };
+            let Ok(gate) = self.gate(id)?.try_lock_owned() else { continue };
             {
                 let active = self.active.lock().map_err(|_| unknown())?;
                 if active.contains(&id) {

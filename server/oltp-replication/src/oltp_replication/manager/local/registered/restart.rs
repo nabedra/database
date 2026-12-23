@@ -134,7 +134,10 @@ impl OpenedRestart {
 
 impl RegisteredWorker {
     #[doc(hidden)]
-    pub fn restart_exclusion(&self, operation: Uuid) -> Result<VerifiedExclusion, ProtocolError> {
+    pub fn restart_exclusion(
+        &self,
+        operation: Uuid,
+    ) -> Result<VerifiedExclusion, ProtocolError> {
         let rolling = self.rolling.as_ref().ok_or_else(invalid)?;
         let mount = self.restart_mount.as_ref().ok_or_else(invalid)?;
         if mount.generation != rolling.intent.mount_generation

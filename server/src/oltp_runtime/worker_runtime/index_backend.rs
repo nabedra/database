@@ -19,9 +19,7 @@ use crate::oltp::mvcc::{
 };
 use crate::oltp_replication::{
     authority::{
-        status::{
-            RequestKind, StatusFault, StatusReply, TransactionInspection, VerifiedSettlement,
-        },
+        status::{RequestKind, StatusFault, StatusReply, TransactionInspection, VerifiedSettlement},
         timestamp::IndexMetadataPin,
     },
     owned::serialized_digest,
@@ -59,9 +57,7 @@ impl WorkerRuntime {
         build_id: Uuid,
         attempt: u64,
     ) -> Result<(), ProtocolError> {
-        self.index_service(None)
-            .create(definition, build_id, attempt)
-            .await
+        self.index_service(None).create(definition, build_id, attempt).await
     }
     pub(crate) async fn resume_index(
         self: &Arc<Self>,
@@ -93,14 +89,7 @@ impl WorkerRuntime {
         let services = &self.services;
         let catalog = services.catalog.participant();
         let (job, digest) = ready_job(owner)?;
-        let (before, original) = self
-            .index_commit(
-                authority,
-                txn,
-                manifest,
-                metadata_digest(job, digest, owner)?,
-            )
-            .await?;
+        let (before, original) = self.index_commit(authority, txn, manifest, metadata_digest(job, digest, owner)?).await?;
         let TxnDecision::Commit { commit_ts } = original.decision else {
             return Err(unknown());
         };
@@ -110,31 +99,19 @@ impl WorkerRuntime {
             let proof = catalog.strong_index_attempt_closed(owner).await?;
             return check_ready_closure(&proof, txn, commit_ts, manifest);
         }
-        let (identity, observation) = self
-            .index_metadata_observation(authority, owner, &original)
-            .await?;
+        let (identity, observation) = self.index_metadata_observation(authority, owner, &original).await?;
         if !observation.released {
-            let binding = self
-                .original_index_binding(owner, &before, &original, observation.pin)
-                .await?;
+            let binding = self.original_index_binding(owner, &before, &original, observation.pin).await?;
             if before.created_authority != authority {
-                self.recover_index_publication(owner, binding, identity, observation.pin)
-                    .await?;
+                self.recover_index_publication(owner, binding, identity, observation.pin).await?;
                 return Ok(());
             }
-            if before.resolved_count == 0
-                && !catalog
-                    .lifecycle_guard(&binding)
-                    .await?
-                    .is_some_and(|guard| guard.mode() == GuardMode::Exclusive)
+            if before.resolved_count == 0 && !catalog.lifecycle_guard(&binding).await?
+                .is_some_and(|guard| guard.mode() == GuardMode::Exclusive)
             {
                 return Err(unknown());
             }
-            let decision = self
-                .transactions
-                .recover(authority, txn)
-                .await?
-                .ok_or_else(unknown)?;
+            let decision = self.transactions.recover(authority, txn).await?.ok_or_else(unknown)?;
             if decision.statement() != &original {
                 return Err(unknown());
             }
@@ -145,31 +122,17 @@ impl WorkerRuntime {
                 if guard.mode() != GuardMode::Exclusive {
                     return Err(unknown());
                 }
-                let released = catalog
-                    .release_lifecycle(authority, guard, settled.clone())
-                    .await?;
-                if !matches!(
-                    released.reply,
-                    ParticipantReply::Lifecycle(LifecycleReply::Released)
-                ) {
+                let released = catalog.release_lifecycle(authority, guard, settled.clone()).await?;
+                if !matches!(released.reply, ParticipantReply::Lifecycle(LifecycleReply::Released)) {
                     return Err(unknown());
                 }
             }
-            services
-                .timestamps
-                .release_index_metadata(authority, identity, observation.pin, settled)
-                .await?;
-            return services
-                .timestamps
-                .release_maintenance(authority, proof)
-                .await;
+            services.timestamps.release_index_metadata(authority, identity, observation.pin, settled).await?;
+            return services.timestamps.release_maintenance(authority, proof).await;
         }
         let proof = catalog.strong_index_attempt_closed(owner).await?;
         check_ready_closure(&proof, txn, commit_ts, manifest)?;
-        services
-            .timestamps
-            .release_maintenance(authority, proof)
-            .await
+        services.timestamps.release_maintenance(authority, proof).await
     }
 
     pub(super) async fn reconcile_index_declaration(
@@ -180,63 +143,34 @@ impl WorkerRuntime {
         definition: &IndexDefinition,
     ) -> Result<(), ProtocolError> {
         let (job, digest) = declaration_job(owner, definition)?;
-        let (before, original) = self
-            .index_commit(
-                authority,
-                intent.txn,
-                intent.manifest,
-                metadata_digest(job, digest, owner)?,
-            )
-            .await?;
+        let (before, original) = self.index_commit(authority, intent.txn, intent.manifest, metadata_digest(job, digest, owner)?).await?;
         if before.created_authority.run_id != authority.run_id {
             return Err(unknown());
         }
-        let (identity, observation) = self
-            .index_metadata_observation(authority, owner, &original)
-            .await?;
+        let (identity, observation) = self.index_metadata_observation(authority, owner, &original).await?;
         if observation.released {
             return Ok(());
         }
-        let binding = self
-            .original_index_binding(owner, &before, &original, observation.pin)
-            .await?;
+        let binding = self.original_index_binding(owner, &before, &original, observation.pin).await?;
         let catalog = self.services.catalog.participant();
         let guard = catalog.lifecycle_guard(&binding).await?;
-        if guard
-            .as_ref()
-            .is_some_and(|guard| guard.mode() != GuardMode::Exclusive)
+        if guard.as_ref().is_some_and(|guard| guard.mode() != GuardMode::Exclusive)
             || (before.resolved_count == 0 && guard.is_none())
         {
             return Err(unknown());
         }
-        let decision = self
-            .transactions
-            .recover(authority, intent.txn)
-            .await?
-            .ok_or_else(unknown)?;
+        let decision = self.transactions.recover(authority, intent.txn).await?.ok_or_else(unknown)?;
         if decision.statement() != &original {
             return Err(unknown());
         }
-        let settled = self
-            .services
-            .status
-            .settled_proof(intent.txn, intent.manifest)
-            .await?;
+        let settled = self.services.status.settled_proof(intent.txn, intent.manifest).await?;
         if let Some(guard) = guard {
-            let released = catalog
-                .release_lifecycle(authority, guard, settled.clone())
-                .await?;
-            if !matches!(
-                released.reply,
-                ParticipantReply::Lifecycle(LifecycleReply::Released)
-            ) {
+            let released = catalog.release_lifecycle(authority, guard, settled.clone()).await?;
+            if !matches!(released.reply, ParticipantReply::Lifecycle(LifecycleReply::Released)) {
                 return Err(unknown());
             }
         }
-        self.services
-            .timestamps
-            .release_index_metadata(authority, identity, observation.pin, settled)
-            .await
+        self.services.timestamps.release_index_metadata(authority, identity, observation.pin, settled).await
     }
 
     async fn index_commit(
@@ -247,21 +181,13 @@ impl WorkerRuntime {
         digest: Digest,
     ) -> Result<(TransactionInspection, DecisionStatement), ProtocolError> {
         self.index_authority(Some(authority)).await?;
-        let before = self
-            .services
-            .status
-            .inspect_transaction(txn)
-            .await?
-            .ok_or_else(unknown)?;
+        let before = self.services.status.inspect_transaction(txn).await?.ok_or_else(unknown)?;
         let original = before.decision.as_ref().ok_or_else(unknown)?;
         if before.current_authority != authority
             || (before.created_authority.run_id == authority.run_id
                 && before.created_authority.owner_term > authority.owner_term)
-            || txn.attempt != 1
-            || original.txn != txn
-            || original.manifest != manifest
-            || original.manifest.participant_count != 1
-            || original.request.digest != digest
+            || txn.attempt != 1 || original.txn != txn || original.manifest != manifest
+            || original.manifest.participant_count != 1 || original.request.digest != digest
             || !matches!(original.decision, TxnDecision::Commit { .. })
         {
             return Err(unknown());
@@ -278,31 +204,18 @@ impl WorkerRuntime {
     ) -> Result<(PinIdentity, IndexMetadataPin), ProtocolError> {
         let services = &self.services;
         let txn = original.txn;
-        let reservation = match services
-            .status
-            .lookup_identity(txn.request_id, Some(original.request.digest))
-            .await?
-        {
-            Some(IdentityLookup::Terminal(TerminalIdentity::Committed {
-                reservation,
-                decision,
-                ..
-            })) if &decision == original => reservation,
+        let reservation = match services.status.lookup_identity(txn.request_id, Some(original.request.digest)).await? {
+            Some(IdentityLookup::Terminal(TerminalIdentity::Committed { reservation, decision, .. }))
+                if &decision == original => reservation,
             _ => return Err(unknown()),
         };
-        let observation = services
-            .timestamps
-            .index_metadata_pin(authority, owner, txn, reservation, original.request)
-            .await?;
-        Ok((
-            PinIdentity {
-                run_id: reservation.original_run,
-                request_id: reservation.request_id,
-                digest: reservation.digest,
-                nonce: reservation.reservation_id,
-            },
-            observation,
-        ))
+        let observation = services.timestamps.index_metadata_pin(authority, owner, txn, reservation, original.request).await?;
+        Ok((PinIdentity {
+            run_id: reservation.original_run,
+            request_id: reservation.request_id,
+            digest: reservation.digest,
+            nonce: reservation.reservation_id,
+        }, observation))
     }
 
     async fn original_index_binding(
@@ -312,14 +225,9 @@ impl WorkerRuntime {
         original: &DecisionStatement,
         pin: StoragePin,
     ) -> Result<LifecycleBinding, ProtocolError> {
-        let catalog = self
-            .services
-            .catalog
-            .snapshot(pin.read_ts, before.created_authority)?;
-        self.planner
-            .index_publication_binding(&catalog, original.txn, original.request, owner.table_id)
-            .await
-            .map_err(|_| unknown())
+        let catalog = self.services.catalog.snapshot(pin.read_ts, before.created_authority)?;
+        self.planner.index_publication_binding(&catalog, original.txn, original.request, owner.table_id)
+            .await.map_err(|_| unknown())
     }
 
     /// Finish a Ready publication whose original owner stopped after COMMIT.
@@ -448,24 +356,14 @@ impl IndexBackend for RuntimeIndexes {
                 .reply
             {
                 StatusReply::Identity(IdentityLookup::Reserved(reservation))
-                    if reservation.request_id == id
-                        && reservation.digest == digest
-                        && reservation.original_run == authority.run_id =>
-                {
-                    reservation
-                }
-                StatusReply::Identity(IdentityLookup::Terminal(TerminalIdentity::Failed {
-                    outcome,
-                    ..
-                })) => {
+                    if reservation.request_id == id && reservation.digest == digest
+                        && reservation.original_run == authority.run_id => reservation,
+                StatusReply::Identity(IdentityLookup::Terminal(TerminalIdentity::Failed { outcome, .. })) => {
                     return Err(outcome.result().err().unwrap_or_else(unknown));
                 }
                 StatusReply::Rejected(StatusFault::DigestConflict) => {
-                    return Err(ProtocolError::new(
-                        ErrorCode::Conflict,
-                        "index declaration UUID already binds different parameters",
-                        Outcome::NotApplied,
-                    ));
+                    return Err(ProtocolError::new(ErrorCode::Conflict,
+                        "index declaration UUID already binds different parameters", Outcome::NotApplied));
                 }
                 _ => return Err(unknown()),
             };
@@ -525,11 +423,7 @@ impl IndexBackend for RuntimeIndexes {
                 .bind_snapshot_context(current.ready.view, identity.clone(), storage_pin, request)
                 .await?;
             #[cfg(test)]
-            super::super::recovery_tests::index_faults::observe_attempt(
-                txn,
-                &identity,
-                storage_pin,
-            );
+            super::super::recovery_tests::index_faults::observe_attempt(txn, &identity, storage_pin);
             Ok(IndexAttempt {
                 pin,
                 txn,
@@ -702,9 +596,7 @@ impl IndexBackend for RuntimeIndexes {
                         _ => nabedra_rt::time::sleep(Duration::from_millis(10)).await,
                     }
                 }
-            })
-            .await
-            .map_err(|_| unknown())?
+            }).await.map_err(|_| unknown())?
         })
     }
     fn close_source(
@@ -778,21 +670,14 @@ impl IndexBackend for RuntimeIndexes {
                 let released = catalog
                     .release_lifecycle(authority, guard, settled.clone())
                     .await?;
-                if !matches!(
-                    released.reply,
-                    ParticipantReply::Lifecycle(LifecycleReply::Released)
-                ) {
+                if !matches!(released.reply, ParticipantReply::Lifecycle(LifecycleReply::Released)) {
                     return Err(unknown());
                 }
             }
             if let Some(binding) = pending {
                 let cancelled = catalog
-                    .cancel_pending_lifecycle(authority, binding, settled.clone())
-                    .await?;
-                if !matches!(
-                    cancelled.reply,
-                    ParticipantReply::Lifecycle(LifecycleReply::Released)
-                ) {
+                    .cancel_pending_lifecycle(authority, binding, settled.clone()).await?;
+                if !matches!(cancelled.reply, ParticipantReply::Lifecycle(LifecycleReply::Released)) {
                     return Err(unknown());
                 }
             }
@@ -805,11 +690,7 @@ impl IndexBackend for RuntimeIndexes {
     }
 }
 
-fn metadata_digest(
-    job: Uuid,
-    digest: Digest,
-    owner: MaintenanceOwnerRef,
-) -> Result<Digest, ProtocolError> {
+fn metadata_digest(job: Uuid, digest: Digest, owner: MaintenanceOwnerRef) -> Result<Digest, ProtocolError> {
     serialized_digest(&(b"index-metadata/v1", job, digest, owner))
 }
 
@@ -820,10 +701,8 @@ fn check_ready_closure(
     manifest: ManifestRef,
 ) -> Result<(), ProtocolError> {
     let closure = proof.archive_evidence();
-    if closure.statement.kind != IndexClosedKind::Ready
-        || closure.txn != txn
-        || closure.manifest != manifest
-        || closure.commit_ts != commit_ts
+    if closure.statement.kind != IndexClosedKind::Ready || closure.txn != txn
+        || closure.manifest != manifest || closure.commit_ts != commit_ts
     {
         return Err(unknown());
     }

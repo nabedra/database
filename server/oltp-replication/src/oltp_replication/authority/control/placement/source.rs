@@ -285,21 +285,14 @@ fn message(
 mod tests {
     use super::*;
     use crate::{
-        oltp::pool::{
-            PoolIdentity,
-            mount::{PoolMountExpectation, PoolMountProfile},
-        },
+        oltp::pool::{PoolIdentity, mount::{PoolMountExpectation, PoolMountProfile}},
         oltp_deployment::controller::{GrowthIntent, MountedGrowthStamp},
         oltp_replication::authority::control::DataWorkerIntent,
     };
 
-    fn registered(
-        worker: u128,
-        pool: u128,
-        cluster: Uuid,
-        run: Uuid,
-        zone: &str,
-    ) -> (DataWorkerRegistration, GrowthRecord) {
+    fn registered(worker: u128, pool: u128, cluster: Uuid, run: Uuid, zone: &str)
+        -> (DataWorkerRegistration, GrowthRecord)
+    {
         let enrollment = WorkerEnrollment {
             worker_id: Uuid::from_u128(worker),
             incarnation: Uuid::from_u128(worker + 100),
@@ -319,11 +312,8 @@ mod tests {
             mount: PoolMountExpectation {
                 profile: PoolMountProfile::default(),
                 identity: PoolIdentity {
-                    engine: "oltp".into(),
-                    pool_format_version: crate::oltp::pool::POOL_FORMAT_VERSION,
-                    cluster_id: cluster,
-                    worker_id: worker.worker_id,
-                    pool_id,
+                    engine: "oltp".into(), pool_format_version: crate::oltp::pool::POOL_FORMAT_VERSION,
+                    cluster_id: cluster, worker_id: worker.worker_id, pool_id,
                 },
                 worker,
                 generation: 1,
@@ -336,74 +326,36 @@ mod tests {
             eks_replacement_key: None,
         };
         let mount = MountedGrowthStamp {
-            worker,
-            pool_id,
-            pool_generation: 1,
-            provider_volume_id: volume.clone(),
-            total_bytes: 100,
+            worker, pool_id, pool_generation: 1, provider_volume_id: volume.clone(), total_bytes: 100,
         };
         let growth = GrowthRecord {
             intent: GrowthIntent {
-                policy_id: Uuid::from_u128(32),
-                claim_id,
-                action: Action::AddWorker {
-                    zone: zone.into(),
-                    bytes: 100,
-                },
-                worker,
-                pool_id,
-                pool_generation: 1,
-                quoted_monthly_cost: 1,
-                monthly_spend_ceiling: 100,
-                max_attempts: 2,
-                cooldown_seconds: 1,
+                policy_id: Uuid::from_u128(32), claim_id,
+                action: Action::AddWorker { zone: zone.into(), bytes: 100 },
+                worker, pool_id, pool_generation: 1, quoted_monthly_cost: 1,
+                monthly_spend_ceiling: 100, max_attempts: 2, cooldown_seconds: 1,
             },
-            phase: GrowthPhase::Complete,
-            attempts: 1,
-            last_attempt: Some(1),
-            provider_resource: Some(volume),
-            mounted_total_bytes: Some(100),
-            prior_total_bytes: None,
+            phase: GrowthPhase::Complete, attempts: 1, last_attempt: Some(1),
+            provider_resource: Some(volume), mounted_total_bytes: Some(100), prior_total_bytes: None,
         };
-        (
-            DataWorkerRegistration {
-                intent,
-                mount,
-                replacement: None,
-            },
-            growth,
-        )
+        (DataWorkerRegistration { intent, mount, replacement: None }, growth)
     }
 
     #[test]
     fn o16_o26_o27_remote_source_requires_exact_target_and_three_zones() {
         let cluster_id = Uuid::from_u128(30);
-        let authority = Authority {
-            run_id: Uuid::from_u128(31),
-            owner_term: 2,
-        };
+        let authority = Authority { run_id: Uuid::from_u128(31), owner_term: 2 };
         let (mut source, source_claim) = registered(3, 13, cluster_id, authority.run_id, "zone-c");
-        let (mut target, mut target_claim) =
-            registered(4, 14, cluster_id, authority.run_id, "zone-c");
-        let owner = registered(1, 11, cluster_id, authority.run_id, "zone-a")
-            .0
-            .intent
-            .worker();
+        let (mut target, mut target_claim) = registered(4, 14, cluster_id, authority.run_id, "zone-c");
+        let owner = registered(1, 11, cluster_id, authority.run_id, "zone-a").0.intent.worker();
         let member = |node, worker, pool| ReplicaMember {
-            node_id: node,
-            worker_id: Uuid::from_u128(worker),
-            pool_id: Uuid::from_u128(pool),
+            node_id: node, worker_id: Uuid::from_u128(worker), pool_id: Uuid::from_u128(pool),
         };
         let old = [member(1, 1, 11), member(2, 2, 12), member(3, 3, 13)];
         let mut request = ReplicaMoveRequest {
             group: GroupIdentity {
-                cluster_id,
-                database: Text::try_from("move").unwrap(),
-                group_id: Uuid::from_u128(33),
-                kind: GroupKind::Data {
-                    table_id: Uuid::from_u128(34),
-                    shard_id: Uuid::from_u128(35),
-                },
+                cluster_id, database: Text::try_from("move").unwrap(), group_id: Uuid::from_u128(33),
+                kind: GroupKind::Data { table_id: Uuid::from_u128(34), shard_id: Uuid::from_u128(35) },
                 group_format_version: GROUP_FORMAT_VERSION,
             },
             expected_generation: Uuid::from_u128(36),
@@ -413,46 +365,26 @@ mod tests {
             pool_generation: target.mount.pool_generation,
         };
         let policy = GrowthPolicy {
-            policy_id: Uuid::from_u128(32),
-            volume_cost_per_gib: 1,
-            worker_cost: 1,
-            initial_monthly_spend: 0,
-            monthly_spend_ceiling: 100,
-            max_attempts: 2,
-            cooldown_seconds: 1,
-            max_volume_bytes: 1000,
+            policy_id: Uuid::from_u128(32), volume_cost_per_gib: 1, worker_cost: 1,
+            initial_monthly_spend: 0, monthly_spend_ceiling: 100, max_attempts: 2,
+            cooldown_seconds: 1, max_volume_bytes: 1000,
             zones: ["zone-a", "zone-b", "zone-c"].map(String::from).to_vec(),
-            initial_replica_zones: [
-                (owner.worker_id, "zone-a".into()),
-                (old[1].worker_id, "zone-b".into()),
-            ]
-            .into_iter()
-            .collect(),
+            initial_replica_zones: [(owner.worker_id, "zone-a".into()), (old[1].worker_id, "zone-b".into())]
+                .into_iter().collect(),
             automatic: None,
         };
-        let bind = |request: &ReplicaMoveRequest,
-                    source: &DataWorkerRegistration,
-                    target: &DataWorkerRegistration,
-                    claim: &GrowthRecord| {
+        let bind = |request: &ReplicaMoveRequest, source: &DataWorkerRegistration,
+                    target: &DataWorkerRegistration, claim: &GrowthRecord| {
             let next = [old[0].clone(), old[1].clone(), request.target.clone()];
-            source_binding(
-                request,
-                owner,
-                authority,
-                (&old, &next),
-                (&policy, claim),
-                None,
-                |worker| {
-                    Ok(if worker == source.intent.worker().worker_id {
-                        Some((source.clone(), source_claim.clone()))
-                    } else if worker == target.intent.worker().worker_id {
-                        Some((target.clone(), claim.clone()))
-                    } else {
-                        None
-                    })
-                },
-            )
-            .unwrap()
+            source_binding(request, owner, authority, (&old, &next), (&policy, claim), None, |worker| {
+                Ok(if worker == source.intent.worker().worker_id {
+                    Some((source.clone(), source_claim.clone()))
+                } else if worker == target.intent.worker().worker_id {
+                    Some((target.clone(), claim.clone()))
+                } else {
+                    None
+                })
+            }).unwrap()
         };
         let (bound, _) = bind(&request, &source, &target, &target_claim).unwrap();
         assert_eq!(bound.worker, source.intent.worker());
@@ -461,15 +393,9 @@ mod tests {
         request.pool_generation += 1;
         assert!(bind(&request, &source, &target, &target_claim).is_none());
         request.pool_generation -= 1;
-        target_claim.intent.action = Action::AddWorker {
-            zone: "zone-b".into(),
-            bytes: 100,
-        };
+        target_claim.intent.action = Action::AddWorker { zone: "zone-b".into(), bytes: 100 };
         assert!(bind(&request, &source, &target, &target_claim).is_none());
-        target_claim.intent.action = Action::AddWorker {
-            zone: "zone-c".into(),
-            bytes: 100,
-        };
+        target_claim.intent.action = Action::AddWorker { zone: "zone-c".into(), bytes: 100 };
         target.intent.run_id = Uuid::from_u128(37);
         assert!(bind(&request, &source, &target, &target_claim).is_none());
         source.intent.run_id = Uuid::from_u128(38);

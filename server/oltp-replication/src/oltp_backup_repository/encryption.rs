@@ -48,7 +48,9 @@ pub struct ArchiveKeys {
 
 impl ArchiveKeys {
     #[doc(hidden)]
-    pub fn load(config: Option<&ArchiveEncryptionConfig>) -> Result<Arc<Self>, ProtocolError> {
+    pub fn load(
+        config: Option<&ArchiveEncryptionConfig>,
+    ) -> Result<Arc<Self>, ProtocolError> {
         let mut read = BTreeMap::new();
         let write = match config {
             None => WriteMode::Plaintext,

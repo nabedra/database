@@ -52,17 +52,10 @@ impl StatusHandle {
                 {
                     return Err(invalid());
                 }
-                if let Some(home) =
-                    read::<LocatedTimestampManifest>(view, &home_key(reservation.request_id))?
-                {
+                if let Some(home) = read::<LocatedTimestampManifest>(view, &home_key(reservation.request_id))? {
                     let binding = &home.locator.binding;
                     let stored = projection::verify_in_read(
-                        view,
-                        &status_group,
-                        &identity,
-                        &home,
-                        authority,
-                        Some(barrier.applied),
+                        view, &status_group, &identity, &home, authority, Some(barrier.applied),
                     )?;
                     let safe = binding.reservation == reservation
                         && binding.pin_identity == pin.identity

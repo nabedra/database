@@ -16,16 +16,16 @@ use crate::{
         queue_access::AuthorityReader,
     },
 };
-use futures_util::{StreamExt, TryStreamExt};
 use nabedra_oltp_types::queue::QueueScope;
+use futures_util::{StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 use uuid::Uuid;
-pub(crate) mod damage_replacement;
-pub(crate) mod placement;
-mod restart;
 #[doc(hidden)]
 pub mod split;
+pub(crate) mod placement;
+pub(crate) mod damage_replacement;
+mod restart;
 
 const HEADER: usize = 4096;
 const PAYLOAD: usize = 64 << 10;
@@ -274,28 +274,14 @@ impl DataGroupFactory {
         group: &GroupIdentity,
         initialize: bool,
     ) -> Result<(), ProtocolError> {
-        self.host_at(group, &self.local, &self.voters, initialize)
-            .await
+        self.host_at(group, &self.local, &self.voters, initialize).await
     }
 
-    async fn host_at(
-        &self,
-        group: &GroupIdentity,
-        local: &ReplicaMember,
-        voters: &[ReplicaMember],
-        initialize: bool,
-    ) -> Result<(), ProtocolError> {
+    async fn host_at(&self, group: &GroupIdentity, local: &ReplicaMember, voters: &[ReplicaMember], initialize: bool) -> Result<(), ProtocolError> {
         let _start = self.starts.lock().await;
         let running = start_data_group(
-            &self.manager,
-            &self.config,
-            &self.pool,
-            group,
-            local,
-            voters,
-            initialize,
-        )
-        .await?;
+            &self.manager, &self.config, &self.pool, group, local, voters, initialize,
+        ).await?;
         self.wire_participant(group, local.node_id, running)
     }
     #[doc(hidden)]
@@ -346,12 +332,7 @@ impl DataGroupFactory {
         }
         Ok(())
     }
-    async fn activate(
-        &self,
-        spec: &DataGroupSpec,
-        local: &ReplicaMember,
-        voters: &[ReplicaMember],
-    ) -> Result<Membership, ProtocolError> {
+    async fn activate(&self, spec: &DataGroupSpec, local: &ReplicaMember, voters: &[ReplicaMember]) -> Result<Membership, ProtocolError> {
         let running = self.manager.hosted_data(&spec.group, local.node_id)?;
         // Only the leader can produce this observation after real ReadIndex.
         let started = nabedra_rt::time::now();
@@ -419,26 +400,13 @@ async fn start_data_group(
     } else {
         pool.retained_group(group.clone()).await?
     };
-    let members: BTreeMap<_, _> = voters
-        .iter()
-        .map(|member| (member.node_id, member.clone()))
-        .collect();
-    let running = manager
-        .start_data(store, local.clone(), members.clone(), config.clone())
-        .await?;
+    let members: BTreeMap<_, _> = voters.iter().map(|member| (member.node_id, member.clone())).collect();
+    let running = manager.start_data(store, local.clone(), members.clone(), config.clone()).await?;
     if initialize
         && voters.first() == Some(local)
-        && !running
-            .raft
-            .is_initialized()
-            .await
-            .map_err(|_| unavailable())?
+        && !running.raft.is_initialized().await.map_err(|_| unavailable())?
         && running.raft.initialize(members).await.is_err()
-        && !running
-            .raft
-            .is_initialized()
-            .await
-            .map_err(|_| unavailable())?
+        && !running.raft.is_initialized().await.map_err(|_| unavailable())?
     {
         return Err(unavailable());
     }
@@ -514,21 +482,14 @@ impl Endpoint for DataGroupFactory {
                     .await?;
                 let voters = self.initial_voters().await?;
                 self.validate(&request, &voters)?;
-                let local = voters
-                    .iter()
-                    .find(|member| {
-                        member.worker_id == self.local.worker_id
-                            && member.pool_id == self.local.pool_id
-                            && member.node_id == header.to_node
-                    })
-                    .ok_or_else(invalid)?;
+                let local = voters.iter().find(|member| member.worker_id == self.local.worker_id
+                    && member.pool_id == self.local.pool_id && member.node_id == header.to_node).ok_or_else(invalid)?;
                 if request.spec.authority != current {
                     return Err(unauthorized());
                 }
                 let output = match header.method {
                     Method::Host => {
-                        self.host_at(&request.spec.group, local, &voters, true)
-                            .await?;
+                        self.host_at(&request.spec.group, local, &voters, true).await?;
                         self.manager.resources().encode_in(
                             ByteClass::Progress,
                             &(&request.spec, local),
@@ -603,11 +564,7 @@ impl DataGroupClient {
         }))
     }
     #[doc(hidden)]
-    pub async fn initial_voters(
-        &self,
-        control: &ControlHandle,
-        rpc: &ControlClient,
-    ) -> Result<Page<ReplicaMember>, ProtocolError> {
+    pub async fn initial_voters(&self, control: &ControlHandle, rpc: &ControlClient) -> Result<Page<ReplicaMember>, ProtocolError> {
         initial_voters(control, rpc, &self.voters).await
     }
 
@@ -694,9 +651,7 @@ impl DataGroupClient {
         voters: &Page<ReplicaMember>,
     ) -> Result<(), ProtocolError> {
         for member in voters.iter() {
-            if !ready
-                .iter()
-                .any(|worker| worker.worker_id == member.worker_id)
+            if !ready.iter().any(|worker| worker.worker_id == member.worker_id)
                 || control.pool_drain_blocks_placement(member.pool_id).await?
             {
                 tracing::debug!(target: "nabedra_database_server::oltp_replication::manager::data_factory", group_id = %spec.group.group_id, node = member.node_id, "initial Data voter or pool is ineligible");
@@ -709,12 +664,7 @@ impl DataGroupClient {
             async move {
                 let started = nabedra_rt::time::now();
                 let verified = self
-                    .call::<(DataGroupSpec, ReplicaMember)>(
-                        &member,
-                        Method::Host,
-                        spec.clone(),
-                        voters,
-                    )
+                    .call::<(DataGroupSpec, ReplicaMember)>(&member, Method::Host, spec.clone(), voters)
                     .await
                     .and_then(|((observed, hosted), _)| {
                         if observed == spec && hosted == member {

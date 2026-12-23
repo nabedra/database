@@ -135,4 +135,5 @@ mod retry_tests {
         // Denials, absence and other definite answers are not retried.
         assert_eq!(burst(100, false).await, (Err(()), 1));
     }
+
 }
