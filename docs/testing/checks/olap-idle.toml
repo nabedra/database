@@ -7,7 +7,7 @@ tiers = ["T1"]
 # Three machines and no work: what they ask the bucket in ten minutes, counted on the network.
 command = ["bash", "-euc", '''
 target=${CARGO_TARGET_DIR:-server/target}
-cargo build --locked --release --manifest-path server/Cargo.toml --bin nabedra-db
+cargo build --locked --release --manifest-path server/Cargo.toml --features test-hooks --bin nabedra-db
 python3 scripts/testing/olap_machines.py --binary "$target/release/nabedra-db" --machines 3 --steps grow,idle
 ''']
 cwd = "."

@@ -7,7 +7,7 @@ tiers = ["T3"]
 # Two of five machines crash within seconds of each other, 60 times, and no read fails.
 command = ["bash", "-euc", '''
 target=${CARGO_TARGET_DIR:-server/target}
-cargo build --locked --release --manifest-path server/Cargo.toml --bin nabedra-db
+cargo build --locked --release --manifest-path server/Cargo.toml --features test-hooks --bin nabedra-db
 python3 scripts/testing/olap_machines.py --binary "$target/release/nabedra-db" --steps grow,crashes --crashes 60
 ''']
 cwd = "."
