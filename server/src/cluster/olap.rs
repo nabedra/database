@@ -138,6 +138,7 @@ pub(crate) async fn sweep_page<B: ObjectStore>(
     cursor: &mut MaintenanceCursor,
 ) -> std::result::Result<Option<u64>, StorageError> {
     let ns = storage.load_table_namespace().await?;
+    storage.check_clock()?;
     if ns.is_frozen() || ns.fence() != fence || ns.owner_cluster() != owner {
         return Err(StorageError::Conflict);
     }

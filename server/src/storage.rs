@@ -50,10 +50,17 @@ use std::{future::Future, pin::Pin};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use uuid::Uuid;
 
+mod clock;
 mod common;
+pub(crate) use clock::CLOCK_MARGIN_MS;
+pub use clock::Clock;
+#[cfg(feature = "s3")]
+pub(crate) use clock::Sent;
+#[cfg(feature = "olap")]
+pub(crate) use clock::apart;
 use common::safe_path;
 pub use common::{Namespace, StorageError};
-pub(crate) use common::{is_pin_ended, pin_ended};
+pub(crate) use common::{clock_wrong, is_final, pin_ended};
 
 /// A jittered pause before CAS round `retry + 1` of a mutation (OLAP-9):
 /// uniform in `[0, min(200 ms, 25 ms * 2^(retry - 1))]`.
@@ -391,6 +398,10 @@ impl From<StorageError> for ObjectAccessError {
 /// Keys are already namespace-qualified by Storage; there is no per-call bucket.
 /// Storage additionally enforces immutable snapshots and namespace validation.
 pub trait ObjectStore: Send + Sync {
+    /// What the answers of the store say about the clock of this machine.
+    fn clock(&self) -> Option<&Clock> {
+        None
+    }
     fn get(&self, key: &str) -> impl Future<Output = Result<Download, StorageError>> + Send;
     /// The same with only these bytes of the object. One that can't ask for them reads those before
     /// and drops them.

@@ -18,6 +18,15 @@ pub enum RuntimeStore {
 // RuntimeStore do not carry that state through every nested storage await,
 // including when the selected backend is HTTP.
 impl ObjectStore for RuntimeStore {
+    fn clock(&self) -> Option<&super::Clock> {
+        match self {
+            Self::Http(s) => s.clock(),
+            #[cfg(test)]
+            Self::Fixture { backend, .. } => backend.clock(),
+            #[cfg(feature = "s3")]
+            Self::S3(s) => s.clock(),
+        }
+    }
     async fn get(&self, key: &str) -> Result<Download, StorageError> {
         match self {
             Self::Http(s) => s.get(key).await,

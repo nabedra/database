@@ -25,7 +25,7 @@ use crate::{
         queue_runtime::{members, scheduler},
     },
     protocol::ErrorCode,
-    storage::{CatalogFence, FenceTransition, ObjectStore, Storage, StorageError},
+    storage::{CLOCK_MARGIN_MS, CatalogFence, FenceTransition, ObjectStore, Storage, StorageError},
     worker_pool::WorkerPool,
 };
 use nabedra_rt::{ids, time};
@@ -44,8 +44,6 @@ use uuid::Uuid;
 
 /// News says when something changed. This is for the case that no news arrived.
 pub(crate) const LOOK_ANYWAY: Duration = Duration::from_secs(600);
-/// Two clocks, each up to two seconds from the right time.
-const CLOCKS: Duration = Duration::from_secs(4);
 
 pub(crate) fn sample() -> std::result::Result<OwnershipSample, StorageError> {
     OwnershipSample::from_system_time(time::now(), time::wall_now())
@@ -242,16 +240,34 @@ impl<B: ObjectStore + 'static, O: Others> Lead<B, O> {
         self.clean_up.owe();
         self.stirred.notify_one();
     }
+    /// With a wrong clock it leaves the files, and does not keep others from leading.
+    fn has_to_clean(&self) -> bool {
+        self.clean_up.is_owed() && self.storage.check_clock().is_ok()
+    }
+    /// Whether this machine runs the accepted requests with a wrong clock, and another one could.
+    /// It would not pin what they read.
+    fn hands_over(&self, root: &Control) -> bool {
+        self.machine.is_some()
+            && root.scheduler.coordinator_node == self.machine
+            && self.storage.check_clock().is_err()
+            && (root.nodes.iter()).any(|n| self.could_run(n) && self.machine != Some(n.node_id))
+    }
+    fn could_run(&self, node: &Node) -> bool {
+        node.state == NodeState::Ready
+            && node.registration == Registration::Verified
+            && !self.others.looks_dead(node.node_id)
+    }
     /// Whether this process has a reason of its own to lead. What it does not know is told to it by
     /// a request or by SWIM.
     pub(crate) fn has_reason(&self) -> bool {
         self.cold_start.load(Ordering::Acquire)
             || !self.in_order.load(Ordering::Acquire)
             || self.busy.load(Ordering::Acquire)
-            || self.clean_up.is_owed()
+            || self.has_to_clean()
             || self.seen().is_none_or(|root| {
                 root.nodes.iter().any(|n| n.state == NodeState::Starting)
                     || self.doubted(&root).next().is_some()
+                    || self.hands_over(&root)
             })
     }
     #[cfg(all(test, feature = "sim"))]
@@ -307,7 +323,7 @@ impl<B: ObjectStore + 'static, O: Others> Lead<B, O> {
             Ordering::Release,
         );
         if let Some(cleaned) = root.controller.cleaned_ms {
-            let sure = cleaned.saturating_sub(CLOCKS.as_millis() as u64);
+            let sure = cleaned.saturating_sub(CLOCK_MARGIN_MS);
             self.clean_up.settle(sure);
         }
         let observation = {
@@ -381,6 +397,9 @@ impl<B: ObjectStore + 'static, O: Others> Lead<B, O> {
         }
         let pause = if self.has_reason() {
             let _ = self.ownership_lease().await;
+            if self.seen().is_some_and(|root| self.hands_over(&root)) {
+                self.in_order.store(false, Ordering::Release);
+            }
             self.next_lease_look(renewal)
         } else if self.rest().await.unwrap_or(true) {
             Duration::from_secs(1)
@@ -562,6 +581,7 @@ impl<B: ObjectStore + 'static, O: Others> Lead<B, O> {
         let previous = control.root().scheduler.coordinator_node;
         // A cold run starts vacant even while the previous Ready record remains. An already
         // unassigned term can only be filled by exact, current-run evidence.
+        let hands_over = self.hands_over(control.root());
         let coordinator = if cold || previous.is_none() {
             None
         } else {
@@ -572,10 +592,13 @@ impl<B: ObjectStore + 'static, O: Others> Lead<B, O> {
                 .filter(|node| {
                     node.state == NodeState::Ready && node.registration == Registration::Verified
                 })
+                .filter(|node| !hands_over || previous != Some(node.node_id))
                 .min_by_key(|node| {
                     // Two machines may have crashed together, and one is still to be found out.
                     let silent = self.others.looks_dead(node.node_id);
-                    (Some(node.node_id) != previous, silent, node.node_id)
+                    // Not always to the same one: its clock may be wrong too.
+                    let any = if hands_over { ids::random_u64() } else { 0 };
+                    (Some(node.node_id) != previous, silent, any, node.node_id)
                 })
                 .map(|node| node.node_id)
         };
@@ -816,7 +839,7 @@ impl<B: ObjectStore + 'static, O: Others> Lead<B, O> {
 
     /// One page of clean-up, if this process leads and something is to be cleaned up.
     pub(crate) async fn clean_page(&self, lane: usize, cursor: &mut MaintenanceCursor) {
-        if !self.clean_up.is_owed() || !self.in_order.load(Ordering::Acquire) {
+        if !self.has_to_clean() || !self.in_order.load(Ordering::Acquire) {
             return;
         }
         let _work = self.work.read().await;

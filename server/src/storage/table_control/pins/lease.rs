@@ -121,6 +121,7 @@ impl<B: ObjectStore> Storage<B> {
             let table = pin.snapshot.descriptor.id;
             held.retain(|lease| lease.table != table);
             if let Some(end) = pin.expires_at {
+                let end = end.saturating_sub(self.stop_sooner_ms());
                 held.push(Arc::new(PinLease {
                     table,
                     pin: pin.pin_id,
@@ -144,6 +145,7 @@ impl<B: ObjectStore> Storage<B> {
         }
         let looked = self.reader_pin_end(lease.table, lease.pin).await;
         if let Ok(end) = looked {
+            let end = end.saturating_sub(self.stop_sooner_ms());
             let mut held = lease.end.lock().unwrap();
             if end > held.wall {
                 *held = End::at(end);
@@ -165,7 +167,7 @@ impl<B: ObjectStore> Storage<B> {
     pub(crate) async fn any_ended(&self, pins: impl IntoIterator<Item = HeldPin>) -> bool {
         for held in pins {
             match self.reader_pin_end(held.table, held.pin).await {
-                Ok(end) if end.max(held.end) > now_ms() => {}
+                Ok(end) if end.max(held.end) > now_ms() + self.stop_sooner_ms() => {}
                 Ok(_) | Err(StorageError::PinEnded) => return true,
                 Err(_) => {}
             }
@@ -204,6 +206,7 @@ impl<B: ObjectStore> Storage<B> {
         table: Uuid,
         pin: Uuid,
     ) -> Result<u64, StorageError> {
+        self.check_clock()?;
         let until = now_ms()
             .checked_add(READER_PIN_MS)
             .ok_or(StorageError::LimitExceeded)?;
@@ -234,6 +237,7 @@ impl<B: ObjectStore> Storage<B> {
             match futures_util::future::try_join_all(extend).await {
                 Ok(ends) => {
                     let next = ends.into_iter().min().expect("there are pins");
+                    let next = next.saturating_sub(self.stop_sooner_ms());
                     *end.lock().unwrap() = End::at(next);
                 }
                 Err(StorageError::PinEnded) => return,
@@ -253,6 +257,7 @@ impl<B: ObjectStore> Storage<B> {
         let Some(first) = pins.iter().map(|pin| pin.end).min() else {
             return Ok(query.await);
         };
+        let first = first.saturating_sub(self.stop_sooner_ms());
         let end = Mutex::new(End::at(first));
         let mut extend = pin!(self.extend_all(&pins, &end));
         let mut query = pin!(query);
@@ -281,6 +286,7 @@ impl<B: ObjectStore> Storage<B> {
         let Some(first) = pins.iter().map(|pin| pin.end).min() else {
             return write.await;
         };
+        let first = first.saturating_sub(self.stop_sooner_ms());
         let end = Mutex::new(End::at(first));
         let mut write = pin!(write);
         tokio::select! {

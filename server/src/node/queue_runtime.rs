@@ -1069,6 +1069,7 @@ where
             http::operation_error(crate::protocol::ErrorCode::NotFound, "table not found")
         }
         StorageError::Conflict => http::failure(crate::protocol::ErrorCode::Conflict),
+        StorageError::ClockWrong => crate::storage::clock_wrong(),
         _ => unavailable(),
     };
     let release = |pins: Vec<ReaderPin>| async move {
@@ -3810,7 +3811,7 @@ impl Worker {
         // acceptance still has unknown outcome until settlement.
         if matches!(status, 429 | 503) {
             let mut error = http::decode_operation_error(id.request_id, status, &body)?;
-            if !(read && crate::storage::is_pin_ended(&error)) {
+            if !(read && crate::storage::is_final(&error)) {
                 if status == 503 {
                     error.outcome = crate::protocol::Outcome::Unknown;
                 }

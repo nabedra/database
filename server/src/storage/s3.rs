@@ -1,14 +1,25 @@
 //! OLAP S3 adapter. Provider setup and SDK types stay behind the `s3` feature.
 use super::{
-    Download, KeyPage, Namespace, ObjectAccessError, ObjectKey, ObjectStore, ObjectVersion,
-    Storage, StorageError, VersionCursor, VersionPage, WriteCondition,
+    Clock, Download, KeyPage, Namespace, ObjectAccessError, ObjectKey, ObjectStore, ObjectVersion,
+    Sent, Storage, StorageError, VersionCursor, VersionPage, WriteCondition,
     listing::{
         check_cursor, check_delete_version, check_list_prefix, validate_limit,
         validate_version_page,
     },
 };
 use aws_sdk_s3::error::ProvideErrorMetadata;
-use aws_sdk_s3::{Client, config::retry::RetryConfig, primitives::ByteStream};
+use aws_sdk_s3::{
+    Client,
+    config::{
+        ConfigBag, Intercept, RuntimeComponents,
+        interceptors::{
+            BeforeDeserializationInterceptorContextRef, BeforeTransmitInterceptorContextRef,
+        },
+        retry::RetryConfig,
+    },
+    primitives::ByteStream,
+};
+use aws_smithy_types::config_bag::{Storable, StoreReplace};
 use aws_types::service_config::ServiceConfigKey;
 
 #[derive(Clone)]
@@ -55,6 +66,39 @@ impl Addressing {
     fn configure(&self, builder: &mut aws_sdk_s3::config::Builder) {
         builder.set_endpoint_url(self.endpoint.clone());
         builder.set_force_path_style(Some(self.path_style));
+    }
+}
+
+/// Compares the clock of this machine with the date of each answer.
+#[derive(Debug)]
+struct Dates;
+impl Storable for Sent {
+    type Storer = StoreReplace<Self>;
+}
+type Done = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+impl Intercept for Dates {
+    fn name(&self) -> &'static str {
+        "Dates"
+    }
+    fn read_before_transmit(
+        &self,
+        _: &BeforeTransmitInterceptorContextRef<'_>,
+        _: &RuntimeComponents,
+        config: &mut ConfigBag,
+    ) -> Done {
+        config.interceptor_state().store_put(Clock::sent());
+        Ok(())
+    }
+    fn read_before_deserialization(
+        &self,
+        context: &BeforeDeserializationInterceptorContextRef<'_>,
+        _: &RuntimeComponents,
+        config: &mut ConfigBag,
+    ) -> Done {
+        if let Some(sent) = config.load::<Sent>() {
+            Clock::of_process().answered(*sent, context.response().headers().get("date"));
+        }
+        Ok(())
     }
 }
 
@@ -106,7 +150,8 @@ async fn client(region: Option<&str>) -> Result<(Client, Addressing), StorageErr
                 .operation_timeout(std::time::Duration::from_secs(30))
                 .build(),
         )
-        .retry_config(RetryConfig::disabled());
+        .retry_config(RetryConfig::disabled())
+        .interceptor(Dates);
     let addressing = Addressing::process(|| async { Addressing::load(&config) }).await?;
     addressing.configure(&mut builder);
     Ok((Client::from_conf(builder.build()), addressing))
@@ -192,7 +237,8 @@ impl S3Store {
                     .operation_timeout(std::time::Duration::from_secs(30))
                     .build(),
             )
-            .retry_config(RetryConfig::disabled());
+            .retry_config(RetryConfig::disabled())
+            .interceptor(Dates);
         addressing.configure(&mut builder);
         let writes = Client::from_conf(builder.build());
         Ok(Self {
@@ -288,6 +334,9 @@ fn access_error(status: Option<u16>, code: Option<&str>) -> ObjectAccessError {
     }
 }
 impl ObjectStore for S3Store {
+    fn clock(&self) -> Option<&Clock> {
+        Some(Clock::of_process())
+    }
     async fn get(&self, key: &str) -> Result<Download, StorageError> {
         self.get_with_access_error(key, None)
             .await

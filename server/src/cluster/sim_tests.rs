@@ -38,8 +38,8 @@ use crate::{
     },
     protocol::{ErrorCode, Key, KeyType, Operation, parse_request},
     storage::{
-        CatalogFence, Decision, Download, EXTEND_BELOW_MS, HeldPin, HistoryBudget, IndexedShard,
-        KeyRange, Namespace, ObjectHash, ObjectKey, ObjectStore, PartitionFile,
+        CatalogFence, Clock, Decision, Download, EXTEND_BELOW_MS, HeldPin, HistoryBudget,
+        IndexedShard, KeyRange, Namespace, ObjectHash, ObjectKey, ObjectStore, PartitionFile,
         PreparedTablePublication, PublicationOutcome, ReaderPin, Storage, StorageError,
         TableHeadState, TableSnapshot, WriteCondition,
         sim::{Fault, SimObjectStore},
@@ -130,8 +130,18 @@ struct Bucket {
     requests: Requests,
     /// The harness itself looks at once and is not counted.
     slow: bool,
+    /// What its answers say about the clock of the machine.
+    clock: Arc<Clock>,
+    /// The right time at one moment.
+    time: (tokio::time::Instant, std::time::SystemTime),
 }
 impl Bucket {
+    /// The date of an answer, in whole seconds.
+    fn date(&self) -> std::time::SystemTime {
+        let now = self.time.1 + time::elapsed(self.time.0);
+        let since = now.duration_since(std::time::UNIX_EPOCH).unwrap();
+        std::time::UNIX_EPOCH + secs(since.as_secs())
+    }
     async fn way(&self) {
         if self.slow {
             time::sleep(ms(2 + ids::random_u64() % 25)).await;
@@ -143,13 +153,21 @@ impl Bucket {
     }
     async fn ask<T>(&self, what: &str, request: impl Future<Output = T>) -> T {
         self.count(what);
+        let sent = Clock::sent();
         self.way().await;
         let answer = request.await;
+        let date = self.date();
         self.way().await;
+        if self.slow {
+            self.clock.compare(sent, date);
+        }
         answer
     }
 }
 impl ObjectStore for Bucket {
+    fn clock(&self) -> Option<&Clock> {
+        Some(&self.clock)
+    }
     async fn get(&self, key: &str) -> std::result::Result<Download, StorageError> {
         self.ask(key, self.store.get(key)).await
     }
@@ -237,6 +255,7 @@ struct Truth {
 struct Cluster {
     world: Arc<World>,
     began: tokio::time::Instant,
+    time: (tokio::time::Instant, std::time::SystemTime),
     build: Build,
     count: usize,
     store: SimObjectStore,
@@ -264,6 +283,8 @@ impl Cluster {
             store: self.store.clone(),
             requests: Arc::default(),
             slow: false,
+            clock: Arc::new(Clock::quiet()),
+            time: self.time,
         };
         Storage::new(bucket, Namespace::new(NAMESPACE).unwrap())
     }
@@ -543,6 +564,8 @@ impl Machine {
             store: cluster.store.clone(),
             requests: requests.clone(),
             slow: true,
+            clock: Arc::new(Clock::quiet()),
+            time: cluster.time,
         };
         let storage = Arc::new(Storage::new(bucket, Namespace::new(NAMESPACE).unwrap()));
         let view = Arc::new(View {
@@ -1815,7 +1838,7 @@ struct Report {
 /// Machines fail for a while. Everything is whole again at the end.
 async fn trouble(cluster: &Arc<Cluster>, random: &mut SplitMix64) {
     let count = cluster.count;
-    match random.next_u64() % 4 {
+    match random.next_u64() % 5 {
         0 => {
             cluster.split(between(random, 2, 3));
             time::sleep(ms(between(random, 1_000, 120_000))).await;
@@ -1834,6 +1857,19 @@ async fn trouble(cluster: &Arc<Cluster>, random: &mut SplitMix64) {
             for n in &frozen {
                 cluster.thaw(*n);
             }
+        }
+        3 => {
+            // Somebody sets the clock of a machine wrong, and later right again.
+            let n = node(between(random, 0, count as u64 - 1) as usize);
+            let by = ms(between(random, 5_000, 60_000));
+            let ahead = random.next_u64() % 2 == 0;
+            let set = |ahead| match ahead {
+                true => cluster.world.jump_wall_forward(n, by),
+                false => cluster.world.jump_wall_backward(n, by),
+            };
+            set(ahead);
+            time::sleep(ms(between(random, 1_000, 300_000))).await;
+            set(!ahead);
         }
         2 => {
             // A short freeze and a split, one inside the other.
@@ -1872,6 +1908,7 @@ async fn history(world: Arc<World>, seed: u64, build: Build) -> Report {
     let cluster = Arc::new(Cluster {
         world: world.clone(),
         began: time::now(),
+        time: (time::now(), time::wall_now()),
         build,
         count,
         store: store.clone(),

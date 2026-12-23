@@ -488,6 +488,7 @@ fn storage_error(err: StorageError) -> ProtocolError {
     match err {
         StorageError::LimitExceeded => error(ErrorCode::LimitExceeded),
         StorageError::PinEnded => crate::storage::pin_ended(),
+        StorageError::ClockWrong => crate::storage::clock_wrong(),
         _ => unavailable(),
     }
 }

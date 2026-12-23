@@ -117,7 +117,10 @@ async fn machines(State(host): State<Arc<Host>>, Extension(peer): Extension<Peer
             };
             (machine.id.to_string(), Value::from(state))
         });
-        Value::Object(states.collect())
+        json!({
+            "states": Value::Object(states.collect()),
+            "clock_ahead_ms": host.directory.storage.clock_wrong_by_ms(),
+        })
     };
     reply(listed(&peer).map(|()| list()))
 }

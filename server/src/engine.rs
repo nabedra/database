@@ -535,6 +535,7 @@ fn storage_failure(error: StorageError) -> ProtocolError {
         }
         StorageError::NotFound => not_found(),
         StorageError::PinEnded => crate::storage::pin_ended(),
+        StorageError::ClockWrong => crate::storage::clock_wrong(),
         _ => failure(
             ErrorCode::StorageUnavailable,
             "table storage is unavailable",

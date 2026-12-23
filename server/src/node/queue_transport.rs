@@ -20,7 +20,8 @@ use uuid::Uuid;
 pub(super) const PATH: &str = "/internal/v1/queue";
 pub(super) const MAX_BYTES: usize = 128 * 1024 * 1024;
 const CLAIM_TTL_MS: u64 = 30_000;
-const MAX_CLOCK_SKEW_MS: u64 = 2_000;
+/// One clock too early and one too late, each by what a clock may be wrong.
+const MAX_CLOCK_SKEW_MS: u64 = crate::storage::CLOCK_MARGIN_MS;
 /// Signed queue and stream message format. Version 2 (fx-sched, 2026-11-27)
 /// binds join copy resets to their control-root base, drops the unfenced
 /// `join` command and pages snapshots by bytes. Version 3 joins several
@@ -243,7 +244,7 @@ pub(super) fn preauthenticate_stream(
 }
 
 /// Live nonces one receiver remembers for at most the 30 s TTL plus
-/// both 2 s skew allowances on its wall clock. At the cap the receiver
+/// both 4 s skew allowances on its wall clock. At the cap the receiver
 /// answers `overloaded`. 65,536 nonces bound the cache to about 5 MiB and
 /// support about 1,900 signed queue and stream messages per second per
 /// receiver at the longest replay window (SCHED-8).
@@ -325,11 +326,11 @@ mod replay_cache_tests {
             br#"{"command":"submit"}"#.as_slice(),
             br#"{"command":"stream_request"}"#,
         ] {
-            for skew_ms in [-2_000, -5, 5, 2_000, 2_001] {
+            for skew_ms in [-4_000, -5, 5, 4_000, 4_001] {
                 let expiry = (receiver_now + 30_000).checked_add_signed(skew_ms).unwrap();
                 let claim = request_claims(body, expiry);
                 let result = admit_nonce(&claim, &mut ReplayCache::new(), receiver_now);
-                if skew_ms <= 2_000 {
+                if skew_ms <= 4_000 {
                     assert!(
                         result.is_ok(),
                         "{} rejected skew {skew_ms} ms",
@@ -345,9 +346,9 @@ mod replay_cache_tests {
     #[test]
     fn u02_skew_grace_retains_used_nonce_until_its_last_acceptable_tick() {
         let receiver_now = 1_000_000;
-        // Sender is two seconds slow. A message arriving after 30 seconds
+        // Sender is four seconds slow. A message arriving after 30 seconds
         // of transit reaches its expiry plus the clock tolerance.
-        let claim = request_claims(br#"{"command":"submit"}"#, receiver_now + 28_000);
+        let claim = request_claims(br#"{"command":"submit"}"#, receiver_now + 26_000);
         let last_tick = receiver_now + 30_000;
         let mut seen = ReplayCache::new();
         admit_nonce(&claim, &mut seen, receiver_now).unwrap();

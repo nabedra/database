@@ -82,7 +82,10 @@ nabedra database machines
 nabedra database leave
 ```
 
-`machines` shows who works, starts, finishes its work or does not answer.
+`machines` shows who works, starts, finishes its work or does not answer. It also
+names a machine whose clock is more than 2 s off. Such a machine answers no
+queries and removes no files until its clock is right again, so keep the time
+synchronization of the system on.
 `leave` finishes or hands over the work of the machine and takes it off the
 list. A machine that was taken out is refused when it comes back. To take out
 one that is gone for good, run `leave --machine ID` on another one.

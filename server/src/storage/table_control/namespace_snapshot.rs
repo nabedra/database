@@ -19,7 +19,7 @@ use uuid::Uuid;
 const SNAPSHOT_FORMAT: u8 = 2;
 const SNAPSHOT_LIFETIME_MS: u64 = 15 * 60 * 1000;
 // Use the same 2-second-per-node clock skew assumption as table stream pins.
-const SWEEP_CLOCK_GRACE_MS: u64 = 4_000;
+const SWEEP_CLOCK_GRACE_MS: u64 = crate::storage::CLOCK_MARGIN_MS;
 const STAGE_GENERATION_MS: u64 = 60 * 1000;
 const MEMBERSHIP_ENTRIES_BYTES: usize = 32 * 1024;
 // A JSON name cannot contain escapes. Allow room for the name and UUID
@@ -417,7 +417,7 @@ impl<B: ObjectStore> Storage<B> {
         cursor: Option<NamespaceSweepCursor>,
         limit: usize,
     ) -> Result<Option<NamespaceSweepCursor>, StorageError> {
-        self.sweep_namespace_metadata_at(fence, cursor, limit, now_ms())
+        self.sweep_namespace_metadata_at(fence, cursor, limit, self.clean_up_now_ms())
             .await
     }
 

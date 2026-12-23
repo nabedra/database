@@ -76,23 +76,30 @@ while not os.path.exists(stop):
 # Four readers and two writers on one machine, with the settings the ORM has by itself.
 WORK = r'''
 import json, os, sys, threading, time
-from nabedra import Database, agg, col
+from nabedra import Column, Database, Model, count
 token = json.load(open('nabedra-database.auth.json'))['data_token']
 db = Database(url='http://127.0.0.1:8000', token=token, mode='olap')
+class Part(Model, table='rows', key='id'):
+    id: Column[int]
+    part: Column[int]
+    text: Column[str]
+class Ledger(Model, table='ledger', key='id'):
+    id: Column[int]
 if sys.argv[1] == 'make':
-    db.create_table('ledger', {'id': int}, key='id')
+    db.create_table(Ledger)
     sys.exit()
 if sys.argv[1] == 'read':
-    print(json.dumps([row['id'] for row in db.table('ledger').query().order_by('id').collect()]))
+    print(json.dumps([row.id for row in db.table(Ledger).order_by(Ledger.id).collect()]))
     sys.exit()
 stop, first = sys.argv[2], int(sys.argv[3])
+ledger = db.table('ledger').id
 said = threading.Lock()
-def outcome(table, values, request_id):
+def outcome(values, request_id):
     """Asks for the outcome of a write by its identity, as a client does after an UnknownOutcomeError."""
     end = time.time() + 30
     while time.time() < end:
         try:
-            receipt = db.submit('table.insert', {'table_id': table.id, 'row': values}, request_id=request_id)
+            receipt = db.submit('table.insert', {'table_id': ledger, 'row': values}, request_id=request_id)
             receipt = receipt.wait(timeout=max(end - time.time(), 0.1))
             if receipt.state == 'succeeded':
                 return 'applied', None
@@ -105,7 +112,7 @@ def outcome(table, values, request_id):
     return 'unknown', 'no outcome within 30 s'
 def work(thread):
     writes, number = thread >= 4, 0
-    table = db.table('ledger' if writes else 'rows')
+    table = db.table(Ledger if writes else Part)
     while not os.path.exists(stop):
         number += 1
         began, error, row, ends = time.time(), None, None, None
@@ -113,15 +120,15 @@ def work(thread):
             if writes:
                 row = first + thread * 100_000 + number
                 try:
-                    table.insert({'id': row})
+                    table.insert(Ledger(id=row))
                     ends = 'applied'
                 except Exception as failure:
                     if getattr(failure, 'outcome', None) == 'not_applied':
                         ends = 'refused'
                         raise
-                    ends, error = outcome(table, {'id': row}, failure.request_id)
+                    ends, error = outcome({'id': row}, failure.request_id)
             else:
-                got = table.where(col('text') > f'!{thread}-{number}').aggregate(rows=agg.count()).collect()
+                got = [vars(row) for row in table.where(Part.text > f'!{thread}-{number}').select(rows=count()).collect()]
                 error = None if got == [{'rows': 48_000}] else 'wrong answer: ' + repr(got)
         except Exception as failure:
             error = type(failure).__name__ + ': ' + str(failure)

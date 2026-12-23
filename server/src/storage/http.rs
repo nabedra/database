@@ -1,7 +1,7 @@
 //! Authenticated conditional-object HTTP transport. No redirects or PUT retries.
 
 use super::{
-    Download, KeyPage, Namespace, ObjectAccessError, ObjectKey, ObjectStore, ObjectVersion,
+    Clock, Download, KeyPage, Namespace, ObjectAccessError, ObjectKey, ObjectStore, ObjectVersion,
     StorageError, VersionCursor, VersionPage, WriteCondition,
     listing::{
         check_cursor, check_delete_version, check_list_prefix, validate_limit,
@@ -261,11 +261,21 @@ impl HttpStore {
             .body(Full::new(Bytes::from(bytes)))
             .map_err(|_| StorageError::Configuration)
     }
+    async fn send(
+        &self,
+        request: Request<Full<Bytes>>,
+    ) -> Result<hyper::Response<hyper::body::Incoming>, hyper_util::client::legacy::Error> {
+        let sent = Clock::sent();
+        let response = self.client.request(request).await?;
+        let date = response.headers().get(header::DATE);
+        Clock::of_process().answered(sent, date.and_then(|date| date.to_str().ok()));
+        Ok(response)
+    }
     async fn get_with_access_error(&self, key: &str) -> Result<Download, ObjectAccessError> {
         self.key(key)?;
         let request = self.request("GET", key, vec![])?;
         let deadline = nabedra_rt::time::now() + REQUEST_TIMEOUT;
-        let response = nabedra_rt::time::timeout_at(deadline, self.client.request(request))
+        let response = nabedra_rt::time::timeout_at(deadline, self.send(request))
             .await
             .map_err(|_| StorageError::Unavailable)?
             .map_err(|_| StorageError::Unavailable)?;
@@ -314,8 +324,7 @@ impl HttpStore {
         );
         nabedra_rt::time::timeout(REQUEST_TIMEOUT, async {
             let response = self
-                .client
-                .request(request)
+                .send(request)
                 .await
                 .map_err(|_| StorageError::Unavailable)?;
             if response.status().as_u16() != expected_status
@@ -334,7 +343,7 @@ impl HttpStore {
     }
     async fn probe_delete_batch(&self) -> Result<bool, StorageError> {
         let request = self.request_at("POST", DELETE_BATCH_CAPABILITY_PATH, Vec::new())?;
-        let response = nabedra_rt::time::timeout(REQUEST_TIMEOUT, self.client.request(request))
+        let response = nabedra_rt::time::timeout(REQUEST_TIMEOUT, self.send(request))
             .await
             .map_err(|_| StorageError::Unavailable)?
             .map_err(|_| StorageError::Unavailable)?;
@@ -386,6 +395,9 @@ enum Maintenance<'a> {
     },
 }
 impl ObjectStore for HttpStore {
+    fn clock(&self) -> Option<&Clock> {
+        Some(Clock::of_process())
+    }
     async fn get(&self, key: &str) -> Result<Download, StorageError> {
         self.get_with_access_error(key)
             .await
@@ -419,7 +431,7 @@ impl ObjectStore for HttpStore {
             name,
             HeaderValue::from_bytes(&value).map_err(|_| StorageError::Configuration)?,
         );
-        let response = nabedra_rt::time::timeout(REQUEST_TIMEOUT, self.client.request(request))
+        let response = nabedra_rt::time::timeout(REQUEST_TIMEOUT, self.send(request))
             .await
             .map_err(|_| StorageError::Ambiguous)?
             .map_err(|_| StorageError::Ambiguous)?;

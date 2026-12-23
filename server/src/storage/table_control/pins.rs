@@ -12,7 +12,7 @@ pub(super) const MAX_READER_PINS: usize = 1024;
 const CAS_ATTEMPTS: usize = 8;
 const MAX_STREAM_READERS: usize = 96;
 // The sweeper can be 2 seconds fast while a reader is 2 seconds slow.
-const STREAM_SWEEP_GRACE_MS: u64 = 4_000;
+const STREAM_SWEEP_GRACE_MS: u64 = crate::storage::CLOCK_MARGIN_MS;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -293,6 +293,7 @@ impl<B: ObjectStore> Storage<B> {
         if pin_id.is_nil() {
             return Err(StorageError::InvalidPath);
         }
+        self.check_clock()?;
         let key = ObjectKey::table_pin(table, pin_id);
         let closed = ObjectKey::table_pin_release(table, pin_id);
         let mut made: Option<ReaderPin> = None;
@@ -454,7 +455,7 @@ impl<B: ObjectStore> Storage<B> {
                     .await?;
                 if !state.terminal || !state.readers.is_empty() {
                     return self
-                        .expire_stream_pin_at(table, pin_id, crate::node::queue_runtime::now_ms())
+                        .expire_stream_pin_at(table, pin_id, self.clean_up_now_ms())
                         .await;
                 }
                 self.release_reader_pin(table, pin_id).await?;
@@ -506,7 +507,7 @@ impl<B: ObjectStore> Storage<B> {
         table: Uuid,
         limit: usize,
     ) -> Result<SweepOutcome, StorageError> {
-        self.sweep_retired_table_at(table, limit, crate::node::queue_runtime::now_ms())
+        self.sweep_retired_table_at(table, limit, self.clean_up_now_ms())
             .await
     }
 
