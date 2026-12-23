@@ -4,12 +4,11 @@ kinds = ["R", "D"]
 guarantees = ["OLAP-G11"]
 scenarios = ["R05", "U01"]
 tiers = ["T1"]
-# With 2.5 GB one task may have all the memory for work, so rows that wait for a table go to the disk.
 # Three machines answer the questions of TPC-H as DuckDB does, and one of them dies during each of 18 saves.
 command = ["bash", "-euc", '''
 target=${CARGO_TARGET_DIR:-server/target}
 cargo build --locked --release --manifest-path server/Cargo.toml --features test-hooks --bin nabedra-db
-python3 scripts/testing/olap_machines.py --binary "$target/release/nabedra-db" --machines 3 --memory 2500m --steps grow,tpch,saves
+python3 scripts/testing/olap_machines.py --binary "$target/release/nabedra-db" --machines 3 --steps grow,tpch,saves
 ''']
 cwd = "."
 timeout_s = 5400

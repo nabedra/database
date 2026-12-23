@@ -159,9 +159,11 @@ def saved(name, **options):
         part: Column[int]
         text: Column[str]
     return Saved
+Wide = saved('wide', key='id')
 def ask(name, mode, low, count, more, job):
-    rows = db.table(Part).where(Part.id >= low, Part.id < low + count)
-    return rows.select(id=Part.id + more, part=Part.part * job, text=Part.text).save(name, mode, job=f'job{job}')
+    model = Wide if name == 'saved_wide' else Part
+    rows = db.table(model).where(model.id >= low, model.id < low + count)
+    return rows.select(id=model.id + more, part=model.part * job, text=model.text).save(name, mode, job=f'job{job}')
 what, name, *rest = sys.argv[1:]
 if what == 'content':
     model = saved(name)
@@ -172,6 +174,11 @@ if what == 'content':
     print(json.dumps(sorted((row.id, row.part) for row in rows)))
 elif what == 'keyed':
     db.create_table(saved(name, key='id'))
+elif what == 'wide':
+    import random
+    table = db.create_table(Wide)
+    for low in range(0, 60_000, 1_500):
+        table.insert_many([Wide(id=n, part=n // 3_000, text=random.randbytes(1_600).hex()) for n in range(low, low + 1_500)])
 else:
     mode, *numbers = rest
     print('asks', flush=True)
@@ -295,7 +302,6 @@ class Machine:
     # What goes before the command that starts a server.
     serve = ''
     clock = None
-    memory = '3g'
 
     def __init__(self, name, binary, *, access=True, tells=()):
         self.name = PREFIX + name
@@ -303,7 +309,7 @@ class Machine:
         address = f'{Machine.subnet}.{next(Machine.made)}'
         secret = STORE_SECRET if access else 'x' * 40
         run('docker', 'run', '-d', '--init', '--name', self.name, '--network', NETWORK, '--ip', address,
-            '--memory', Machine.memory, '--cpus', '2',
+            '--memory', '3g', '--cpus', '2',
             '-v', f'{binary}:/usr/local/bin/nabedra-db:ro',
             '-v', f'{ROOT}/orm/python/src/nabedra:/opt/nabedra/nabedra:ro',
             *(('-v', f'{Machine.clock}:/opt/clock.so:ro') if Machine.clock else ()),
@@ -768,6 +774,15 @@ class Journey:
                     and found == {n: n // 3_000 for n in range(count)}, said=calm, rows=len(found))
         if 'rows' not in calm:
             return
+        # 190 MB of rows, more than a machine of 3 GB has beside a job, so they wait on its disk for those of the table.
+        everything = 60_000
+        self.first.python(SAVE, 'wide', 'nothing')
+        self.first.python(SAVE, 'keyed', 'saved_wide')
+        whole = [save(self.first, 'saved_wide', mode, 0, everything, 0, job) for mode, job in (('append', 1), ('merge', 2))]
+        found, _ = content(self.machines[1], 'saved_wide')
+        self.record('a save of more rows than fit in memory meets a table with a key',
+                    all(one.get('rows') == everything for one in whole)
+                    and found == {n: n // 3_000 * 2 for n in range(everything)}, said=whole, rows=len(found))
         for number in range(self.options.saves):
             job, mode, name = number + 2, ('create', 'append', 'replace', 'merge')[number % 4], f'saved_{number}'
             dies = self.machines[number % len(self.machines)]
@@ -1021,7 +1036,6 @@ def main():
                         help='a nabedra-db with the feature test-hooks')
     parser.add_argument('--steps', default='grow,refuse,restart,crashes,leave,many,secrets_stay,first_leaves')
     parser.add_argument('--machines', type=int, default=5, help='how many machines there are after the step grow')
-    parser.add_argument('--memory', default=Machine.memory, help='what each machine has')
     parser.add_argument('--idle-seconds', type=int, default=600)
     parser.add_argument('--settle-seconds', type=int, default=120, help='how long after the last query the step idle begins')
     parser.add_argument('--many', type=int, default=20)
@@ -1031,7 +1045,6 @@ def main():
     parser.add_argument('--logs', type=Path, default=ROOT / 'target/testing-logs/olap-machines')
     parser.add_argument('--keep', action='store_true', help='leave the containers for a look')
     options = parser.parse_args()
-    Machine.memory = options.memory
     clean()
     journey = Journey(options, None)
     try:
