@@ -131,13 +131,6 @@ fn compact_null_runs_and_row_overhead_are_bounded_on_every_read_path() {
             .code,
         ErrorCode::LimitExceeded
     );
-    assert_eq!(
-        stream::ProjectedReader::open(&table, bytes, &file, vec![31], 200, 1)
-            .err()
-            .unwrap()
-            .code,
-        ErrorCode::LimitExceeded
-    );
     let parts = encode_partition_range(&table, rows, range(), Default::default()).unwrap();
     assert_eq!(parts.len(), 2);
     for part in parts {
@@ -186,24 +179,6 @@ fn stable_id_binding_handles_add_drop_and_readd_in_rows_batches_and_streams() {
     let batch = batches.next().unwrap().unwrap();
     assert_eq!(batch.schema().field(0).name(), "a_first");
     assert_eq!(batch.column(2).null_count(), 2);
-
-    let mut projected =
-        stream::ProjectedReader::open(&readded, bytes.clone(), &file, vec![2, 1], 1, 1).unwrap();
-    assert_eq!(
-        projected.next_row(&readded).unwrap(),
-        Row::from([
-            ("id".into(), Scalar::Int64(9)),
-            ("text".into(), Scalar::Null)
-        ])
-    );
-    assert!(projected.next_row(&readded).is_err());
-
-    let mut missing_only =
-        stream::ProjectedReader::open(&readded, bytes, &file, vec![2], 1, 1).unwrap();
-    assert_eq!(
-        missing_only.next_row(&readded).unwrap(),
-        Row::from([("text".into(), Scalar::Null)])
-    );
 }
 
 #[test]
@@ -231,14 +206,6 @@ fn nullable_omission_and_explicit_null_round_trip_and_missing_required_is_reject
     let decoded = decode_partition(&table, bytes.clone(), &file).unwrap();
     for (input, output) in rows.iter().zip(decoded) {
         assert_eq!(output["text"], *input.get("text").unwrap_or(&Scalar::Null));
-    }
-    let mut projected =
-        stream::ProjectedReader::open(&table, bytes.clone(), &file, vec![1], 63, 66).unwrap();
-    for input in &rows[63..129] {
-        assert_eq!(
-            projected.next_row(&table).unwrap()["text"],
-            *input.get("text").unwrap_or(&Scalar::Null)
-        );
     }
     let mut missing_key = table.clone();
     missing_key.column_ids.insert("id".into(), 99);
@@ -302,45 +269,6 @@ fn empty_and_small_shards_read_with_the_worker_estimate() {
     crate::scheduling::with_task_limit(worker_bytes, || {
         assert_eq!(decode_partition(&table, bytes.into(), &file).unwrap(), rows);
     });
-}
-
-#[test]
-fn projected_reads_bound_null_expansion_to_the_current_batch() {
-    let mut before = table();
-    before.schema.remove("text");
-    before.column_ids.insert("id".into(), 1);
-    let rows = (0..3_000)
-        .map(|id| Row::from([("id".into(), Scalar::Int64(id))]))
-        .collect::<Vec<_>>();
-    let bytes: Bytes = encode(&before, &rows).unwrap().into();
-    let file = file(&before, &rows, &bytes);
-
-    let mut after = before;
-    for id in 2..33 {
-        let name = format!("add_{id:02}");
-        after.schema.insert(name.clone(), ColumnType::Utf8);
-        after.column_ids.insert(name.clone(), id);
-        after.nullable_columns.insert(name);
-    }
-    assert_eq!(
-        decode_partition(&after, bytes.clone(), &file)
-            .err()
-            .unwrap()
-            .code,
-        ErrorCode::LimitExceeded
-    );
-    let mut reader =
-        stream::ProjectedReader::open(&after, bytes, &file, vec![0, 31], 123, 80).unwrap();
-    for id in 123..203 {
-        assert_eq!(
-            reader.next_row(&after).unwrap(),
-            Row::from([
-                ("add_02".into(), Scalar::Null),
-                ("id".into(), Scalar::Int64(id))
-            ])
-        );
-    }
-    assert!(reader.next_row(&after).is_err());
 }
 
 #[test]

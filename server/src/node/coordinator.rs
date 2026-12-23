@@ -17,9 +17,9 @@ use crate::{
     snapshot,
     storage::{
         Decision, HistoryBudget, IndexedShard, KeyRange, LoadedTableHead, LoadedTableNamespace,
-        LocatedShard, PreparedTablePublication, PublicationOutcome, RangeIndex, RangeIndexCursor,
-        RangeIndexHead, RangeIndexPosition, ReaderPin, RuntimeStore, Storage, StorageError,
-        TableHeadState, TableRequestBinding, TableSnapshot,
+        LocatedShard, PreparedTablePublication, PublicationOutcome, RangeIndex, RangeIndexHead,
+        RangeIndexPosition, ReaderPin, RuntimeStore, Storage, StorageError, TableHeadState,
+        TableRequestBinding, TableSnapshot,
     },
 };
 use futures_util::{StreamExt, stream::FuturesUnordered};
@@ -338,15 +338,6 @@ impl Peers<'_> {
         Ok(*result)
     }
 }
-/// Memory a coordinator charges for rows it retains until the reduction.
-fn retained_charge(table: &TableDescriptor, rows: &[protocol::Row]) -> Result<u64> {
-    let payload = rows.iter().try_fold(0usize, |sum, row| {
-        sum.checked_add(crate::snapshot::row_payload(row))
-            .ok_or_else(|| error(ErrorCode::LimitExceeded))
-    })?;
-    crate::snapshot::memory_shape(table, rows.len(), payload, 0)
-}
-
 /// A worker answers 429 only for a job it did not execute (its memory was
 /// short): a definite, retryable overload. Any other failure stays unknown.
 fn job_status_error(status: u16) -> ProtocolError {

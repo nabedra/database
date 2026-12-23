@@ -63,33 +63,6 @@ async fn captured_reads_complete_input_and_validate_before_io() {
     );
     lease.dispose().await.unwrap();
     let mut j = f.job.clone();
-    j.task = Task::Collect {
-        file: file(&j),
-        query: serde_json::from_value(
-            serde_json::json!({"select":["id"],"filter":{"column":"v","op":"eq","value":true},"group_by":null,"aggregates":null,"order_by":{"column":"id","desc":true},"limit":2}),
-        )
-        .unwrap(),
-    };
-    let (r, mut lease) = f.run(j).await.unwrap();
-    assert_eq!(r.snapshot, f.job.snapshot);
-    assert!(matches!(
-        r.result,
-        JobResult::Collect {
-            matched_rows: 2,
-            source_rows: 3,
-            ..
-        }
-    ));
-    let Reply::Rows(rows) = lease.command(Command::TakeRows).await.unwrap() else {
-        panic!()
-    };
-    assert_eq!(
-        rows.iter().map(|r| r["id"].clone()).collect::<Vec<_>>(),
-        [3, 2].map(crate::protocol::Scalar::Int64)
-    );
-    assert!(rows.iter().all(|row| row.len() == 1));
-    lease.dispose().await.unwrap();
-    let mut j = f.job.clone();
     let Task::Get {
         file: crate::node::job::FileInput::Legacy { row_count, .. },
         ..
@@ -250,58 +223,6 @@ async fn olap_oracles_captured_partition_accounting_and_deposit_identity() {
                         .into()
             }
             _ => (),
-        }
-        let mut count = j.clone();
-        count.task = Task::Count {
-            file: input.clone(),
-            query: serde_json::from_str(
-                r#"{"select":null,"filter":{"op":"gt","column":"id","value":1},
-                    "group_by":null,"aggregates":null,"order_by":null,"limit":1}"#,
-            )
-            .unwrap(),
-        };
-        match f.run(count).await {
-            Ok((r, lease)) => {
-                assert_eq!(mode, "valid");
-                assert!(matches!(
-                    r.result,
-                    JobResult::Count {
-                        source_rows: 3,
-                        source_payload_bytes,
-                        matched_rows: 2,
-                    } if source_payload_bytes == payload_bytes
-                ));
-                lease.dispose().await.unwrap();
-            }
-            Err(_) => assert_ne!(mode, "valid"),
-        }
-        let mut collect = j.clone();
-        collect.task = Task::Collect {
-            file: input.clone(),
-            query: serde_json::from_str(
-                r#"{"select":["v"],"filter":{"op":"gt","column":"id","value":1},
-                    "group_by":null,"aggregates":null,"order_by":{"column":"id","desc":true},"limit":1}"#,
-            )
-            .unwrap(),
-        };
-        match f.run(collect).await {
-            Ok((r, mut lease)) => {
-                assert_eq!(mode, "valid");
-                assert!(matches!(
-                    r.result,
-                    JobResult::Collect {
-                        source_rows: 3,
-                        source_payload_bytes,
-                        matched_rows: 1,
-                    } if source_payload_bytes == payload_bytes
-                ));
-                assert!(matches!(
-                    lease.command(Command::TakeRows).await.unwrap(),
-                    Reply::Rows(found) if found == rows[2..]
-                ));
-                lease.dispose().await.unwrap();
-            }
-            Err(_) => assert_ne!(mode, "valid"),
         }
         j.task = Task::Get {
             file: input,

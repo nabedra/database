@@ -292,6 +292,7 @@ impl Stream {
             format: self.format.into(),
             rows: self.batch_rows,
             bytes: wire::MAX_BATCH_BYTES,
+            row_bytes: wire::MAX_BATCH_BYTES,
             exact: true,
             drop_last: self.drop_last,
         }
@@ -1002,11 +1003,7 @@ pub(super) fn retryable(error: &ProtocolError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        config::WorkerResources,
-        protocol::{ColumnType, Query, Schema, TableFormat},
-        storage::{Catalog, CatalogEntry, TableData},
-    };
+    use crate::config::WorkerResources;
 
     #[test]
     fn r05_q03_stream_page_fences_delayed_replica_writes() {
@@ -1083,16 +1080,9 @@ mod tests {
     }
 
     #[test]
-    fn replicated_stream_entry_round_trips_a_wide_checkpoint_limit() {
+    fn replicated_stream_entry_round_trips() {
         let run = Uuid::from_u128(1);
-        let cursor: Place = serde_json::from_str(
-            r#"{
-                "position":{"file":{"legacy":0},"offset":1},
-                "end":{"file":"end","offset":0},
-                "matches_remaining":18446744073709551616
-            }"#,
-        )
-        .unwrap();
+        let cursor = Place::start(1, 4);
         let entry = Entry {
             key: Key {
                 scope: Scope::from_context(None).unwrap(),
@@ -1124,6 +1114,7 @@ mod tests {
                     outcome: Frame::Bytes([8; 32]),
                 }),
                 configured_idle_ms: None,
+                continued: false,
             }),
         };
         let encoded = serde_json::to_vec(&entry).unwrap();
@@ -1131,46 +1122,18 @@ mod tests {
         assert!(restored == entry);
         let wire: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
         assert!(wire["kind"].get("configured_idle_ms").is_none());
-        assert_eq!(
-            wire["kind"]["checkpoint"]["next"]["matches_remaining"].to_string(),
-            "18446744073709551616",
-        );
     }
 
     #[test]
     fn st04_recovery_restores_a_complete_record_missing_from_the_new_owner() {
         let run = nabedra_rt::ids::uuid_v4();
-        let table = nabedra_rt::ids::uuid_v4();
-        let mut catalog = Catalog::empty();
-        catalog.tables.insert(
-            "examples".into(),
-            CatalogEntry {
-                id: table,
-                schema: Schema::from([("id".into(), ColumnType::Int64)]),
-                key: "id".into(),
-                format: TableFormat::Parquet,
-                data: TableData::Legacy {
-                    snapshot: "fixture".into(),
-                },
-                row_count: 8,
-            },
-        );
-        let scan = Arc::new(
-            PinnedPlan::capture(
-                &catalog,
-                table,
-                Query {
-                    select: None,
-                    filter: None,
-                    group_by: None,
-                    aggregates: None,
-                    order_by: None,
-                    limit: None,
-                },
-            )
-            .unwrap(),
-        );
-        let first = scan.cursor(0, 1).unwrap();
+        let plan =
+            r#"{"version":2,"from":{"table":"00000000-0000-0000-0000-000000000009"},"steps":[]}"#;
+        let scan = Arc::new(PinnedPlan {
+            plan: crate::protocol::PlanText::parse(plan).unwrap(),
+            pins: Vec::new(),
+        });
+        let first = Place::start(0, 1);
         let key = Key {
             scope: Scope::from_context(None).unwrap(),
             id: nabedra_rt::ids::uuid_v4(),
@@ -1199,6 +1162,7 @@ mod tests {
                 first: first.clone(),
                 checkpoint: None,
                 configured_idle_ms: std::num::NonZeroU64::new(1_200_000),
+                continued: false,
             }),
         };
         let mut latest = initial.clone();
@@ -1210,7 +1174,7 @@ mod tests {
         let checkpoint = Checkpoint {
             sequence: 0,
             first,
-            next: scan.cursor(1, 2).unwrap(),
+            next: Place::start(1, 2),
             outcome: Frame::Bytes([8; 32]),
         };
         stream.checkpoint = Some(checkpoint.clone());

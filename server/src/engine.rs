@@ -2,7 +2,6 @@
 //! Success values serialize directly as wire data; HTTP owns response envelopes.
 //! The executor must await admitted mutations through completion, including all
 //! blocking work, even if the client disconnects. This module owns no runtime.
-pub(crate) mod aggregate;
 mod identified;
 mod job;
 pub(crate) use job::{
@@ -13,28 +12,20 @@ mod mutation;
 mod partition;
 mod partition_cache;
 pub(crate) mod plan;
-mod query;
+mod point;
 mod read;
 mod write;
 pub(crate) use write::splice_shard;
 
-pub use aggregate::AggregateRow;
 pub(crate) use identified::operation_table_id;
 pub use mutation::MutationResult;
 pub(crate) use mutation::{
     Change, ChangeSize, create_descriptor, evolve_snapshot, staged_part_memory,
     validate_row_mutation,
 };
-use nabedra_protocol::ExactCount;
 pub(crate) use partition::row_key;
 pub(crate) use partition::validate_partition_rows;
 use partition_cache::PartitionCache;
-pub(crate) use query::{
-    collect_candidate_limit, explain as explain_query, limit_count, merge_collect_candidates,
-    reduce_collect, retained_collect_table,
-};
-pub(crate) use query::{compare_rows, matches_filter};
-pub(crate) use read::index_count;
 use serde::Serialize;
 use std::sync::Arc;
 
@@ -88,7 +79,7 @@ fn public_descriptors<S: serde::Serializer>(
 /// Owned success data without an operation tag or response envelope.
 /// Descriptors serve create/describe, descriptors arrays serve list, and Null
 /// serves drop. Mutation preserves insert/upsert null, batch count and found bool.
-/// Row serves get, Rows and AggregateRows serve collect, Count serves count, and Explain serves explain.
+/// Row serves get and Explain serves explain. The rows of a query are written elsewhere.
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub enum ExecuteResult {
@@ -100,9 +91,6 @@ pub enum ExecuteResult {
     Null,
     Mutation(MutationResult),
     Row(Option<Row>),
-    Rows(Vec<Row>),
-    AggregateRows(Vec<AggregateRow>),
-    Count(ExactCount),
     Explain(String),
 }
 
@@ -406,7 +394,7 @@ pub(crate) async fn list_descriptors<B: ObjectStore>(
             }
             check_descriptor_fence(&head, fence)?;
             let descriptor = &head.snapshot().descriptor;
-            let entry_bytes = query::body_size(descriptor)?;
+            let entry_bytes = body_size(descriptor)?;
             bytes = bytes
                 .checked_add(entry_bytes + usize::from(!result.is_empty()))
                 .filter(|bytes| *bytes <= protocol::MAX_BODY_BYTES - 128)
@@ -436,6 +424,24 @@ pub(crate) async fn open_accounted_index<'a, B: ObjectStore>(
         .open_range_index_charged(table, head, head.key_type, scratch)
         .await
         .map_err(partition::storage_failure)
+}
+
+/// The bytes of a value as JSON, without keeping them.
+fn body_size(value: &impl Serialize) -> Result<usize, ProtocolError> {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, value)
+        .map_err(|_| failure(ErrorCode::InternalError, "result serialization failed"))?;
+    Ok(count.0)
 }
 
 fn failure(code: ErrorCode, message: &str) -> ProtocolError {

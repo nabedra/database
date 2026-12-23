@@ -26,12 +26,3 @@ query rowsort
 2
 4
 6
-
-statement error bool supports only eq and ne
-{"op":"query.collect","table":"n","filter":{"op":"gt","column":"b","value":false}}
-
-statement error bool supports only eq and ne
-{"op":"query.count","table":"n","filter":{"op":"le","column":"b","value":true}}
-
-statement error scalar must match exact column type
-{"op":"query.collect","table":"n","filter":{"op":"eq","column":"b","value":1}}

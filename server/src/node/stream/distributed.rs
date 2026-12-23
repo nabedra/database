@@ -190,7 +190,7 @@ pub(crate) async fn remote(
         delivery,
     };
     let response_cap = if delivery.is_some() {
-        wire::MAX_BATCH_BYTES
+        crate::engine::plan::ROW_BYTES
     } else {
         CONTROL_REPLY_BYTES
     };
@@ -980,10 +980,9 @@ async fn handle(
         } => (context.clone(), *delivery),
         _ => (None, None),
     };
-    let (mut reply, reply_fence) =
-        accept(worker, &root, sender, command)
-            .await
-            .unwrap_or_else(|error| (WorkerReply::Control(ControlReply::Error { error }), None));
+    let (mut reply, reply_fence) = accept(worker, &root, sender, command)
+        .await
+        .unwrap_or_else(|error| (WorkerReply::Control(ControlReply::Error { error }), None));
     if expected == "stream_request" {
         let (authority, current) = worker.stream_authority().await?;
         if authority.term != root.scheduler.scheduler_term

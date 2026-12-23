@@ -4,7 +4,7 @@ use super::{
     validate_row_mutation,
 };
 use crate::{
-    engine::{partition, query::parquet::BatchRow},
+    engine::{partition, point::BatchRow},
     partition_size::{MAX_DECODED_PARTITION_BYTES, PartitionSize},
     protocol::{ErrorCode, Key, KeyType, Operation, ProtocolError, Row, TableDescriptor},
     scheduling::{check_task_memory, task_memory_limit, with_task_limit},

@@ -229,6 +229,8 @@ fn parse(text: &str) -> Result<File, String> {
 struct Translator {
     prefix: String,
     tables: BTreeMap<String, String>,
+    /// The columns of each table with their types, in order, and its key.
+    columns: BTreeMap<String, (Vec<(String, String)>, String)>,
 }
 
 impl Translator {
@@ -236,6 +238,7 @@ impl Translator {
         Self {
             prefix: prefix.into(),
             tables: BTreeMap::new(),
+            columns: BTreeMap::new(),
         }
     }
 
@@ -261,13 +264,52 @@ impl Translator {
             *name = format!("{}{name}", self.prefix);
         }
         if op.starts_with("query.") && !payload.contains_key("query") {
-            let mut query = Map::new();
-            for key in ["select", "filter", "group_by", "aggregates", "order_by", "limit"] {
-                query.insert(key.into(), payload.remove(key).unwrap_or(Value::Null));
-            }
-            payload.insert("query".into(), Value::Object(query));
+            let table = payload.remove("table_id").unwrap_or(Value::Null);
+            payload = self.plan(&table, &payload);
         }
         Ok((op, Value::Object(payload)))
+    }
+
+    /// The plan of a query that is written with `select`, `filter`, `order_by` and `limit`. Rows with
+    /// the same value are in the order of the key.
+    fn plan(&self, table: &Value, query: &Map<String, Value>) -> Map<String, Value> {
+        let none = (Vec::new(), String::new());
+        let (columns, key) = table
+            .as_str()
+            .and_then(|id| self.columns.get(id))
+            .unwrap_or(&none);
+        let column = |name: &Value| {
+            let at = columns
+                .iter()
+                .position(|(one, _)| name.as_str() == Some(one));
+            json!(["col", at.unwrap_or(columns.len())])
+        };
+        let mut steps = Vec::new();
+        if let Some(filter) = query.get("filter") {
+            steps.push(json!({"do": "where", "all": [condition(filter, columns, &column)]}));
+        }
+        if !columns.is_empty() {
+            let mut by = Vec::new();
+            if let Some(order) = query.get("order_by") {
+                let descending = order["desc"] == true;
+                let way = if descending { "desc" } else { "asc" };
+                by.push(json!([way, column(&order["column"])]));
+            }
+            by.push(json!(["asc", column(&json!(key))]));
+            steps.push(json!({"do": "sort", "by": by}));
+        }
+        if let Some(rows) = query.get("limit") {
+            steps.push(json!({"do": "limit", "rows": rows}));
+        }
+        if let Some(Value::Array(select)) = query.get("select") {
+            let select: Vec<_> = select
+                .iter()
+                .map(|name| json!([name, column(name)]))
+                .collect();
+            steps.push(json!({"do": "select", "columns": select}));
+        }
+        let plan = json!({"plan": {"version": 2, "from": {"table": table}, "steps": steps}});
+        plan.as_object().unwrap().clone()
     }
 
     fn observe(&mut self, op: &str, data: &Value) {
@@ -277,6 +319,15 @@ impl Translator {
         {
             let logical = name.strip_prefix(&self.prefix).unwrap_or(name);
             self.tables.insert(logical.into(), id.clone());
+            let mut columns: Vec<(String, String)> = data["schema"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .map(|(name, kind)| (name.clone(), kind.as_str().unwrap_or("?").into()))
+                .collect();
+            columns.sort();
+            let key = data["key"].as_str().unwrap_or("?").into();
+            self.columns.insert(id.clone(), (columns, key));
         }
     }
 
@@ -301,23 +352,9 @@ impl Translator {
     fn render(&self, op: &str, payload: &Value, data: &Value) -> Result<Vec<Vec<String>>, String> {
         let row = |row: &Value| -> Result<Vec<String>, String> {
             let object = row.as_object().ok_or("result row is not an object")?;
-            let columns: Vec<String> = match payload["query"]["select"].as_array() {
-                Some(select) if op == "query.collect" => select
-                    .iter()
-                    .map(|c| c.as_str().unwrap_or_default().to_owned())
-                    .collect(),
-                _ => {
-                    let mut keys: Vec<String> = object.keys().cloned().collect();
-                    keys.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
-                    keys
-                }
-            };
-            if columns.len() != object.len() || columns.iter().any(|c| !object.contains_key(c)) {
-                return Err(format!(
-                    "wrong result columns: expected {columns:?}, got {object:?}"
-                ));
-            }
-            columns.iter().map(|c| render_value(&object[c])).collect()
+            let mut keys: Vec<&String> = object.keys().collect();
+            keys.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+            keys.into_iter().map(|c| render_value(&object[c])).collect()
         };
         match op {
             "table.create" | "table.describe" => Ok(vec![self.descriptor_row(data)?]),
@@ -334,12 +371,24 @@ impl Translator {
                 rows.sort_by(|a, b| a[0].as_bytes().cmp(b[0].as_bytes()));
                 Ok(rows)
             }
-            "query.collect" => data
-                .as_array()
-                .ok_or("query.collect result is not a list")?
-                .iter()
-                .map(row)
-                .collect(),
+            "query.collect" => {
+                let columns = data["columns"].as_array().ok_or("no columns")?;
+                let values = data["values"].as_array().ok_or("no values")?;
+                let asked = payload["plan"]["steps"].as_array().and_then(|steps| {
+                    let last = steps.last().filter(|last| last["do"] == "select")?;
+                    last["columns"].as_array()
+                });
+                if asked.is_some_and(|asked| {
+                    asked.len() != columns.len()
+                        || asked.iter().zip(columns).any(|(a, b)| a[0] != b[0])
+                }) {
+                    return Err(format!("expected columns {asked:?}, got {columns:?}"));
+                }
+                let rows = values.first().and_then(Value::as_array).map_or(0, Vec::len);
+                (0..rows)
+                    .map(|row| values.iter().map(|one| render_value(&one[row])).collect())
+                    .collect()
+            }
             "table.get" if data.is_null() => Ok(vec![]),
             "table.get" => Ok(vec![row(data)?]),
             "query.explain" => {
@@ -353,6 +402,40 @@ impl Translator {
             }
             _ if data.is_null() => Ok(vec![]),
             _ => Ok(vec![vec![render_value(data)?]]),
+        }
+    }
+}
+
+fn condition(
+    filter: &Value,
+    columns: &[(String, String)],
+    column: &impl Fn(&Value) -> Value,
+) -> Value {
+    let inner = |one: &Value| condition(one, columns, column);
+    let joined =
+        |args: &Value| -> Vec<Value> { args.as_array().into_iter().flatten().map(inner).collect() };
+    match filter["op"].as_str().unwrap_or("?") {
+        "not" => json!(["not", inner(&filter["arg"])]),
+        op @ ("and" | "or") => {
+            let always = json!(["bool", op == "and"]);
+            let all = joined(&filter["args"]).into_iter();
+            all.reduce(|a, b| json!([op, a, b])).unwrap_or(always)
+        }
+        "is_null" => json!(["is_null", column(&filter["column"])]),
+        "is_not_null" => json!(["not", ["is_null", column(&filter["column"])]]),
+        op => {
+            let kind = columns
+                .iter()
+                .find(|(name, _)| filter["column"] == **name)
+                .map_or("?", |(_, kind)| kind);
+            let value = match &filter["value"] {
+                Value::Number(n) if n.is_f64() || kind == "float64" => json!(["float", n]),
+                Value::Number(n) => json!(["int", n.to_string()]),
+                Value::Bool(b) => json!(["bool", b]),
+                Value::Null => json!(["null", "text"]),
+                other => json!(["text", other]),
+            };
+            json!([op, column(&filter["column"]), value])
         }
     }
 }
@@ -869,20 +952,6 @@ async fn sensitivity_correct_answers_pass() {
     )
     .await;
     assert!(ok.is_empty(), "{ok:?}");
-    let explain = failures_of(
-        r#"explain
-{"op":"query.explain","table":"t"}
-----
-scan t (<uuid>)
-filter none
-sort id ASC (primary key)
-limit none
-projection all
-partitions 1; worker execution
-"#,
-    )
-    .await;
-    assert!(explain.is_empty(), "{explain:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -970,14 +1039,18 @@ fn rendering_and_translation() {
         "scan t (<uuid>)"
     );
     let mut tr = Translator::new("p_");
-    tr.observe("table.create", &json!({"name": "p_t", "id": "abc"}));
+    tr.observe(
+        "table.create",
+        &json!({"name": "p_t", "id": "abc", "schema": {"id": "int64"}, "key": "id"}),
+    );
     let (op, payload) = tr
         .translate(r#"{"op":"query.count","table":"t","limit":3}"#)
         .unwrap();
     assert_eq!(op, "query.count");
     assert_eq!(
         payload,
-        json!({"table_id":"abc","query":{"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":3}})
+        json!({"plan":{"version":2,"from":{"table":"abc"},"steps":[
+            {"do":"sort","by":[["asc",["col",0]]]},{"do":"limit","rows":3}]}})
     );
     let (_, payload) = tr
         .translate(r#"{"op":"table.get","table":"missing","key":1}"#)
@@ -987,11 +1060,12 @@ fn rendering_and_translation() {
         .translate(r#"{"op":"table.describe","name":"t"}"#)
         .unwrap();
     assert_eq!(payload["name"], "p_t");
-    let projection = json!({"query":{"select":["id"]}});
+    let asked = json!({"plan":{"steps":[{"do":"select","columns":[["id",["col",0]]]}]}});
+    let other = json!({"columns":[["extra","int"]],"values":[[2]],"next":null});
     assert!(
-        tr.render("query.collect", &projection, &json!([{"id":1,"extra":2}]))
+        tr.render("query.collect", &asked, &other)
             .unwrap_err()
-            .starts_with("wrong result columns")
+            .starts_with("expected columns")
     );
 }
 

@@ -1259,7 +1259,6 @@ mod queue_binding_tests {
         };
         let root = ObjectHash::digest(b"root");
         let object = ObjectHash::digest(b"file");
-        job.job_id = logical_job_id(job.table.id, root, file.range.lower.as_ref(), Some(object));
         job.snapshot.table_capture = Some(TableCapture {
             root,
             pin_id: Some(Uuid::from_u128(10)),
@@ -1267,9 +1266,11 @@ mod queue_binding_tests {
         });
         job.table.column_ids.insert("id".into(), 1);
         job.task = Task::Get {
-            file: file.into(),
+            file: file.clone().into(),
             key: Key::Int64(1),
         };
+        let lower = file.range.lower.as_ref();
+        job.job_id = logical_job_id(job.table.id, root, lower, Some(object), &job.task);
         assert!(job.validate().is_err());
         job.version = CAPTURED_JOB_VERSION;
         let decoded = parse_job(&encode_job(&job).unwrap()).unwrap();

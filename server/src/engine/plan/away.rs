@@ -121,6 +121,10 @@ pub(crate) struct Away {
 }
 
 impl Away {
+    pub(super) fn is_empty(&self) -> bool {
+        self.given.is_empty()
+    }
+
     /// `files` are the numbers of the files it is for.
     pub(crate) fn put(&mut self, leaf: &Leaf, files: &[usize], arrived: Arrived) {
         self.read.entry(leaf.scan).or_default().extend(files);

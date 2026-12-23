@@ -255,11 +255,7 @@ async fn t03_t06_local_identified_workflow_replay_noops_and_atomic_batch() {
         .1["data"],
         json!(0)
     );
-    let query = body(
-        104,
-        "query.count",
-        json!({"table_id":table,"query":{"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":null}}),
-    );
+    let query = body(104, "table.get", json!({"table_id":table,"key":3}));
     let request = parse_request(&query).unwrap();
     let pin = e
         .pin_operation(&request.operation, fence(1, 1), request.request_id)
@@ -279,7 +275,7 @@ async fn t03_t06_local_identified_workflow_replay_noops_and_atomic_batch() {
         .unwrap();
     assert_eq!(
         serde_json::from_slice::<Value>(&old.body).unwrap()["data"],
-        "2"
+        Value::Null
     );
     e.release_operation_pin(Some(&pin)).await.unwrap();
     let wrong = e

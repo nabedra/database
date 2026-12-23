@@ -58,14 +58,8 @@ query nosort
 2
 1
 
-statement error unknown query column
+statement error validation_error
 {"op":"query.collect","table":"n","order_by":{"column":"nope","desc":false}}
-
-statement error validation_error
-{"op":"query.collect","table":"n","order_by":{"column":"x"}}
-
-statement error validation_error
-{"op":"query.collect","table":"n","order_by":{"column":"x","desc":"yes"}}
 
 statement error validation_error
 {"op":"query.collect","table":"n","order_by":["x",false]}

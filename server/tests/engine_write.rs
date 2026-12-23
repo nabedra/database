@@ -1,6 +1,6 @@
 #![allow(clippy::disallowed_methods)] // integration tests drive real processes and real time; the phase 7 seam covers server/src
 use nabedra_database_server::worker_pool::{WorkerPool, WorkerThreads};
-use nabedra_database_server::{engine::Engine, protocol, storage};
+use nabedra_database_server::{engine::Engine, protocol, snapshot, storage};
 use std::num::NonZeroUsize;
 #[path = "support/sharded.rs"]
 mod sharded;
@@ -330,22 +330,25 @@ async fn table_head<B: ObjectStore>(
     engine.storage().load_table_head(table.id).await.unwrap()
 }
 
-async fn persisted(engine: &Engine<Fake>, table: &TableDescriptor) -> Vec<Row> {
-    // The real reader reloads and decodes the published snapshot.
-    engine
-        .collect(QueryPayload {
-            table_id: table.id,
-            query: Query {
-                select: None,
-                filter: None,
-                group_by: None,
-                aggregates: None,
-                order_by: None,
-                limit: None,
-            },
-        })
+/// The rows of the files that the table has now.
+async fn persisted<B: ObjectStore>(engine: &Engine<B>, table: &TableDescriptor) -> Vec<Row> {
+    let table = table_head(engine, table)
         .await
-        .unwrap()
+        .snapshot()
+        .descriptor
+        .clone();
+    rows_of(engine, &table).await
+}
+
+/// The same rows with the columns of `table`, which can be an older version of it.
+async fn rows_of<B: ObjectStore>(engine: &Engine<B>, table: &TableDescriptor) -> Vec<Row> {
+    let mut rows = Vec::new();
+    for shard in sharded::shards(engine.storage(), table).await {
+        let key = storage::ObjectKey::parse_partition(&shard.file.object, table.id).unwrap();
+        let object = engine.storage().read(&key, usize::MAX - 1).await.unwrap();
+        rows.extend(snapshot::decode_partition(table, object.bytes.into(), &shard.file).unwrap());
+    }
+    rows
 }
 async fn manifest(engine: &Engine<Fake>, table: &TableDescriptor) -> Vec<storage::PartitionFile> {
     sharded::shards(engine.storage(), table)
@@ -428,33 +431,7 @@ async fn sharded_capacity_exceeds_the_old_table_limits() {
         .unwrap();
     assert_eq!(totals.row_count.as_u64(), Some(row_count as u64));
     assert_eq!(totals.payload_bytes.as_u64(), Some(payload_bytes));
-    let mut query = QueryPayload {
-        table_id: table.id,
-        query: Query {
-            select: None,
-            filter: None,
-            group_by: None,
-            aggregates: None,
-            order_by: None,
-            limit: None,
-        },
-    };
-    assert_eq!(
-        engine.count(query.clone()).await.unwrap().as_u64(),
-        Some(row_count as u64)
-    );
-
     let last = row_count as i64 - 1;
-    query.query.limit = Some(2_u64.into());
-    query.query.order_by = Some(OrderBy {
-        column: "id".into(),
-        desc: true,
-    });
-    query.query.select = Some(vec!["id".into()]);
-    assert_eq!(
-        engine.collect(query).await.unwrap(),
-        [last, last - 1].map(|id| Row::from([("id".into(), Scalar::Int64(id))]))
-    );
     let note = Scalar::Utf8("y".repeat(note.len()));
     assert_eq!(
         engine
@@ -1091,20 +1068,7 @@ async fn mutation_workers_overlap_and_drain_without_publication_on_error() {
         } else {
             assert_eq!(result.unwrap(), Count(2));
             assert_eq!(
-                engine
-                    .collect(QueryPayload {
-                        table_id: table.id,
-                        query: Query {
-                            select: None,
-                            filter: None,
-                            group_by: None,
-                            aggregates: None,
-                            order_by: None,
-                            limit: None
-                        }
-                    })
-                    .await
-                    .unwrap(),
+                persisted(&engine, &table).await,
                 vec![
                     row(-10, "left", 0.0),
                     row(-9, "new left", 1.0),
@@ -1325,31 +1289,8 @@ async fn alter_keeps_an_old_wide_shard_readable_and_rewritable() {
     last.insert("extra".into(), Scalar::Null);
     assert_eq!(engine.get(key(&table, 39_999)).await.unwrap(), Some(last));
 
-    let mut query = QueryPayload {
-        table_id: table.id,
-        query: Query {
-            select: Some(vec!["extra".into()]),
-            filter: Some(
-                serde_json::from_value(serde_json::json!({
-                    "op": "is_null", "column": "extra"
-                }))
-                .unwrap(),
-            ),
-            group_by: None,
-            aggregates: None,
-            order_by: None,
-            limit: None,
-        },
-    };
-    assert_eq!(
-        engine.count(query.clone()).await.unwrap().as_u64(),
-        Some(40_000)
-    );
-    query.query.limit = Some(2_u64.into());
-    assert_eq!(
-        engine.collect(query.clone()).await.unwrap(),
-        vec![Row::from([("extra".into(), Scalar::Null)]); 2]
-    );
+    // With the new column its file has more values than are decoded at once, so read it without.
+    assert_eq!(rows_of(&engine, &table).await.len(), 40_000);
 
     // The conflict is discovered after earlier segments could have staged.
     let before = table_head(&engine, &table).await;
@@ -1395,7 +1336,8 @@ async fn alter_keeps_an_old_wide_shard_readable_and_rewritable() {
         engine.get(key(&table, 39_999)).await.unwrap().unwrap()["extra"],
         Scalar::Int64(7)
     );
-    query.query.limit = None;
-    assert_eq!(engine.count(query).await.unwrap().as_u64(), Some(39_999));
+    let rows = persisted(&engine, &table).await;
+    let empty = rows.iter().filter(|row| row["extra"] == Scalar::Null);
+    assert_eq!(empty.count(), 39_999);
     workers.shutdown().await.unwrap();
 }

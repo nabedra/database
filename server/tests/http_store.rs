@@ -270,18 +270,16 @@ async fn api_reopens_persisted_partitions_and_preserves_query_and_batch_atomicit
         true,
     )
     .unwrap();
-    let query = json!({"select":["label"],"filter":{"op":"ge","column":"rank","value":1},"group_by":null,"aggregates":null,"order_by":{"column":"rank","desc":true},"limit":3});
-    let (status, result) = request(
-        &app,
-        "query.collect",
-        json!({"table_id":table_id,"query":query}),
-    )
-    .await;
+    // The columns are id, label and rank.
+    let plan = json!({"version":2,"from":{"table":table_id},"steps":[
+        {"do":"where","all":[["ge",["col",2],["int","1"]]]},
+        {"do":"sort","by":[["desc",["col",2]],["asc",["col",0]]]},
+        {"do":"limit","rows":3},
+        {"do":"select","columns":[["label",["col",1]]]}
+    ]});
+    let (status, result) = request(&app, "query.collect", json!({"plan":plan})).await;
     assert_eq!(status, 200);
-    assert_eq!(
-        result["data"],
-        json!([{"label":"row2"},{"label":"row5"},{"label":"row8"}])
-    );
+    assert_eq!(result["data"]["values"], json!([["row2", "row5", "row8"]]));
 
     let before = engine.storage().load_table_head(table_id).await.unwrap();
     let (status, result) = request(
@@ -323,20 +321,17 @@ async fn api_reopens_persisted_partitions_and_preserves_query_and_batch_atomicit
         assert_eq!(status, 200);
         assert_eq!(result["data"], true);
     }
+    let (status, result) = request(&app, "query.collect", json!({"plan":plan})).await;
+    assert_eq!(status, 200);
+    assert_eq!(result["data"]["values"], json!([["row8", "row11", "row1"]]));
     let (status, result) = request(
         &app,
-        "query.collect",
-        json!({"table_id":table_id,"query":query}),
+        "query.count",
+        json!({"plan":{"version":2,"from":{"table":table_id},"steps":[]}}),
     )
     .await;
     assert_eq!(status, 200);
-    assert_eq!(
-        result["data"],
-        json!([{"label":"row8"},{"label":"row11"},{"label":"row1"}])
-    );
-    let (status, result) = request(&app, "query.count", json!({"table_id":table_id,"query":{"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":null}})).await;
-    assert_eq!(status, 200);
-    assert_eq!(result["data"], "11");
+    assert_eq!(result["data"], 11);
     queue_tasks.stop_accepting();
     queue_tasks.drain().await;
     workers.shutdown().await.unwrap();

@@ -39,7 +39,7 @@ limit 0
 projection all
 partitions 1; worker execution
 
-statement error unknown query column
+statement error validation_error
 {"op":"query.explain","table":"n","select":["nope"]}
 
 statement error not_found

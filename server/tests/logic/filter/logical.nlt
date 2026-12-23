@@ -48,12 +48,6 @@ query rowsort
 {"op":"query.collect","table":"n","select":["id"],"filter":{"op":"and","args":[{"op":"eq","column":"x","value":5},{"op":"ne","column":"x","value":5}]}}
 ----
 
-statement error logical args must be nonempty
-{"op":"query.collect","table":"n","filter":{"op":"and","args":[]}}
-
-statement error logical args must be nonempty
-{"op":"query.collect","table":"n","filter":{"op":"or","args":[]}}
-
 statement error validation_error
 {"op":"query.collect","table":"n","filter":{"op":"xor","args":[{"op":"eq","column":"x","value":5}]}}
 

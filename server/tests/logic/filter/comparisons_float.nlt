@@ -60,8 +60,5 @@ query nosort
 5	1e-7
 6	1e300
 
-statement error scalar must match exact column type
-{"op":"query.collect","table":"n","filter":{"op":"eq","column":"f","value":0}}
-
 statement error validation_error
 {"op":"query.collect","table":"n","filter":{"op":"eq","column":"f","value":1e400}}

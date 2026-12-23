@@ -1,8 +1,5 @@
 //! Projected reads against a validated shard and a captured logical schema.
-use super::{
-    read::{Shard, ShardBatches},
-    scalar, stored,
-};
+use super::{read::Shard, scalar, stored};
 use crate::{
     protocol::{Key, ProtocolError, Row, Scalar, TableDescriptor},
     storage::PartitionFile,
@@ -62,55 +59,6 @@ pub(crate) fn scan_partition_batches(
         return Err(stored());
     }
     Ok((shard.count, shard.payload))
-}
-
-pub(crate) struct ProjectedReader {
-    reader: ShardBatches,
-    batch: Option<RecordBatch>,
-    offset: usize,
-}
-
-impl ProjectedReader {
-    pub(crate) fn open(
-        table: &TableDescriptor,
-        bytes: Bytes,
-        partition: &PartitionFile,
-        columns: Vec<usize>,
-        raw_offset: u64,
-        raw_rows: u64,
-    ) -> Result<Self, ProtocolError> {
-        let shard = Shard::open_partition(table, bytes, partition.row_count)?;
-        shard.verify_file(partition)?;
-        let start = usize::try_from(raw_offset).map_err(|_| stored())?;
-        let rows = usize::try_from(raw_rows).map_err(|_| stored())?;
-        let end = start
-            .checked_add(rows)
-            .filter(|end| *end <= shard.count)
-            .ok_or_else(stored)?;
-        validate_keys(table, partition, &shard, None)?;
-        let reader = shard.batches(table, columns, start..end, false)?;
-        Ok(Self {
-            reader,
-            batch: None,
-            offset: 0,
-        })
-    }
-
-    pub(crate) fn next_row(&mut self, table: &TableDescriptor) -> Result<Row, ProtocolError> {
-        if self
-            .batch
-            .as_ref()
-            .is_none_or(|batch| self.offset == batch.num_rows())
-        {
-            self.batch = None;
-            self.batch = Some(self.reader.next().ok_or_else(stored)??);
-            self.offset = 0;
-        }
-        let batch = self.batch.as_ref().ok_or_else(stored)?;
-        let row = materialize_row(table, batch, self.offset)?;
-        self.offset += 1;
-        Ok(row)
-    }
 }
 
 fn materialize_row(

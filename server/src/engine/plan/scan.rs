@@ -25,6 +25,7 @@ use std::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 /// Rows of one part of a file. Fewer would spend more on starting than on reading.
@@ -109,8 +110,9 @@ impl Table {
     }
 }
 
-/// Waits for a file and gives it.
-pub(crate) type Coming = Box<dyn FnOnce() -> std::result::Result<Bytes, ProtocolError> + Send>;
+/// Waits for a file and gives it, with how long it was waited for before the query had a thread.
+pub(crate) type Coming =
+    Box<dyn FnOnce() -> std::result::Result<(Bytes, Duration), ProtocolError> + Send>;
 
 /// Where the files of tables are. It gives whole files that match their digest.
 pub(crate) trait Bucket: Send + Sync {
@@ -443,10 +445,13 @@ impl Reader {
         self.ask_ahead(number);
         let seen = &self.step.seen;
         let start = nabedra_rt::time::now_std();
-        let bytes = coming();
+        let came = coming();
         let waited = nabedra_rt::time::elapsed(start).as_nanos() as u64;
         seen.waited.fetch_add(waited, Ordering::Relaxed);
-        let bytes = bytes.map_err(failed)?;
+        let (bytes, before) = came.map_err(failed)?;
+        let before = before.as_nanos() as u64;
+        seen.waited.fetch_add(before, Ordering::Relaxed);
+        seen.nanos.fetch_add(before, Ordering::Relaxed);
         seen.requests.fetch_add(1, Ordering::Relaxed);
         seen.files.fetch_add(1, Ordering::Relaxed);
         seen.bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);

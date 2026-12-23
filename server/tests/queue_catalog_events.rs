@@ -53,7 +53,7 @@ enum Spec {
     Upsert(i64, String),
     Delete(i64),
     Batch(Vec<(i64, String)>),
-    Count,
+    Get(i64),
 }
 impl Spec {
     fn request(&self, request: Uuid, table: Uuid) -> Vec<u8> {
@@ -66,18 +66,15 @@ impl Spec {
                 "table.insert_many",
                 json!({"table_id":table,"rows":rows.iter().map(|(k,v)|row(*k,v)).collect::<Vec<_>>()}),
             ),
-            Self::Count => (
-                "query.count",
-                json!({"table_id":table,"query":{"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":null}}),
-            ),
+            Self::Get(k) => ("table.get", json!({"table_id":table,"key":k})),
         };
         serde_json::to_vec(&json!({"request_id":request,"operation":operation,"payload":payload}))
             .unwrap()
     }
     fn mutation(&self) -> bool {
-        !matches!(self, Self::Count)
+        !matches!(self, Self::Get(_))
     }
-    fn apply(&self, rows: &mut BTreeMap<i64, String>, read_count: Option<usize>) -> (u16, Value) {
+    fn apply(&self, rows: &mut BTreeMap<i64, String>, read: Option<Value>) -> (u16, Value) {
         match self {
             Self::Insert(k, v) => {
                 if rows.contains_key(k) {
@@ -106,14 +103,14 @@ impl Spec {
                     (200, json!(batch.len()))
                 }
             }
-            Self::Count => (200, json!(read_count.unwrap().to_string())),
+            Self::Get(_) => (200, read.unwrap()),
         }
     }
 }
 struct Running {
     _grant: Reservation,
     pin: Option<ReaderPin>,
-    read_count: Option<usize>,
+    read: Option<Value>,
 }
 struct History {
     seed: u64,
@@ -127,7 +124,7 @@ struct History {
     held_memory: Option<MemoryCharge>,
     active: BTreeMap<Uuid, Running>,
     specs: BTreeMap<Uuid, Spec>,
-    pins: BTreeMap<Uuid, (ReaderPin, usize)>,
+    pins: BTreeMap<Uuid, (ReaderPin, Value)>,
     accepted: BTreeSet<Uuid>,
     decisions: BTreeMap<Uuid, (u16, Vec<u8>)>,
     terminal: BTreeMap<Uuid, (u16, Vec<u8>)>,
@@ -187,7 +184,7 @@ impl History {
             1 => Spec::Upsert(key, text),
             2 => Spec::Delete(key),
             3 => Spec::Batch(vec![(key, text.clone()), (((n / 60) % 12) as i64, text)]),
-            _ => Spec::Count,
+            _ => Spec::Get(key),
         };
         let request = self.identity();
         let body = spec.request(request, self.table);
@@ -231,7 +228,7 @@ impl History {
             Some(Err(error)) => panic!("unexpected grant error {error}"),
         };
         self.log(format!("start:{request}:node{}:cap{cap}", grant.node_id()));
-        let (pin, read_count, pin_bytes) = if self.specs[&request].mutation() {
+        let (pin, read, pin_bytes) = if self.specs[&request].mutation() {
             (None, None, None)
         } else {
             if !self.pins.contains_key(&request) {
@@ -243,15 +240,20 @@ impl History {
                     .await
                     .unwrap()
                     .unwrap();
-                self.pins.insert(request, (pin, self.oracle.len()));
+                let Spec::Get(key) = self.specs[&request] else {
+                    unreachable!()
+                };
+                let row = self.oracle.get(&key);
+                let row = row.map_or(Value::Null, |text| json!({"id":key,"text":text}));
+                self.pins.insert(request, (pin, row));
             }
-            let (pin, count) = self.pins[&request].clone();
+            let (pin, row) = self.pins[&request].clone();
             let bytes = if self.queue.record(request).unwrap().pinned_catalog.is_some() {
                 None
             } else {
                 Some(serde_json::to_vec(&pin).unwrap())
             };
-            (Some(pin), Some(count), bytes)
+            (Some(pin), Some(row), bytes)
         };
         let record = self.queue.start(request, pin_bytes).unwrap();
         self.replicate(record);
@@ -262,7 +264,7 @@ impl History {
                     Running {
                         _grant: grant,
                         pin,
-                        read_count
+                        read,
                     }
                 )
                 .is_none()
@@ -301,7 +303,7 @@ impl History {
                 );
         }
         let mut expected = self.oracle.clone();
-        let (status, data) = spec.apply(&mut expected, running.read_count);
+        let (status, data) = spec.apply(&mut expected, running.read);
         let (actual_status, response_body) = if let Some(pin) = running.pin.as_ref()
             && pin.fence() != self.fence
         {
@@ -322,10 +324,14 @@ impl History {
                 .unwrap();
             assert_eq!(&captured, pin);
             let rows = self.read_snapshot(captured.snapshot()).await;
+            let Spec::Get(key) = &spec else {
+                unreachable!()
+            };
+            let row = rows.get(key);
+            let row = row.map_or(Value::Null, |text| json!({"id":key,"text":text}));
             (
                 200,
-                serde_json::to_vec(&json!({"request_id":request,"data":rows.len().to_string()}))
-                    .unwrap(),
+                serde_json::to_vec(&json!({"request_id":request,"data":row})).unwrap(),
             )
         } else {
             let response = self
@@ -905,7 +911,7 @@ async fn malformed_ingress_while_cpu_saturated(
     use axum::body::Body;
     use http_body_util::BodyExt;
     use tower::ServiceExt;
-    let query = |request: Uuid| json!({"request_id":request,"operation":"query.count","payload":{"table_id":table,"query":{"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":null}}});
+    let query = |request: Uuid| json!({"request_id":request,"operation":"query.count","payload":{"plan":{"version":2,"from":{"table":table},"steps":[]}}});
     let mut cases = Vec::<(&str, Uuid, Body, u16, &str)>::new();
     let request = id(102000);
     cases.push((
@@ -931,26 +937,25 @@ async fn malformed_ingress_while_cpu_saturated(
         "validation_error",
     ));
     let request = id(102002);
-    let body =
-        query(request)
-            .to_string()
-            .replacen(r#""limit":null"#, r#""limit":null,"limit":null"#, 1);
+    let body = query(request)
+        .to_string()
+        .replacen(r#""steps":[]"#, r#""steps":[],"steps":[]"#, 1);
     cases.push((
-        "duplicate-query-field",
+        "duplicate-plan-field",
         request,
         Body::from(body),
         400,
         "validation_error",
     ));
     let request = id(102003);
-    let mut predicate = json!({"op":"eq","column":"id","value":1});
-    for _ in 0..33 {
-        predicate = json!({"op":"not","arg":predicate});
+    let mut condition = json!(["eq", ["col", 0], ["int", "1"]]);
+    for _ in 0..100 {
+        condition = json!(["not", condition]);
     }
     let mut body = query(request);
-    body["payload"]["query"]["filter"] = predicate;
+    body["payload"]["plan"]["steps"] = json!([{"do":"where","all":[condition]}]);
     cases.push((
-        "predicate-depth-34",
+        "condition-depth-101",
         request,
         Body::from(body.to_string()),
         400,
@@ -958,7 +963,7 @@ async fn malformed_ingress_while_cpu_saturated(
     ));
     let request = id(102004);
     let mut body = query(request);
-    body["payload"]["table_id"] = json!(false);
+    body["payload"]["plan"]["from"]["table"] = json!(false);
     cases.push((
         "wrong-uuid-type",
         request,
@@ -968,7 +973,7 @@ async fn malformed_ingress_while_cpu_saturated(
     ));
     let request = id(102005);
     let mut body = query(request);
-    body["payload"]["query"]["limit"] = json!("18446744073709551616");
+    body["payload"]["plan"]["steps"] = json!([{"do":"limit","rows":"1"}]);
     cases.push((
         "wrong-limit-type",
         request,
@@ -978,7 +983,7 @@ async fn malformed_ingress_while_cpu_saturated(
     ));
     let request = id(102006);
     let mut body = query(request);
-    body["payload"]["query"]["order_by"] = json!({"column":"id","desc":"false"});
+    body["payload"]["plan"]["steps"] = json!([{"do":"sort","by":[["down",["col",0]]]}]);
     cases.push((
         "wrong-order-direction-type",
         request,
@@ -987,15 +992,10 @@ async fn malformed_ingress_while_cpu_saturated(
         "validation_error",
     ));
     let request = id(102007);
-    let body = query(request).to_string().replacen(
-        r#""limit":null"#,
-        &format!(r#""limit":{}"#, "9".repeat(1024)),
-        1,
-    );
-    // Oversized numeric query limits retain the protocol's saturating semantics.
-    // This valid envelope therefore meets finite queue overload, not validation.
+    // This valid envelope meets finite queue overload, not validation.
+    let body = query(request).to_string();
     cases.push((
-        "valid-1024-digit-limit-at-capacity",
+        "valid-at-capacity",
         request,
         Body::from(body),
         429,
@@ -1157,20 +1157,18 @@ async fn u01_q01_q02_cpu_saturated_local_router_retains_every_accepted_query() {
     let partition_query = |request, count| {
         // A metadata-only count can finish with the compute gates held.
         // Match a proper subset on a non-key column to require shard work.
-        let (operation, filter) = if count {
+        let (operation, steps) = if count {
             (
                 "query.count",
-                json!({"op":"eq","column":"text","value":"b"}),
+                json!([{"do":"where","all":[["eq",["col",1],["text","b"]]]}]),
             )
         } else {
-            ("query.collect", Value::Null)
+            ("query.collect", json!([]))
         };
         json!({
             "request_id":request,
             "operation":operation,
-            "payload":{"table_id":table,"query":{
-                "select":null,"filter":filter,"group_by":null,"aggregates":null,"order_by":null,"limit":null,
-            }},
+            "payload":{"plan":{"version":2,"from":{"table":table},"steps":steps}},
         })
     };
     let admission = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(60), async {
@@ -1298,11 +1296,11 @@ async fn u01_q01_q02_cpu_saturated_local_router_retains_every_accepted_query() {
             assert_eq!(receipt["request_id"], request.to_string());
             assert_eq!(receipt["state"], "succeeded");
             if count {
-                assert_eq!(receipt["result"], "1");
+                assert_eq!(receipt["result"], 1);
             } else {
                 assert_eq!(
-                    receipt["result"],
-                    json!([{"id":1,"text":"a"},{"id":2,"text":"b"},{"id":3,"text":"c"}])
+                    receipt["result"]["values"],
+                    json!([[1, 2, 3], ["a", "b", "c"]])
                 );
             }
         }

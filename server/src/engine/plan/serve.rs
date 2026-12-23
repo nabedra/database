@@ -1,11 +1,11 @@
 //! What a request asks of a plan, for one server and for a cluster alike.
 use super::{
     Away, Others, Part, Parts, Place, Query, Reader, Report, Site, Stop, Store, Tables, Temp,
-    tables,
+    source::Warm, tables,
 };
 use crate::{
-    protocol::{ErrorCode, Outcome, PlanText, ProtocolError, ResultFormat},
-    storage::{ObjectStore, ReaderPin},
+    protocol::{ErrorCode, MAX_BODY_BYTES, Outcome, PlanText, ProtocolError, ResultFormat},
+    storage::{IndexedShard, ObjectStore, ReaderPin},
     worker_pool::WorkerPool,
 };
 use sha2::{Digest, Sha256};
@@ -13,11 +13,14 @@ use std::{
     collections::VecDeque,
     sync::{Arc, Mutex, OnceLock, PoisonError},
 };
+use uuid::Uuid;
 
 /// Rows of one part of a collected result, at most.
 pub(crate) const PART_ROWS: usize = 10_000;
 /// Bytes of one part, which is also what a stream sends at once.
 pub(crate) const PART_BYTES: usize = crate::node::stream::wire::MAX_BATCH_BYTES;
+/// Bytes of a part that is one large row. The whole answer has at most 8 MiB.
+pub(crate) const ROW_BYTES: usize = MAX_BODY_BYTES - (64 << 10);
 /// Queries whose last run `explain` can tell about.
 const REPORTS: usize = 64;
 
@@ -27,6 +30,7 @@ pub(crate) fn collected(format: ResultFormat) -> Parts {
         format,
         rows: PART_ROWS,
         bytes: PART_BYTES,
+        row_bytes: ROW_BYTES,
         exact: false,
         drop_last: false,
     }
@@ -119,6 +123,7 @@ impl<'a, S> Asked<'a, S> {
     /// Runs `work` as a job of the pool. When the caller stops waiting, the job stops soon after.
     async fn job<B: ObjectStore + 'static, T: Send + 'static>(
         &self,
+        first: Vec<(Uuid, IndexedShard)>,
         work: impl FnOnce(&Site) -> Result<T, ProtocolError> + Send + 'static,
     ) -> Result<T, ProtocolError>
     where
@@ -126,7 +131,9 @@ impl<'a, S> Asked<'a, S> {
     {
         let request = self.pool.request_id();
         let granted = self.pool.resources().task_memory_limit_bytes;
-        let site = Site::new(self.store.clone(), &self.pool, request, granted)?;
+        let mut site = Site::new(self.store.clone(), &self.pool, request, granted)?;
+        let warm = Warm::new(site.bucket, self.store.storage(), &self.pool, first).await?;
+        site.bucket = Arc::new(warm);
         let mut waiting = Some(StopOnDrop(site.stop.clone()));
         let job = self
             .pool
@@ -154,7 +161,11 @@ impl<'a, S> Asked<'a, S> {
         let query = Query::new(self.plan.plan(), &self.tables)?;
         let identity = identity(&self.plan);
         let away = self.gather(&query).await?;
-        self.job(move |site| {
+        let first = match away.is_empty() {
+            true => query.first_files(Some(&place)),
+            false => Vec::new(),
+        };
+        self.job(first, move |site| {
             let mut reader = Reader::open(&query, site, away, &place, &parts)?;
             let part = reader.part(&parts)?;
             remember(identity, &reader);
@@ -176,7 +187,12 @@ impl<'a, S> Asked<'a, S> {
             return Ok(count);
         }
         let away = self.gather(&query).await?;
-        self.job(move |site| query.start(site, away)?.count()).await
+        let first = match away.is_empty() {
+            true => query.first_files(None),
+            false => Vec::new(),
+        };
+        self.job(first, move |site| query.start(site, away)?.count())
+            .await
     }
 
     pub(crate) fn explain(&self) -> Result<String, ProtocolError> {
@@ -236,7 +252,8 @@ fn remember(identity: [u8; 32], reader: &Reader) {
 pub(crate) fn expected_plan() -> ProtocolError {
     ProtocolError::new(
         ErrorCode::ValidationError,
-        "a query of an OLAP table is a plan",
+        "a query of an OLAP table is a plan, and the next part of its result is asked for at \
+         /v1/operations",
         Outcome::NotApplied,
     )
 }

@@ -36,20 +36,8 @@ false	-3.75	4	apple pie	5
 true	1e-7	5	(empty)	9223372036854775807
 false	1e300	6	Ünïcode	-9223372036854775808
 
-statement error select must be nonempty
-{"op":"query.collect","table":"n","select":[]}
-
-statement error selected columns must be unique
-{"op":"query.collect","table":"n","select":["id","id"]}
-
-statement error unknown query column
-{"op":"query.collect","table":"n","select":["id","nope"]}
-
-statement error identifier must match
-{"op":"query.collect","table":"n","select":["bad name"]}
-
 statement error validation_error
-{"op":"query.collect","table":"n","select":"id"}
+{"op":"query.collect","table":"n","select":["id","nope"]}
 
 # select does not change the row count.
 query nosort

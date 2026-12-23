@@ -19,8 +19,8 @@ const MIB: u64 = 1 << 20;
 struct Store {
     inner: Fake,
     next_partition: std::sync::Mutex<Option<Arc<ReadGate>>>,
-    partition_denied: AtomicBool,
-    partition_unavailable: AtomicBool,
+    denied: AtomicBool,
+    unavailable: AtomicBool,
     lose_close_ack: AtomicBool,
     clock: AtomicU64,
     next_commit_ack: std::sync::Mutex<Option<Arc<ReadGate>>>,
@@ -28,9 +28,7 @@ struct Store {
 impl ObjectStore for Store {
     async fn get(&self, key: &str) -> Result<Download, StorageError> {
         if key.ends_with(".parquet") {
-            if self.partition_denied.load(Ordering::Acquire)
-                || self.partition_unavailable.load(Ordering::Acquire)
-            {
+            if self.denied.load(Ordering::Acquire) || self.unavailable.load(Ordering::Acquire) {
                 return Err(StorageError::Unavailable);
             }
             let gate = self.next_partition.lock().unwrap().take();
@@ -43,8 +41,11 @@ impl ObjectStore for Store {
     }
 
     async fn authorize_get(&self, key: &str) -> Result<(), ObjectAccessError> {
-        if key.ends_with(".parquet") && self.partition_denied.load(Ordering::Acquire) {
+        if self.denied.load(Ordering::Acquire) {
             return Err(ObjectAccessError::Denied);
+        }
+        if self.unavailable.load(Ordering::Acquire) {
+            return Err(ObjectAccessError::Storage(StorageError::Unavailable));
         }
         self.get(key)
             .await
@@ -140,10 +141,9 @@ fn open(run: Uuid, table_id: Uuid, depth: u8) -> Open {
     Open {
         request_id: nabedra_rt::ids::uuid_v4(),
         expected_run_id: run,
-        table_id,
-        query: serde_json::from_value(json!({
-            "select": null, "filter": null, "group_by": null, "aggregates": null, "order_by": null, "limit": null,
-        }))
+        plan: serde_json::from_value(
+            json!({"version": 2, "from": {"table": table_id}, "steps": []}),
+        )
         .unwrap(),
         batch_rows: 3,
         prefetch_batches: depth,
@@ -179,47 +179,42 @@ async fn renewable_stream_read_rechecks_protection_on_same_sequence_replay() {
         .admit_renewable_stream_pin(table, pin, initial)
         .await
         .unwrap();
-    let scan = Arc::new(PinnedScan::from_reader_pin(captured, open.query.clone()).unwrap());
-    let source = driver.source(None).await.unwrap();
-    let first = initial_cursor(
-        &driver,
-        authority,
-        &source,
-        &scan,
-        &ReadFence {
-            expires_at: u64::MAX,
-            dependency: None,
-            renewable: Some((table, pin)),
-        },
-        0,
-        1,
-    )
-    .await
-    .unwrap();
+    let scan = Arc::new(PinnedPlan {
+        plan: open.plan.clone(),
+        pins: vec![captured],
+    });
     let (digest, body) = accepted_body(&open).unwrap();
     let id = nabedra_rt::ids::uuid_v4();
-    let entry = stream_entry(
-        authority,
-        None,
-        digest,
-        body,
-        Key {
-            scope: Scope::from_context(None).unwrap(),
-            id: open.request_id,
-        },
-        &open,
-        Opened {
+    let stream = Stream {
+        opened: Opened {
             stream_id: id,
             run_id: run,
             prefetch_batches: 0,
             expires_at: u64::MAX,
         },
-        scan,
-        first,
-        now_ms(),
-        std::num::NonZeroU64::new(3_600_000),
-    )
-    .unwrap();
+        batch_rows: open.batch_rows,
+        format: open.format,
+        drop_last: open.drop_last,
+        first: Place::start(0, 1),
+        checkpoint: None,
+        configured_idle_ms: std::num::NonZeroU64::new(3_600_000),
+        continued: false,
+    };
+    let entry = Entry {
+        key: Key {
+            scope: Scope::from_context(None).unwrap(),
+            id: open.request_id,
+        },
+        run,
+        version: Version::advance(None, authority.term).unwrap(),
+        identity: digest,
+        accepted_request: Some(body),
+        context: None,
+        scan: Some(scan),
+        idle_at: stream.idle_deadline(now_ms()).unwrap(),
+        kind: Kind::Stream(stream),
+        closed_at: None,
+    };
     commit_open(driver.clone(), authority, entry, None)
         .await
         .unwrap();
@@ -383,7 +378,10 @@ async fn st03_prefetch_window_and_egress_lifetime() {
         };
         assert_eq!(
             serde_json::from_slice::<Value>(&delivery.bytes).unwrap(),
-            json!({"rows": [{"id": 0, "text": "row-0"}, {"id": 1, "text": "row-1"}, {"id": 2, "text": "row-2"}]})
+            json!({
+                "columns": [["id", "int"], ["text", "text"]],
+                "values": [[0, 1, 2], ["row-0", "row-1", "row-2"]]
+            })
         );
         settled(&activity).await;
         assert_eq!(ready(&activity), (1..=u64::from(depth)).collect::<Vec<_>>());
@@ -611,6 +609,18 @@ impl Driver for GrantDriver {
     }
 }
 
+/// Waits until a thread of the worker asks the bucket for a file, with the answer still open.
+async fn until_read_begins<T>(
+    gate: &ReadGate,
+    answer: std::pin::Pin<&mut impl Future<Output = T>>,
+) {
+    let begun = nabedra_rt::time::timeout(Duration::from_secs(5), gate.entered.acquire());
+    tokio::select! {
+        begun = begun => begun.expect("the file was not asked for").unwrap().forget(),
+        _ = answer => panic!("the answer came without its file"),
+    }
+}
+
 #[tokio::test]
 async fn st04_blocked_stream_cannot_publish_after_hard_expiry() {
     let (engine, threads, run, table) = seeded().await;
@@ -628,8 +638,7 @@ async fn st04_blocked_stream_cannot_publish_after_hard_expiry() {
     let Reply::SnapshotOpened(snapshot) = ask(Request::OpenSnapshot(OpenSnapshot {
         request_id: nabedra_rt::ids::uuid_v4(),
         expected_run_id: run,
-        table_id: table,
-        query: body.query.clone(),
+        plan: body.plan.clone(),
         shards: 1,
     }))
     .await
@@ -650,14 +659,7 @@ async fn st04_blocked_stream_cannot_publish_after_hard_expiry() {
         id: body.request_id,
     };
     let record = local.registry.get(&key).unwrap();
-    let pin = record
-        .entry
-        .scan
-        .as_ref()
-        .unwrap()
-        .durable_pin()
-        .unwrap()
-        .pin_id();
+    let pin = record.entry.scan.as_ref().unwrap().pins[0].pin_id();
 
     let storage = engine.storage();
     operation(&engine, "table.drop", json!({"table_id": table})).await;
@@ -665,11 +667,7 @@ async fn st04_blocked_stream_cannot_publish_after_hard_expiry() {
     *storage.backend().next_partition.lock().unwrap() = Some(gate.clone());
     let batch = ask(request(&opened, 0));
     tokio::pin!(batch);
-    assert!(futures_util::poll!(&mut batch).is_pending());
-    gate.entered
-        .try_acquire()
-        .expect("batch did not start its shard GET")
-        .forget();
+    until_read_begins(&gate, batch.as_mut()).await;
 
     storage
         .backend()
@@ -723,8 +721,7 @@ async fn st04_open_reply_rechecks_deadline_after_replica_wait() {
     let body = OpenSnapshot {
         request_id: nabedra_rt::ids::uuid_v4(),
         expected_run_id: run,
-        table_id: table,
-        query: open(run, table, 0).query,
+        plan: open(run, table, 0).plan,
         shards: 1,
     };
     let key = Key {
@@ -751,12 +748,12 @@ async fn st04_open_reply_rechecks_deadline_after_replica_wait() {
         .store(record.entry.hard_expires_at(), Ordering::Release);
     gate.release.add_permits(1);
     assert_eq!(reply.await.unwrap_err(), Error::expired());
-    let pin = record.entry.scan.as_ref().unwrap().durable_pin().unwrap();
+    let pin = &record.entry.scan.as_ref().unwrap().pins[0];
     reclaim_expired(&driver, record.clone()).await.unwrap();
     // Closing on the faster clock must honor the same grace as expiry.
     let authority = driver.authority().await.unwrap();
     assert!(
-        !release_stream_pin(&driver, authority, &record, Some(&key))
+        !release_stream_pin(&driver, authority, &record, pin, Some(&key))
             .await
             .unwrap()
     );
@@ -826,16 +823,15 @@ async fn st04_managed_stream_rechecks_revoked_object_access() {
     let context = managed("stream-worker-test", "synthetic-secret");
     let ask = |request| call(driver.clone(), request, Some(context.clone()));
     let backend = engine.storage().backend();
-    let denied = &backend.partition_denied;
-    let unavailable = &backend.partition_unavailable;
+    let denied = &backend.denied;
+    let unavailable = &backend.unavailable;
     let scope = Scope::from_context(Some(&context)).unwrap();
 
     let mut body = open(run, table, 1);
     let Reply::SnapshotOpened(snapshot) = ask(Request::OpenSnapshot(OpenSnapshot {
         request_id: nabedra_rt::ids::uuid_v4(),
         expected_run_id: run,
-        table_id: table,
-        query: body.query.clone(),
+        plan: body.plan.clone(),
         shards: 1,
     }))
     .await
@@ -935,7 +931,7 @@ async fn st04_managed_stream_rechecks_revoked_object_access() {
         panic!("authorized successor batch was unavailable");
     };
     let frame: Value = serde_json::from_slice(&successor.bytes).unwrap();
-    assert_eq!(frame["rows"][0]["id"], 3);
+    assert_eq!(frame["values"][0][0], 3);
     drop(successor);
     drop(local);
     threads.shutdown().await.unwrap();
@@ -1002,7 +998,7 @@ async fn st03_replica_byte_ceiling_and_expiry_release() {
     // Expiration alone cannot free the replica's snapshot. Complete the
     // scheduler's durable release before compacting this replica.
     let pending = registry.expired_pin(None, expiry).unwrap();
-    let pin = pending.entry.scan.as_ref().unwrap().durable_pin().unwrap();
+    let pin = &pending.entry.scan.as_ref().unwrap().pins[0];
     engine
         .storage()
         .release_reader_pin(table, pin.pin_id())
@@ -1024,7 +1020,7 @@ async fn st03_replica_byte_ceiling_and_expiry_release() {
     );
     registry.forget_expired_pin(
         &entry.key.scope,
-        entry.scan.as_ref().unwrap().durable_pin().unwrap(),
+        &entry.scan.as_ref().unwrap().pins[0],
         u64::MAX,
     );
     registry.reap(u64::MAX);
@@ -1058,13 +1054,7 @@ async fn old_term_pin_release(expire: bool) {
     ));
     let checkpoint = old.registry.get(&key).unwrap();
     checkpoint.activity.reader.lock().unwrap().take();
-    let pin = checkpoint
-        .entry
-        .scan
-        .as_ref()
-        .unwrap()
-        .durable_pin()
-        .unwrap();
+    let pin = &checkpoint.entry.scan.as_ref().unwrap().pins[0];
     new.registry.set_run(run, false).unwrap();
     let mut recovered = checkpoint.entry.clone();
     if expire {
@@ -1087,11 +1077,7 @@ async fn old_term_pin_release(expire: bool) {
     *storage.backend().next_partition.lock().unwrap() = Some(gate.clone());
     let demand = old.call(&engine, run, request(&opened, 1));
     tokio::pin!(demand);
-    assert!(futures_util::poll!(&mut demand).is_pending());
-    gate.entered
-        .try_acquire()
-        .expect("old coordinator did not reach the partition read")
-        .forget();
+    until_read_begins(&gate, demand.as_mut()).await;
 
     let next = CatalogFence {
         run_id: run,

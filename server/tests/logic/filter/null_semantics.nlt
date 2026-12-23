@@ -23,18 +23,6 @@ statement error validation_error
 statement error validation_error
 {"op":"table.insert_many","table":"n","rows":[{"id":7,"x":1,"s":"a","f":null,"b":true}]}
 
-# A null select, filter, order_by or limit means "absent".
-query nosort
-{"op":"query.count","table":"n","query":{"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":null}}
-----
-6
-
-query nosort label-all
-{"op":"query.collect","table":"n","query":{"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":null}}
-
-query nosort label-all
-{"op":"query.collect","table":"n"}
-
 # Every row has every column, so no rendered value is NULL.
 query nosort hash
 {"op":"query.collect","table":"n"}

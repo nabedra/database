@@ -64,7 +64,7 @@ async fn data(engine: &Engine<Fake>, name: &str, payload: Value) -> Value {
 }
 
 #[tokio::test]
-async fn parsed_workflow_dispatches_all_fifteen_wire_shapes() {
+async fn parsed_workflow_dispatches_every_table_operation() {
     let (engine, workers) = fixture().await;
     let table = data(&engine, "table.create", create("items")).await;
     assert_eq!(table["name"], "items");
@@ -76,21 +76,6 @@ async fn parsed_workflow_dispatches_all_fifteen_wire_shapes() {
     assert_eq!(
         data(&engine, "table.get", json!({"table_id":id,"key":1})).await,
         Value::Null
-    );
-    let empty_query = json!({"table_id":id,"query":{"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":null}});
-    assert_eq!(
-        data(&engine, "query.collect", empty_query.clone()).await,
-        json!([])
-    );
-    assert_eq!(
-        data(&engine, "query.count", empty_query.clone()).await,
-        json!("0")
-    );
-    assert!(
-        data(&engine, "query.explain", empty_query)
-            .await
-            .as_str()
-            .is_some_and(|s| !s.is_empty())
     );
     let alpha = data(&engine, "table.create", create("alpha")).await;
     assert_eq!(
@@ -164,17 +149,6 @@ async fn parsed_workflow_dispatches_all_fifteen_wire_shapes() {
         data(&engine, "table.delete", json!({"table_id":id,"key":3})).await,
         json!(false)
     );
-    let query = json!({"table_id":id,"query":{"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":null}});
-    assert_eq!(
-        data(&engine, "query.collect", query.clone()).await,
-        json!([{"id":1,"text":"updated"},{"id":2,"text":"two"}])
-    );
-    assert_eq!(
-        data(&engine, "query.count", query.clone()).await,
-        json!("2")
-    );
-    let explain = data(&engine, "query.explain", query).await;
-    assert!(explain.as_str().is_some_and(|s| !s.is_empty()));
     assert_eq!(
         data(&engine, "table.drop", json!({"table_id":id})).await,
         Value::Null

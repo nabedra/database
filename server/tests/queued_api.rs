@@ -151,14 +151,8 @@ async fn q02_q04_f03_task_admission_precedes_acceptance_and_actor_memory_survive
         assert_eq!(pool.scheduler().usage()[0].2, base);
         drop(settlement);
         let pending_base = pool.scheduler().usage()[0].2;
-        let (accepted, actor) = submit_paused_create(
-            app.clone(),
-            engine.storage(),
-            namespace,
-            id,
-            body.clone(),
-        )
-        .await;
+        let (accepted, actor) =
+            submit_paused_create(app.clone(), engine.storage(), namespace, id, body.clone()).await;
         assert_eq!(accepted["run_id"], run.to_string());
         drop(accepted);
         assert!(
@@ -211,14 +205,8 @@ async fn q04_q05_u01_accepted_work_outlives_its_transport_and_deduplicates() {
     .unwrap();
     let id = Uuid::new_v4();
     let body = create(id, "items");
-    let (receipt, actor) = submit_paused_create(
-        app.clone(),
-        engine.storage(),
-        namespace,
-        id,
-        body.clone(),
-    )
-    .await;
+    let (receipt, actor) =
+        submit_paused_create(app.clone(), engine.storage(), namespace, id, body.clone()).await;
     let path = format!(
         "/v1/requests/{}/{}",
         receipt["run_id"].as_str().unwrap(),
@@ -458,11 +446,7 @@ async fn r05_cold_fence_prevents_a_paused_local_read_from_settling_as_success() 
     )
     .await;
     assert_eq!(status, 200);
-    let head = engine
-        .storage()
-        .load_table_head(table)
-        .await
-        .unwrap();
+    let head = engine.storage().load_table_head(table).await.unwrap();
     let read = gate_read(
         engine.storage(),
         namespace,
@@ -571,7 +555,7 @@ async fn a01_local_fixed_worker_explicitly_rejects_provisioning_without_changing
 }
 
 #[tokio::test]
-async fn q06_collect_must_fit_the_same_receipt_budget_on_both_routes() {
+async fn q06_large_rows_come_in_parts() {
     use nabedra_database_server::protocol::MAX_BODY_BYTES;
 
     let storage = Storage::new(Fake::default(), Namespace::new("receipt-budget/").unwrap());
@@ -605,107 +589,38 @@ async fn q06_collect_must_fit_the_same_receipt_budget_on_both_routes() {
     .await;
     assert_eq!(status, 200, "{created}");
     let table_id = &created["data"]["id"];
-    let id = Uuid::new_v4();
-    let run = Uuid::new_v4();
-    let data = json!([{"payload":""},{"payload":""}]);
-    let response_bytes = serde_json::to_vec(&json!({"request_id":id,"data":data}))
-        .unwrap()
-        .len();
-    let receipt_bytes = serde_json::to_vec(&json!({"request_id":id,"run_id":run,
-        "state":"succeeded","result":data,"error":null}))
-    .unwrap()
-    .len();
-    let query = |request_id| {
-        json!({"request_id":request_id,"operation":"query.collect",
-        "payload":{"table_id":table_id,"query":{"select":["payload"],"filter":null,
-                                               "group_by":null,"aggregates":null,
-                                               "order_by":null,"limit":null}}})
-    };
-    let write = |operation, row, bytes| {
-        json!({"request_id":Uuid::new_v4(),"operation":operation,
-        "payload":{"table_id":table_id,"row":{"id":row,"payload":"x".repeat(bytes)}}})
-    };
+    // Each row is larger than a part of a result, so it is one alone.
     let half = MAX_BODY_BYTES / 2;
-    assert_eq!(
-        send(
-            app.clone(),
-            operations,
-            Some(write("table.insert", 1, half)),
-            token
-        )
-        .await
-        .0,
-        200,
-    );
-    assert_eq!(
-        send(
-            app.clone(),
-            operations,
-            Some(write("table.insert", 2, half - receipt_bytes)),
-            token
-        )
-        .await
-        .0,
-        200,
-    );
-
-    for (path, receipt) in [(operations, false), (receipts, true)] {
-        let (status, value) = send(app.clone(), path, Some(query(Uuid::new_v4())), token).await;
-        if receipt {
-            assert_eq!(status, 202);
-            let path = format!(
-                "/v1/requests/{}/{}",
-                value["run_id"].as_str().unwrap(),
-                value["request_id"].as_str().unwrap()
-            );
-            let value = terminal(app.clone(), &path).await;
-            assert_eq!(value["state"], "succeeded");
-            assert_eq!(serde_json::to_vec(&value).unwrap().len(), MAX_BODY_BYTES);
-        } else {
-            assert_eq!(status, 200);
-            assert_eq!(
-                serde_json::to_vec(&value).unwrap().len(),
-                MAX_BODY_BYTES - (receipt_bytes - response_bytes)
-            );
-        }
+    let text = |row: i64| row.to_string().repeat(half);
+    for row in [1, 2] {
+        let write = json!({"request_id":Uuid::new_v4(),"operation":"table.insert",
+            "payload":{"table_id":table_id,"row":{"id":row,"payload":text(row)}}});
+        let (status, value) = send(app.clone(), operations, Some(write), token).await;
+        assert_eq!(status, 200, "{value}");
     }
 
-    assert_eq!(
-        send(
-            app.clone(),
-            operations,
-            Some(write("table.upsert", 2, half - response_bytes)),
-            token
-        )
-        .await
-        .0,
-        200,
-    );
-    let (status, error) = send(app.clone(), operations, Some(query(Uuid::new_v4())), token).await;
-    assert_eq!(status, 413);
-    assert_eq!(error["error"]["code"], "limit_exceeded");
-    let (status, value) = send(app.clone(), receipts, Some(query(Uuid::new_v4())), token).await;
-    assert_eq!(status, 202);
+    let collect = |payload| json!({"request_id":Uuid::new_v4(),"operation":"query.collect","payload":payload});
+    let plan = json!({"plan":{"version":2,"from":{"table":table_id},"steps":[]}});
+    let (status, value) = send(app.clone(), receipts, Some(collect(plan.clone())), token).await;
+    assert_eq!(status, 202, "{value}");
     let path = format!(
         "/v1/requests/{}/{}",
         value["run_id"].as_str().unwrap(),
         value["request_id"].as_str().unwrap()
     );
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let (status, value) = send(app.clone(), &path, None, token).await;
-            if status == 200 && matches!(value["state"].as_str(), Some("queued" | "running")) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-                continue;
-            }
-            assert_eq!(status, 413);
-            assert_eq!(value["error"]["code"], "limit_exceeded");
-            assert_eq!(value["error"]["outcome"], "not_applied");
-            break;
-        }
-    })
-    .await
-    .unwrap();
+    let kept = terminal(app.clone(), &path).await;
+    assert_eq!(kept["state"], "succeeded");
+    assert_eq!(kept["result"]["values"], json!([[1], [text(1)]]));
+
+    let mut ask = plan;
+    for row in [1, 2] {
+        let (status, value) = send(app.clone(), operations, Some(collect(ask)), token).await;
+        assert_eq!(status, 200, "{value}");
+        let part = &value["data"];
+        assert_eq!(part["values"], json!([[row], [text(row)]]));
+        assert_eq!(part["next"].is_null(), row == 2, "{}", part["next"]);
+        ask = json!({"next":part["next"]});
+    }
     tasks.drain().await;
     threads.shutdown().await.unwrap();
 }

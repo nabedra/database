@@ -354,20 +354,6 @@ impl<B: ObjectStore> RangeIndex<'_, B> {
         Ok(Some(leaf.resolve(&self.io, self.endpoint_budget()).await?))
     }
 
-    pub(crate) async fn object_at_position(
-        &self,
-        position: &RangeIndexPosition,
-    ) -> Result<Option<(ObjectKey, Option<RangeIndexPosition>)>, StorageError> {
-        let Some(leaf) = self.leaf_at_position(position).await? else {
-            return Ok(None);
-        };
-        let object = ObjectKey::parse_partition(&leaf.object, self.io.table_id)?;
-        let upper = leaf.upper.map(|endpoint| RangeIndexPosition {
-            endpoint: Some(endpoint),
-        });
-        Ok(Some((object, upper)))
-    }
-
     pub(crate) fn retain_range_copy(
         &self,
         lower: Option<&Key>,

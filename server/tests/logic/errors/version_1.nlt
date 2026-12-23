@@ -1,0 +1,70 @@
+# name: errors/version_1
+require oltp
+
+# What the queries of version 1 refuse, and what they take, that a plan doesn't.
+
+statement ok
+{"op":"table.create","name":"n","schema":{"id":"int64","x":"int64","s":"utf8","f":"float64","b":"bool"},"key":"id","format":"parquet"}
+
+statement ok
+{"op":"table.insert_many","table":"n","rows":[{"id":1,"x":-5,"s":"apple","f":-0.0,"b":true},{"id":2,"x":0,"s":"Banana","f":0.0,"b":false},{"id":3,"x":5,"s":"cherry","f":2.5,"b":true},{"id":4,"x":5,"s":"apple pie","f":-3.75,"b":false},{"id":5,"x":9223372036854775807,"s":"","f":1e-7,"b":true},{"id":6,"x":-9223372036854775808,"s":"Ünïcode","f":1e300,"b":false}]}
+
+statement error validation_error
+{"op":"query.count","table":"n","filter":{"op":"not","arg":{"op":"not","arg":{"op":"not","arg":{"op":"not","arg":{"op":"not","arg":{"op":"not","arg":{"op":"not","arg":{"op":"not","arg":{"op":"not","arg":{"op":"not","arg":{"op":"not","arg":{"op":"not","arg":{"op":"not","arg":{"op":"not","arg":{"op":"not","arg":{"op":"not","arg":{"op":"not","arg":{"op":"not","arg":{"op":"not","arg":{"op":"not","arg":{"op":"not","arg":{"op":"not","arg":{"op":"not","arg":{"op":"not","arg":{"op":"not","arg":{"op":"not","arg":{"op":"not","arg":{"op":"not","arg":{"op":"not","arg":{"op":"not","arg":{"op":"not","arg":{"op":"not","arg":{"op":"eq","column":"id","value":1}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}
+
+statement error bool supports only eq and ne
+{"op":"query.collect","table":"n","filter":{"op":"gt","column":"b","value":false}}
+
+statement error bool supports only eq and ne
+{"op":"query.count","table":"n","filter":{"op":"le","column":"b","value":true}}
+
+statement error scalar must match exact column type
+{"op":"query.collect","table":"n","filter":{"op":"eq","column":"b","value":1}}
+
+statement error scalar must match exact column type
+{"op":"query.collect","table":"n","filter":{"op":"eq","column":"f","value":0}}
+
+statement error logical args must be nonempty
+{"op":"query.collect","table":"n","filter":{"op":"and","args":[]}}
+
+statement error logical args must be nonempty
+{"op":"query.collect","table":"n","filter":{"op":"or","args":[]}}
+
+query nosort
+{"op":"query.collect","table":"n","select":["id"],"limit":99999999999999999999999999}
+----
+1
+2
+3
+4
+5
+6
+
+statement error validation_error
+{"op":"query.collect","table":"n","order_by":{"column":"x"}}
+
+statement error validation_error
+{"op":"query.collect","table":"n","order_by":{"column":"x","desc":"yes"}}
+
+statement error select must be nonempty
+{"op":"query.collect","table":"n","select":[]}
+
+statement error selected columns must be unique
+{"op":"query.collect","table":"n","select":["id","id"]}
+
+statement error identifier must match
+{"op":"query.collect","table":"n","select":["bad name"]}
+
+statement error validation_error
+{"op":"query.collect","table":"n","select":"id"}
+
+query nosort
+{"op":"query.count","table":"n","query":{"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":null}}
+----
+6
+
+query nosort label-all
+{"op":"query.collect","table":"n","query":{"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":null}}
+
+query nosort label-all
+{"op":"query.collect","table":"n"}

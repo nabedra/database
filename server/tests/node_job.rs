@@ -22,9 +22,6 @@ fn job(task: Value) -> Value {
 fn file() -> Value {
     json!({"kind":"legacy","payload":{"object":"tables/00000000-0000-0000-0000-000000000006/00000000-0000-0000-0000-000000000007.parquet","row_count":1}})
 }
-fn query() -> Value {
-    json!({"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":null})
-}
 fn result(j: &Value, result: Value) -> Value {
     let mut r = j.clone();
     r.as_object_mut().unwrap().remove("table");
@@ -38,14 +35,6 @@ fn task_and_result_round_trips_preserve_scalar_types() {
         (
             json!({"kind":"get","payload":{"file":file(),"key":1}}),
             json!({"kind":"get","payload":{"source_rows":1,"source_payload_bytes":64,"found":true}}),
-        ),
-        (
-            json!({"kind":"collect","payload":{"file":file(),"query":query()}}),
-            json!({"kind":"collect","payload":{"source_rows":1,"source_payload_bytes":64,"matched_rows":1}}),
-        ),
-        (
-            json!({"kind":"count","payload":{"file":file(),"query":query()}}),
-            json!({"kind":"count","payload":{"source_rows":1,"source_payload_bytes":64,"matched_rows":1}}),
         ),
         (
             json!({"kind":"prepare","payload":{"file":null,"range":{"lower":null,"upper":null},"mutation":{"kind":"insert","payload":{"table_id":"00000000-0000-0000-0000-000000000006","row":{"id":1,"score":-0.0}}},"target_bytes":1024}}),
@@ -71,11 +60,11 @@ fn task_and_result_round_trips_preserve_scalar_types() {
 }
 #[test]
 fn rejects_mismatch_and_invalid_control_records() {
-    let jv = job(json!({"kind":"count","payload":{"file":file(),"query":query()}}));
+    let jv = job(json!({"kind":"get","payload":{"file":file(),"key":1}}));
     let j = parse_job(&serde_json::to_vec(&jv).unwrap()).unwrap();
     let good = result(
         &jv,
-        json!({"kind":"count","payload":{"source_rows":1,"source_payload_bytes":64,"matched_rows":1}}),
+        json!({"kind":"get","payload":{"source_rows":1,"source_payload_bytes":64,"found":true}}),
     );
     for (field, value) in [
         ("ordinal", json!(1)),
@@ -83,7 +72,7 @@ fn rejects_mismatch_and_invalid_control_records() {
         ("job_id", json!("00000000-0000-0000-0000-000000000009")),
         (
             "result",
-            json!({"kind":"get","payload":{"source_rows":1,"source_payload_bytes":64,"found":false}}),
+            json!({"kind":"prepared","payload":{"effect":{"kind":"null","payload":{}},"replacement_count":0}}),
         ),
     ] {
         let mut bad = good.clone();

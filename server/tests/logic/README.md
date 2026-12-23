@@ -85,7 +85,8 @@ request the same way:
 4. For `query.collect`, `query.count` and `query.explain` without a `query`
    key, the runner moves `select`, `filter`, `order_by` and `limit` into
    `query`, and sets each missing one to `null`. With a `query` key, the payload
-   is sent as written, which lets a file test malformed queries.
+   is sent as written, which lets a file test malformed queries. The Rust runner writes the same query as
+   a plan (`orm/contract/olap/PLAN.md`), sorted by the asked column and then by the primary key.
 
 A successful `table.create` records the table ID under the logical name.
 

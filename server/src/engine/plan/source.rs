@@ -10,7 +10,13 @@ use crate::{
     worker_pool::WorkerPool,
 };
 use bytes::Bytes;
-use std::{collections::BTreeMap, marker::PhantomData, num::NonZeroUsize, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    marker::PhantomData,
+    num::NonZeroUsize,
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
 use uuid::Uuid;
 
 /// Something that keeps a connection to the bucket.
@@ -65,19 +71,25 @@ async fn download<B: ObjectStore>(
     Ok(object.bytes.into())
 }
 
+/// The bytes of a file, once they match its digest.
+fn verified(
+    bytes: Bytes,
+    shard: &IndexedShard,
+    before: Duration,
+) -> Result<(Bytes, Duration), ProtocolError> {
+    shard.verify_bytes(&bytes).map_err(|_| unreadable())?;
+    Ok((bytes, before))
+}
+
 impl<B: ObjectStore + 'static, S: Store<B>> Bucket for Remote<B, S> {
     fn ask(&self, table: &TableDescriptor, shard: &IndexedShard) -> Coming {
         let (store, table, shard) = (self.store.clone(), table.id, shard.clone());
-        let check = move |bytes: Bytes, shard: &IndexedShard| {
-            shard.verify_bytes(&bytes).map_err(|_| unreadable())?;
-            Ok(bytes)
-        };
         #[cfg(feature = "sim")]
         if nabedra_rt::sim::world().is_some() {
             return Box::new(move || {
                 let bytes =
                     nabedra_rt::task::block_on_inline(download(store.storage(), table, &shard))?;
-                check(bytes, &shard)
+                verified(bytes, &shard, Duration::ZERO)
             });
         }
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
@@ -87,8 +99,57 @@ impl<B: ObjectStore + 'static, S: Store<B>> Bucket for Remote<B, S> {
         });
         Box::new(move || {
             let (bytes, shard) = receiver.recv().map_err(|_| unreadable())??;
-            check(bytes, &shard)
+            verified(bytes, &shard, Duration::ZERO)
         })
+    }
+}
+
+/// A bucket of which some files came before the query took a thread, so a small query never keeps a
+/// thread waiting.
+pub(super) struct Warm {
+    rest: Arc<dyn Bucket>,
+    files: Mutex<BTreeMap<String, Coming>>,
+}
+
+impl Warm {
+    /// Fetches the files that there is memory for.
+    pub async fn new<B: ObjectStore>(
+        rest: Arc<dyn Bucket>,
+        storage: &Storage<B>,
+        pool: &WorkerPool,
+        files: Vec<(Uuid, IndexedShard)>,
+    ) -> Result<Self, ProtocolError> {
+        let each = files.into_iter().filter_map(|(table, shard)| {
+            let charge = pool
+                .scheduler()
+                .charge_memory(0, shard.file.byte_size)
+                .ok()?;
+            Some(async move {
+                let start = nabedra_rt::time::now_std();
+                let bytes = download(storage, table, &shard).await?;
+                let before = nabedra_rt::time::elapsed(start);
+                let object = shard.file.object.clone();
+                let coming: Coming = Box::new(move || {
+                    // The query has counted the file by now.
+                    drop(charge);
+                    verified(bytes, &shard, before)
+                });
+                Ok::<_, ProtocolError>((object, coming))
+            })
+        });
+        let files = futures_util::future::try_join_all(each).await?;
+        Ok(Self {
+            rest,
+            files: Mutex::new(files.into_iter().collect()),
+        })
+    }
+}
+
+impl Bucket for Warm {
+    fn ask(&self, table: &TableDescriptor, shard: &IndexedShard) -> Coming {
+        let mut files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
+        let ready = files.remove(&shard.file.object);
+        ready.unwrap_or_else(|| self.rest.ask(table, shard))
     }
 }
 

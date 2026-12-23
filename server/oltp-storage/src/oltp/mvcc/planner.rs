@@ -1156,6 +1156,10 @@ fn table_id(op: &Operation) -> Option<Uuid> {
         | Operation::List(_)
         | Operation::ListPage(_)
         | Operation::DescribeId(_)
+        | Operation::CollectPlan(_)
+        | Operation::Next(_)
+        | Operation::CountPlan(_)
+        | Operation::ExplainPlan(_)
         | Operation::AddColumn(_)
         | Operation::DropColumn(_) => None,
     }

@@ -16,6 +16,7 @@ fn table() -> TableDescriptor {
 fn query(filter: Value, limit: Value) -> Value {
     json!({"select":null,"filter":filter,"group_by":null,"aggregates":null,"order_by":null,"limit":limit})
 }
+#[cfg(feature = "oltp")] // it asks with queries of version 1
 #[test]
 fn operation_roundtrips_and_error_envelopes() {
     let row = json!({"id":"a","age":24,"score":1.5,"active":true});
@@ -240,6 +241,7 @@ fn schema_rows_and_exact_scalars() {
     assert!(validate_scalar(&Scalar::Float64(f64::NAN), &ColumnType::Float64).is_ok());
     assert!(validate_scalar(&Scalar::Int64(1), &ColumnType::Float64).is_err());
 }
+#[cfg(feature = "oltp")] // it asks with queries of version 1
 #[test]
 fn query_depth_and_limits_are_enforced() {
     let t = table();
@@ -303,6 +305,7 @@ fn query_depth_and_limits_are_enforced() {
     );
 }
 
+#[cfg(feature = "oltp")] // it asks with queries of version 1
 #[test]
 fn query_limit_accepts_unbounded_integer_wire_syntax() {
     let long_integer = "9".repeat(4096);
@@ -377,6 +380,7 @@ fn query_limit_accepts_unbounded_integer_wire_syntax() {
     }
 }
 
+#[cfg(feature = "oltp")] // it asks with queries of version 1
 #[test]
 fn scalar_syntax_survives_rows_and_nested_predicates() {
     // Lists and records are read by the type of their column, and nothing compares with them.
@@ -487,6 +491,7 @@ fn scalar_syntax_survives_rows_and_nested_predicates() {
 }
 
 /// O01/O21: request limits and scalar counts do not inherit OLAP table caps.
+#[cfg(feature = "oltp")] // it asks with queries of version 1
 #[test]
 fn count_requests_and_results_have_no_legacy_table_ceiling() {
     for n in [100_001_u64, 1 << 40, u64::MAX] {
@@ -510,6 +515,7 @@ fn count_requests_and_results_have_no_legacy_table_ceiling() {
     }
 }
 
+#[cfg(feature = "oltp")] // it asks with queries of version 1
 #[test]
 fn nullable_descriptor_rows_and_predicates_use_the_olap_wire_contract() {
     let descriptor = json!({

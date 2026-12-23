@@ -27,7 +27,7 @@ pub(crate) use explain::Report;
 pub(crate) use pages::{Part, Parts, Place, Reader, with_next};
 pub(crate) use pinned::PinnedPlan;
 pub(crate) use scan::{Bucket, Stop, Table};
-pub(crate) use serve::{Asked, collected, expected_plan, go_on, prepare};
+pub(crate) use serve::{Asked, ROW_BYTES, collected, expected_plan, go_on, prepare};
 pub(crate) use source::Store;
 use source::tables;
 pub(crate) use temp::Temp;
@@ -35,6 +35,7 @@ pub(crate) use temp::Temp;
 use crate::{
     protocol::{ErrorCode, Outcome, ProtocolError},
     scheduling::MemoryCharge,
+    storage::IndexedShard,
     worker_pool::WorkerPool,
 };
 use arrow_array::RecordBatch;
@@ -60,6 +61,10 @@ use std::{
 use tree::Tree;
 use uuid::Uuid;
 
+/// Files and bytes that a small query has at most, all fetched before it takes a thread.
+const FIRST_FILES: usize = 8;
+const FIRST_BYTES: u64 = 16 << 20;
+
 /// The tables of a query, all as they were at one moment.
 #[derive(Clone, Default)]
 pub(crate) struct Tables(Arc<BTreeMap<Uuid, Table>>, Arc<Vec<MemoryCharge>>);
@@ -74,6 +79,17 @@ impl Tables {
 impl Schemas for Tables {
     fn columns(&self, table: Uuid) -> Option<Vec<Column>> {
         self.0.get(&table).map(Table::columns)
+    }
+}
+
+impl Tables {
+    /// The same, with only the rows from a place of the result on.
+    fn after(&self, place: &Place) -> Self {
+        let mut tables = (*self.0).clone();
+        for table in tables.values_mut() {
+            *table = table.one_part(place.shard, place.shards, place.file());
+        }
+        Self(Arc::new(tables), Arc::clone(&self.1))
     }
 }
 
@@ -206,6 +222,51 @@ impl Query {
         self.tree.row_by_row()
     }
 
+    /// The files to have before the query takes a thread: all of them when they are few and small, and
+    /// otherwise the first of each table.
+    fn first_files(&self, place: Option<&Place>) -> Vec<(Uuid, IndexedShard)> {
+        fn walk(
+            tree: &Tree,
+            tables: &Tables,
+            first: &mut Vec<(Uuid, IndexedShard)>,
+            rest: &mut Vec<(Uuid, IndexedShard)>,
+        ) {
+            if let tree::Node::Scan {
+                table, read, all, ..
+            } = &tree.node
+            {
+                let files = &tables.0[table];
+                let every = files.columns();
+                let columns: Vec<_> = read.iter().map(|at| every[*at].clone()).collect();
+                let numbers = scan::chosen(files, read, &columns, all);
+                let mut one = numbers
+                    .into_iter()
+                    .map(|number| (*table, files.shards[number].clone()));
+                first.extend(one.next());
+                rest.extend(one.take(FIRST_FILES));
+            }
+            for from in tree.inputs() {
+                walk(from, tables, first, rest);
+            }
+        }
+        let tables = match place {
+            Some(place) if self.row_by_row() => self.tables.after(place),
+            _ => self.tables.clone(),
+        };
+        let (mut first, mut rest) = (Vec::new(), Vec::new());
+        walk(&self.tree, &tables, &mut first, &mut rest);
+        let bytes: u64 = first
+            .iter()
+            .chain(&rest)
+            .map(|(_, one)| one.file.byte_size)
+            .sum();
+        // A query that looks at rows one by one may end with its first file.
+        if !self.row_by_row() && first.len() + rest.len() <= FIRST_FILES && bytes <= FIRST_BYTES {
+            first.append(&mut rest);
+        }
+        first
+    }
+
     /// Runs it. Rows are made as they are asked for, on the calling thread and those that help it, so
     /// the caller is a job of the worker's pool.
     pub(crate) fn start(&self, site: &Site, away: Away) -> Result<Running, ProtocolError> {
@@ -220,12 +281,7 @@ impl Query {
             running.settle()?;
             return Ok(running);
         }
-        let mut tables = (*self.tables.0).clone();
-        for table in tables.values_mut() {
-            *table = table.one_part(place.shard, place.shards, place.file());
-        }
-        let tables = Tables(Arc::new(tables), Arc::clone(&self.tables.1));
-        self.run(site, &tables, away, true)
+        self.run(site, &self.tables.after(place), away, true)
     }
 
     fn run(

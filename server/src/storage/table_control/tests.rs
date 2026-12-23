@@ -18,7 +18,7 @@ const NS: &str = "sharded/";
 async fn warm_replayed_read_does_not_release_the_original_pin_during_drop() {
     use crate::{
         config::WorkerResources,
-        node::queue_runtime::{QueueCapture, release_settled_capture},
+        node::queue_runtime::{QueueCapture, ReadCapture, release_settled_capture},
         scheduling::ResourceScheduler,
     };
     let store = storage(SimObjectStore::new());
@@ -49,9 +49,11 @@ async fn warm_replayed_read_does_not_release_the_original_pin_during_drop() {
     release_settled_capture(
         &store,
         Some(QueueCapture::Reader {
-            table,
-            pin,
-            index: captured.snapshot().index.clone(),
+            tables: vec![ReadCapture {
+                table,
+                pin,
+                index: captured.snapshot().index.clone(),
+            }],
         }),
         next,
     )

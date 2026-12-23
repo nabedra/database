@@ -2996,8 +2996,7 @@ impl Worker {
                             let identity = context.storage_key().ok()?;
                             if context.validate(now_ms() / 1000).is_err()
                                 || scope.as_ref().is_some_and(|last| {
-                                    &identity < last
-                                        || (&identity == last && cursor.complete())
+                                    &identity < last || (&identity == last && cursor.complete())
                                 })
                             {
                                 return None;
@@ -3142,7 +3141,7 @@ impl Worker {
                             .as_ref()
                             .map_or(true, |request| request.operation.is_mutation());
                         let count = parsed.is_ok_and(|request| {
-                            matches!(request.operation, crate::protocol::Operation::Count(_))
+                            matches!(request.operation, crate::protocol::Operation::CountPlan(_))
                         });
                         // Keep dispatch state out of the pump's retry task.
                         if let Err(mut error) =
@@ -4285,12 +4284,10 @@ mod join_tests {
         let point = rows[0].clone();
         let rows = serde_json::to_value(rows).unwrap();
         let query = serde_json::json!({
-            "table_id": id(51),
-            "query": {"select": null, "filter": null, "group_by": null, "aggregates": null,
-                "order_by": null, "limit": 20},
+            "plan": {"version": 2, "from": {"table": id(51)}, "steps": [{"do": "limit", "rows": 20}]},
         });
         let get = serde_json::json!({"table_id": id(51), "key": 0});
-        let count = serde_json::json!("100000");
+        let count = serde_json::json!(100000);
         for refresh in 0..60 {
             let now = (refresh * 1_000) as u64;
             let mut results = Vec::new();

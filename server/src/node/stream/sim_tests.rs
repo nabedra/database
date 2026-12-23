@@ -15,8 +15,7 @@ use crate::{
     config::WorkerResources,
     partition_size::PartitionSize,
     storage::{
-        CatalogFence, Download, FenceTransition, KeyRange, Namespace, RangeIndexPosition,
-        StorageError, WriteCondition,
+        CatalogFence, Download, FenceTransition, KeyRange, Namespace, StorageError, WriteCondition,
         sim::{Fault, SimObjectStore},
     },
     worker_pool::WorkerThreads,
@@ -211,7 +210,7 @@ impl World {
     }
 
     /// The pinned manifest's partition objects, in scan order, with row counts.
-    async fn files(&self) -> Vec<(String, u64, RangeIndexPosition)> {
+    async fn files(&self) -> Vec<(String, u64)> {
         let storage = self.engine.storage();
         let head = storage.load_table_head(self.table).await.unwrap();
         let snapshot = head.snapshot();
@@ -226,11 +225,7 @@ impl World {
         let mut cursor = index.cursor(&range).unwrap();
         let mut files = Vec::new();
         while let Some(shard) = cursor.next().await.unwrap() {
-            files.push((
-                shard.shard.file.object,
-                shard.shard.file.row_count,
-                shard.lower_position,
-            ));
+            files.push((shard.shard.file.object, shard.shard.file.row_count));
         }
         files
     }
@@ -297,21 +292,20 @@ impl Spec {
     }
 
     fn open(&self, request_id: Uuid, run: Uuid, table: Uuid) -> Open {
-        let filter = self.range.map(|(lo, hi)| {
-            json!({"op": "and", "args": [
-                {"op": "ge", "column": "id", "value": lo},
-                {"op": "lt", "column": "id", "value": hi},
-            ]})
-        });
+        let mut steps = Vec::new();
+        if let Some((lo, hi)) = self.range {
+            steps.push(json!({"do": "where", "all": [["ge", ["col", 0], ["int", lo.to_string()]], ["lt", ["col", 0], ["int", hi.to_string()]]]}));
+            steps.push(json!({"do": "sort", "by": [["asc", ["col", 0]]]}));
+        }
+        if let Some(rows) = self.limit {
+            steps.push(json!({"do": "limit", "rows": rows}));
+        }
         Open {
             request_id,
             expected_run_id: run,
-            table_id: table,
-            query: serde_json::from_value(json!({
-                "select": null, "filter": filter,
-                "group_by": null, "aggregates": null, "order_by": if self.range.is_some() { json!({"column": "id", "desc": false}) } else { Value::Null },
-                "limit": self.limit,
-            }))
+            plan: serde_json::from_value(
+                json!({"version": 2, "from": {"table": table}, "steps": steps}),
+            )
             .unwrap(),
             batch_rows: self.batch_rows,
             prefetch_batches: self.prefetch,
@@ -349,10 +343,19 @@ impl Spec {
 
 fn decode(bytes: &[u8]) -> Result<Vec<Value>, String> {
     let value: Value = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
-    match value.get("rows") {
-        Some(Value::Array(rows)) => Ok(rows.clone()),
-        _ => Err(format!("batch is not a rows frame: {value}")),
-    }
+    let wrong = || format!("batch is not a frame of columns: {value}");
+    let list = |name| value.get(name).and_then(Value::as_array).ok_or_else(wrong);
+    let (columns, values) = (list("columns")?, list("values")?);
+    let count = values.first().and_then(Value::as_array).map_or(0, Vec::len);
+    (0..count)
+        .map(|row| {
+            let one = columns.iter().zip(values).map(|(column, values)| {
+                let name = column.get(0).and_then(Value::as_str).ok_or_else(wrong)?;
+                Ok((name.to_owned(), values.get(row).ok_or_else(wrong)?.clone()))
+            });
+            one.collect::<Result<_, String>>().map(Value::Object)
+        })
+        .collect()
 }
 
 fn retryable_error(error: &Error) -> bool {
@@ -428,7 +431,7 @@ struct Session<'w> {
     local: Local,
     request_id: Uuid,
     opened: Opened,
-    files: Vec<(String, u64, RangeIndexPosition)>,
+    files: Vec<(String, u64)>,
     /// The next sequence the client demands.
     next: u64,
     /// True when the coordinator may have committed `next` but the reply was lost.
@@ -468,7 +471,7 @@ impl<'w> Session<'w> {
             let Some(index) = self
                 .files
                 .iter()
-                .position(|(object, _, _)| key.ends_with(object))
+                .position(|(object, _)| key.ends_with(object))
             else {
                 continue;
             };
@@ -519,10 +522,7 @@ impl<'w> Session<'w> {
         let Kind::Stream(stream) = &record.entry.kind else {
             return None;
         };
-        let position = stream.checkpoint.as_ref()?.first.indexed_position()?;
-        self.files
-            .iter()
-            .position(|(_, _, lower)| lower == position)
+        Some(stream.checkpoint.as_ref()?.first.file())
     }
 
     fn receive(&mut self, sequence: u64, seen: Seen) -> Result<(), String> {

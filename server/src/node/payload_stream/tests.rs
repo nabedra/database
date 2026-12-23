@@ -220,36 +220,13 @@ async fn grouped_requests_prepared_and_grammar() {
         outcomes.push(exchange(&owners, &op, &guard, bytes, Some(job.clone())).await);
         expected.push(false);
     }
-    for kind in ["count", "collect", "error"] {
-        let mut j = serde_json::to_value(&job).unwrap();
-        if kind != "error" {
-            j["task"] = serde_json::json!({"kind":kind,"payload":{"file":j["task"]["payload"]["file"],"query":{"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":null}}});
-        }
-        let mut r = serde_json::to_value(&result).unwrap();
-        r["result"] = if kind == "error" {
-            serde_json::json!({"kind":"error","payload":{"code":"storage_unavailable","message":"unavailable"}})
-        } else {
-            serde_json::json!({"kind":kind,"payload":{"source_rows":1,"source_payload_bytes":32,"matched_rows":0}})
-        };
-        let mut bytes = Vec::new();
-        frame(&mut bytes, 1, &serde_json::to_vec(&r).unwrap());
-        if kind == "collect" {
-            frame(&mut bytes, 2, b"[]");
-            frame(&mut bytes, 4, b"");
-        }
-        frame(&mut bytes, 5, b"");
-        outcomes.push(
-            exchange(
-                &owners,
-                &op,
-                &guard,
-                bytes,
-                Some(Box::new(serde_json::from_value(j).unwrap())),
-            )
-            .await,
-        );
-        expected.push(true);
-    }
+    let mut failed = serde_json::to_value(&result).unwrap();
+    failed["result"] = serde_json::json!({"kind":"error","payload":{"code":"storage_unavailable","message":"unavailable"}});
+    let mut bytes = Vec::new();
+    frame(&mut bytes, 1, &serde_json::to_vec(&failed).unwrap());
+    frame(&mut bytes, 5, b"");
+    outcomes.push(exchange(&owners, &op, &guard, bytes, Some(job.clone())).await);
+    expected.push(true);
     for count in [None, Some(0), Some(1)] {
         let (j, r) = prepared(count);
         let rows: Vec<Row> = vec![serde_json::from_value(serde_json::json!({"id":1})).unwrap()];

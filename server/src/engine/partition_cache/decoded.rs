@@ -238,10 +238,6 @@ impl DecodedPartition {
         self.bytes
     }
 
-    pub(super) fn batches(&self) -> &[RecordBatch] {
-        &self.batches
-    }
-
     pub(super) fn row_count(&self) -> usize {
         self.row_count
     }

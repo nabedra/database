@@ -1,4 +1,5 @@
 # name: filter/type_mismatch
+require oltp
 
 statement ok
 {"op":"table.create","name":"n","schema":{"id":"int64","x":"int64","s":"utf8","f":"float64","b":"bool"},"key":"id","format":"parquet"}

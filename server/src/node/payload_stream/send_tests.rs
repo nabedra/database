@@ -59,8 +59,8 @@ async fn rows_input(
 async fn registered_results_roundtrip() {
     let (owners, threads, parent, guard) = fixture();
     let (process, op) = anchors(&owners, parent.clone(), guard.clone(), limits()).await;
-    for kind in ["get", "collect", "count", "error", "null", "zero", "one"] {
-        let (mut job, mut result) = if ["null", "zero", "one"].contains(&kind) {
+    for kind in ["get", "error", "null", "zero", "one"] {
+        let (job, mut result) = if ["null", "zero", "one"].contains(&kind) {
             prepared(match kind {
                 "null" => None,
                 "zero" => Some(0),
@@ -69,14 +69,7 @@ async fn registered_results_roundtrip() {
         } else {
             controls()
         };
-        if ["collect", "count"].contains(&kind) {
-            let mut j = serde_json::to_value(&job).unwrap();
-            j["task"] = serde_json::json!({"kind":kind,"payload":{"file":j["task"]["payload"]["file"],"query":{"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":null}}});
-            *job = serde_json::from_value(j).unwrap();
-            let mut r = serde_json::to_value(&result).unwrap();
-            r["result"] = serde_json::json!({"kind":kind,"payload":{"source_rows":1,"source_payload_bytes":32,"matched_rows":0}});
-            *result = serde_json::from_value(r).unwrap();
-        } else if kind == "error" {
+        if kind == "error" {
             let mut r = serde_json::to_value(&result).unwrap();
             r["result"] = serde_json::json!({"kind":"error","payload":{"code":"storage_unavailable","message":"unavailable"}});
             *result = serde_json::from_value(r).unwrap();

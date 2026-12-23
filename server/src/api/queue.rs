@@ -826,28 +826,23 @@ mod tests {
             .unwrap();
         assert_eq!(inserted.status, 200);
 
-        let projection = json!({
-            "select": ["id"], "filter": null, "limit": null,
-            "group_by": null, "aggregates": null,
-            "order_by": {"column": "id", "desc": false}
-        });
-        let grouped = json!({
-            "select": null, "filter": null, "limit": null, "order_by": null,
-            "group_by": ["country"],
-            "aggregates": [{"name": "events", "fn": "count", "column": null}]
-        });
+        let plan = |steps| json!({"version": 2, "from": {"table": table_id}, "steps": steps});
+        let projection = plan(json!([
+            {"do": "select", "columns": [["id", ["col", 1]]]},
+            {"do": "sort", "by": [["asc", ["col", 0]]]}
+        ]));
+        let grouped = plan(json!([
+            {"do": "select", "columns": [["country", ["col", 0]], ["events", ["count_rows"]]]}
+        ]));
         // All admissions complete on this runtime turn, before the queued
         // actors can start and release their initial receipt reservations.
         let admitted = futures_util::future::join_all((0..32).map(|client| {
-            let query = if client % 2 == 0 {
+            let plan = if client % 2 == 0 {
                 &grouped
             } else {
                 &projection
             };
-            let body = request(
-                "query.collect",
-                json!({"table_id": table_id, "query": query}),
-            );
+            let body = request("query.collect", json!({"plan": plan}));
             queue.submit(engine.clone(), body)
         }))
         .await;
@@ -873,11 +868,11 @@ mod tests {
             let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
             assert_eq!(response.status, 200, "{body}");
             let expected = if client % 2 == 0 {
-                json!([{"country": "ES", "events": "2"}])
+                json!([["ES"], [2]])
             } else {
-                json!([{"id": 1}, {"id": 2}])
+                json!([[1, 2]])
             };
-            assert_eq!(body["data"], expected);
+            assert_eq!(body["data"]["values"], expected);
         }
         threads.shutdown().await.unwrap();
     }

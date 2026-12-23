@@ -50,7 +50,7 @@ impl Place {
         }
     }
 
-    pub(super) fn file(&self) -> usize {
+    pub(crate) fn file(&self) -> usize {
         self.file as usize
     }
 }
@@ -61,6 +61,8 @@ pub(crate) struct Parts {
     pub format: ResultFormat,
     pub rows: usize,
     pub bytes: usize,
+    /// Bytes of a part with one row, which can't be divided.
+    pub row_bytes: usize,
     /// Every part but the last has all its rows, or it is an error. Otherwise it has as many as fit.
     pub exact: bool,
     /// Leaves out a last part with fewer rows.
@@ -249,9 +251,14 @@ impl Reader {
 
     fn encode(&self, rows: usize, parts: &Parts) -> Result<Vec<u8>, ProtocolError> {
         let batches = self.first(rows);
+        let most = if rows > 1 {
+            parts.bytes
+        } else {
+            parts.row_bytes
+        };
         match parts.format {
             ResultFormat::Json => {
-                let limit = parts.bytes + NO_NEXT.len();
+                let limit = most + NO_NEXT.len();
                 let mut bytes = result::json(&self.columns, &batches, None, limit)?;
                 bytes.truncate(bytes.len() - NO_NEXT.len());
                 bytes.push(b'}');
@@ -266,7 +273,7 @@ impl Reader {
                             .map_err(|error| internal(&error))?,
                     ),
                 };
-                result::arrow(&self.columns, one.as_slice(), parts.bytes)
+                result::arrow(&self.columns, one.as_slice(), most)
             }
         }
     }

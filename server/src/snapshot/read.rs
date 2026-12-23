@@ -394,10 +394,6 @@ impl ColumnFile {
         })
     }
 
-    pub(crate) fn rows(&self) -> usize {
-        self.rows
-    }
-
     /// The smallest and the largest value of a column, for each row group. Empty where the file
     /// doesn't say.
     pub(crate) fn bounds(&self, column: usize) -> Option<(ArrayRef, ArrayRef)> {
@@ -414,23 +410,6 @@ impl ColumnFile {
             statistics.row_group_mins(groups).ok()?,
             statistics.row_group_maxes(groups).ok()?,
         ))
-    }
-
-    /// Bytes of these columns in the file.
-    pub(crate) fn column_bytes(&self, columns: &[usize]) -> u64 {
-        let schema = self.metadata.parquet_schema();
-        let wanted: BTreeSet<_> = columns
-            .iter()
-            .filter_map(|column| self.logical_to_physical[*column])
-            .collect();
-        self.metadata
-            .metadata()
-            .row_groups()
-            .iter()
-            .flat_map(|group| group.columns().iter().enumerate())
-            .filter(|(leaf, _)| wanted.contains(&schema.get_column_root_idx(*leaf)))
-            .map(|(_, chunk)| chunk.uncompressed_size().max(0) as u64)
-            .sum()
     }
 
     /// Some columns, in ascending order, of some rows.
@@ -471,12 +450,6 @@ impl ColumnFile {
             schema,
             mapping,
         })
-    }
-}
-
-impl ShardBatches {
-    pub(crate) fn schema(&self) -> &Arc<Schema> {
-        &self.schema
     }
 }
 
