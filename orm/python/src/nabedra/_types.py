@@ -40,6 +40,10 @@ class Type:
         self.fields = fields
         self.model = model                # the class of a record, when a model says it
 
+    def sized(self, bits: object) -> Type | None:
+        """This kind of number with another size, or None when there is no such one."""
+        return next((kind for kind in _PLAIN.values() if kind.kind == self.kind in ("int", "float") and kind.bits == bits), None)
+
     def __eq__(self, other: object) -> bool:
         return isinstance(other, Type) and self.wire == other.wire
 
@@ -229,17 +233,20 @@ def literal(value: object, near: Type | None) -> tuple[list[object], Type] | Non
     if isinstance(value, int):
         if not -2**63 <= value < 2**63 and wanted != "decimal":
             raise QueryError(f"{value} doesn't fit in an int of 64 bits. Write Decimal(\"{value}\") and a decimal column.")
-        if wanted in (None, "int"):
-            return ["int", str(value)], INT
+        if near is None or near.kind == "int":
+            # A number too large for a small int keeps 64 bits here. Whoever asks decides if that is a mistake.
+            small = near is not None and -2**(near.bits - 1) <= value < 2**(near.bits - 1)
+            return ["int", str(value)], near if near is not None and small else INT
         if wanted == "decimal":
             return _decimal_literal(str(value))
-        return (["float", value], FLOAT) if wanted == "float" else None
+        return (["float", value], near) if wanted == "float" else None
     if isinstance(value, float):
         if wanted not in (None, "float", "int"):
             return None
+        kind = near if near is not None and near.kind == "float" else FLOAT
         if not math.isfinite(value):
-            return ["float", "NaN" if value != value else "Infinity" if value > 0 else "-Infinity"], FLOAT
-        return ["float", int(value) if value.is_integer() and abs(value) < 2**53 else value], FLOAT
+            return ["float", "NaN" if value != value else "Infinity" if value > 0 else "-Infinity"], kind
+        return ["float", int(value) if value.is_integer() and abs(value) < 2**53 else value], kind
     if isinstance(value, Decimal):
         if wanted not in (None, "decimal", "int"):
             return None

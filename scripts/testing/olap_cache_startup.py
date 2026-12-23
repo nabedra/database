@@ -16,6 +16,7 @@ from scripts.benchmark_olap_compare.services import (
 )
 
 TOKEN = "startup-fixture-token"
+COLUMNS = [["id", "int"], ["text", "text"]]
 # Defaults: 256 MiB control, 768 MiB queue/results, 604.25 MiB non-child
 # headroom, one 1024 MiB child, and one 156 MiB coordinator execution stage.
 FLOOR = (2808 << 20) + (256 << 10)
@@ -77,39 +78,33 @@ def wait_for_serve(process, port, log):
     until_ready(ready, f"{log.stem} did not become ready", seconds=30)
 
 
-def verify_case(binary, env, label, endpoint, gets, memory, expect_hit, *, historical=False):
+def verify_case(binary, env, label, endpoint, gets, memory, expect_hit):
     with ExitStack() as stack:
         process, port, log = start_case(binary, env, stack, label, endpoint, memory)
         wait_for_serve(process, port, log)
         rss = next(line.split()[1] for line in Path(f"/proc/{process.pid}/status").read_text().splitlines()
                    if line.startswith("VmRSS:"))
-        try:
-            table = operation(port, "table.create", {
-                "name": "items", "key": "id", "format": "parquet",
-                "schema": {"id": "int64", "text": "utf8"},
-            })
-        except TimeoutError:
-            if not (historical and memory == FLOOR):
-                raise
-            print(f"{label}: ready RSS {rss} KiB, first operation timed out", flush=True)
-            return
+        table = operation(port, "table.create", {
+            "name": "items", "key": "id", "format": "parquet", "columns": COLUMNS,
+        })
         identity = {"table_id": table["id"]}
         operation(port, "table.insert_many", {
-            **identity, "rows": [{"id": 1, "text": "first"}, {"id": 2, "text": "second"}],
+            **identity, "columns": ["id", "text"], "values": [[1, 2], ["first", "second"]],
         })
-        projection = {**identity, "query": {
-            "select": ["text"], "filter": {"op": "eq", "column": "id", "value": 1},
-            "group_by": None, "aggregates": None, "order_by": None, "limit": None,
-        }}
+        projection = {"plan": {"version": 2, "from": {"table": table["id"]}, "steps": [
+            {"do": "where", "all": [["eq", ["col", 0], ["int", "1"]]]},
+            {"do": "select", "columns": [["text", ["col", 1]]]},
+        ]}}
+        projected = {"columns": [["text", "text"]], "values": [["first"]], "next": None}
         before = gets.snapshot()
-        assert operation(port, "query.collect", projection) == [{"text": "first"}]
+        assert operation(port, "query.collect", projection) == projected
         cold = gets.snapshot() - before
         assert cold == 1, (label, "cold projection GETs", cold)
         before = gets.snapshot()
         assert operation(port, "table.get", {**identity, "key": 1}) == {"id": 1, "text": "first"}
         point = gets.snapshot() - before
         before = gets.snapshot()
-        assert operation(port, "query.collect", projection) == [{"text": "first"}]
+        assert operation(port, "query.collect", projection) == projected
         repeat = gets.snapshot() - before
         expected = 0 if expect_hit else 1
         assert (point, repeat) == (expected, expected), (label, point, repeat)
@@ -117,14 +112,13 @@ def verify_case(binary, env, label, endpoint, gets, memory, expect_hit, *, histo
               f"point {point} GET, repeated projection {repeat} GET", flush=True)
 
 
-def verify_binary(binary, env, endpoint, gets, kind):
-    verify_case(binary, env, f"{kind}-default", endpoint, gets, None, expect_hit=kind == "automatic")
-    verify_case(binary, env, f"{kind}-floor", endpoint, gets, FLOOR, expect_hit=False,
-                historical=kind == "historical")
+def verify_binary(binary, env, endpoint, gets):
+    verify_case(binary, env, "automatic-default", endpoint, gets, None, expect_hit=True)
+    verify_case(binary, env, "automatic-floor", endpoint, gets, FLOOR, expect_hit=False)
     with ExitStack() as stack:
-        process, _, log = start_case(binary, env, stack, f"{kind}-below-floor", endpoint, FLOOR - 1)
+        process, _, log = start_case(binary, env, stack, "automatic-below-floor", endpoint, FLOOR - 1)
         assert process.wait(timeout=15) == 1, log.read_text()
-        print(f"{kind}: one byte below the startup floor rejected", flush=True)
+        print("automatic: one byte below the startup floor rejected", flush=True)
 
 
 def current_keys(s3, bucket, prefix):
@@ -165,14 +159,15 @@ def verify_drop(binary, env, s3, *, versioned):
 
         def create(name):
             table = operation(port, "table.create", {
-                "name": name, "key": "id", "format": "parquet",
-                "schema": {"id": "int64", "text": "utf8"},
+                "name": name, "key": "id", "format": "parquet", "columns": COLUMNS,
             })
             return table["id"]
 
         def populate(table_id, text):
             row = {"id": 1, "text": text}
-            operation(port, "table.insert_many", {"table_id": table_id, "rows": [row]})
+            operation(port, "table.insert_many", {
+                "table_id": table_id, "columns": ["id", "text"], "values": [[1], [text]],
+            })
             return row
 
         def get(table_id):
@@ -227,28 +222,20 @@ def verify_drop(binary, env, s3, *, versioned):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", type=Path, help="automatic-cache binary")
-    parser.add_argument("--historical-binary", type=Path, help="immutable, historical ordinary-serve binary")
-    args = parser.parse_args()
-    if not (args.binary or args.historical_binary):
-        parser.error("supply at least one binary")
-    if args.binary:
-        cli_contract(args.binary.resolve())
+    parser.add_argument("--binary", type=Path, required=True)
+    binary = parser.parse_args().binary.resolve()
+    cli_contract(binary)
     with TemporaryDirectory(prefix="olap-cache-startup-") as directory, ExitStack() as stack:
         work = Path(directory)
         env = environment(sorted(os.sched_getaffinity(0))[:2], work, work)
         s3 = open_s3(env, stack)
         check_conditions(s3, env.bucket)
         endpoint, gets = stack.enter_context(observe_parquet_gets(env.s3_endpoint))
-        if args.historical_binary:
-            verify_binary(args.historical_binary.resolve(), env, endpoint, gets, "historical")
-        if args.binary:
-            binary = args.binary.resolve()
-            verify_binary(binary, env, endpoint, gets, "automatic")
-            verify_drop(binary, env, s3, versioned=False)
-            s3.put_bucket_versioning(Bucket=env.bucket, VersioningConfiguration={"Status": "Enabled"})
-            assert s3.get_bucket_versioning(Bucket=env.bucket)["Status"] == "Enabled"
-            verify_drop(binary, env, s3, versioned=True)
+        verify_binary(binary, env, endpoint, gets)
+        verify_drop(binary, env, s3, versioned=False)
+        s3.put_bucket_versioning(Bucket=env.bucket, VersioningConfiguration={"Status": "Enabled"})
+        assert s3.get_bucket_versioning(Bucket=env.bucket)["Status"] == "Enabled"
+        verify_drop(binary, env, s3, versioned=True)
 
 
 if __name__ == "__main__":

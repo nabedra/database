@@ -41,7 +41,8 @@ export async function right(db: Database): Promise<void> {
 
   // Rows to insert. What can be empty can be left out.
   await orders.insert({ id: "a", customerId: "c", country: "ES", price: "5.00", quantity: 1, at: "2026-01-01" })
-  await orders.insert(...rows)
+  const inserted = await orders.insertMany(rows)
+  check<Same<typeof inserted, number>>()
   await orders.update("a", { price: "6.00", coupon: null })
   await orders.upsert({ id: "a", customerId: "c", country: "ES", price: "5.00", quantity: 1n, at: "2026-01-01", coupon: "X" })
   check<Same<Awaited<ReturnType<typeof orders.get>>, (typeof rows)[number] | null>>()
@@ -87,14 +88,14 @@ export async function right(db: Database): Promise<void> {
   }).select(s => ({ size: s.size, price: s.price }))
   check<Same<Rows<typeof sized>, { size: string; price: number }>>()
   const numbers = visits.select({
-    half: Visit.id.mul(0.5), twice: Visit.id.mul(2), exact: Visit.id.mul("0.21"), ratio: Visit.id.div(2), small: Visit.small.add(Visit.small),
+    half: Visit.id.mul(0.5), twice: Visit.id.mul(2), exact: Visit.id.mul("0.21"), ratio: Visit.id.div(2), small: Visit.small.add(Visit.small), little2: Visit.small.floordiv(2), half2: Visit.small.mul(0.5),
     wide: Visit.small.add(Visit.id), light: Visit.light.mul(2), maybe: Visit.seconds.mul(Visit.score), whole: Visit.seconds.floor(),
     rest: value(1).sub(Visit.seconds), most: greatest(Visit.id, 3), little: least(Visit.score, Visit.seconds), filled: Visit.score.fillNull(0),
     case: when(Visit.paid, Visit.id), city: Visit.address.field("city"), zip: Visit.address.field("zip"), tag: Visit.tags.listGet(0),
     words: concat("a", Visit.tags.listGet(0)), n: Visit.id.nullIf(0), safe: Visit.address.field("city").toInt({ errors: "null" }),
   })
   check<Same<Rows<typeof numbers>, {
-    half: number; twice: bigint; exact: string; ratio: number; small: number; wide: bigint; light: number; maybe: number | null; whole: bigint
+    half: number; twice: bigint; exact: string; ratio: number; small: number; little2: number; half2: number; wide: bigint; light: number; maybe: number | null; whole: bigint
     rest: number; most: bigint; little: number; filled: number; case: bigint | null; city: string; zip: string | null; tag: string | null
     words: string | null; n: bigint | null; safe: bigint | null
   }>>()
@@ -118,7 +119,7 @@ export async function right(db: Database): Promise<void> {
 
   for await (const order of orders.where(Order.country.isIn(["ES", "PT"]).or(Order.coupon.isNull()))) check<Same<typeof order.price, string>>()
   for await (const batch of orders.select({ id: Order.id }).stream({ batchRows: 64 })) check<Same<typeof batch, { id: string }[]>>()
-  for await (const batch of orders.stream({ format: "arrow" })) check<Same<typeof batch, Uint8Array>>()
+  for await (const batch of orders.streamArrow()) check<Same<typeof batch, Uint8Array>>()
   check<Same<Awaited<ReturnType<typeof orders.count>>, bigint>>()
   check<Same<Awaited<ReturnType<typeof orders.toArrow>>, Uint8Array>>()
 

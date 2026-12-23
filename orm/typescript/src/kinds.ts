@@ -29,6 +29,8 @@ export type ValueOf<K> = K extends null ? null
   : K extends { readonly list: infer I } ? ValueOf<I>[]
   : K extends { readonly record: infer R } ? { -readonly [F in keyof R]: ValueOf<R[F]> }
   : never
+/** Any value a column can have in a result. */
+export type Value = string | number | bigint | boolean | Uint8Array | null | Value[] | { [field: string]: Value }
 /** A value on its own, as in `value(1)` and `when(condition, "big")`. */
 export type ValueLiteral = string | number | bigint | boolean | Date | Uint8Array
 /** What can be compared with a column or combined with it. */
@@ -373,10 +375,13 @@ export function literal(value: unknown, near: Type | null): Literal | null {
         }
         const whole = BigInt(value)
         if (whole < -(1n << 63n) || whole >= 1n << 63n) refuse(`${whole} doesn't fit in an int of 64 bits. Use a decimal column.`)
-        return { wire: ["int", String(whole)], type: int }
+        // A number too large for a small int keeps 64 bits here. Whoever asks decides if that is a mistake.
+        const bits = near === null ? undefined : integerBits.get(near.name)
+        const small = bits !== undefined && whole >= -(1n << bits) && whole < 1n << bits
+        return { wire: ["int", String(whole)], type: small ? withEmpty(near!, false) : int }
       }
       const number = Number(value)
-      return { wire: ["float", Number.isFinite(number) ? number : String(number)], type: float }
+      return { wire: ["float", Number.isFinite(number) ? number : String(number)], type: wanted === "float" ? withEmpty(near!, false) : float }
     }
     case "string": {
       if (wanted === null || wanted === "text") {

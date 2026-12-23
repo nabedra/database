@@ -64,6 +64,9 @@ export class Step {
     const lost = this.#lost(owner, name)
     if (lost === "gone") refuse(`${owner.label}.${name} is no longer here: this step has ${this.names.join(", ")}. Add it to the select() before.`)
     if (lost === "replaced") refuse(`${owner.label}.${name} was replaced in an earlier step. Write s => s.${name} for the new one.`)
+    if (this.#names.has(name) && this.#withoutModel()) {
+      refuse(`${owner.label}.${name} is not in this step, because the table was opened without a model. Write s => s.${name}.`)
+    }
     if (owner.table !== null) refuse(`${owner.label}.${name} is not in this step. Did you forget to join ${owner.label}?`)
     return refuse(`${quoted(name)} is of a shape that this query hasn't used. Did you forget select() with the shape?`)
   }
@@ -76,6 +79,10 @@ export class Step {
       if (lost !== null) return lost
     }
     return null
+  }
+
+  #withoutModel(): boolean {
+    return [...this.refs.keys()].every(owner => owner.definitions === null) && this.#before.every(step => step.#withoutModel())
   }
 
   has(name: string): boolean { return this.#names.has(name) }

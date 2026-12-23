@@ -82,7 +82,8 @@ What a step can hold:
 | `["over", total, {"per": […], "order": […], "last": {"rows": 7} or {"seconds": 604800}}]` | A total or a rank over other rows, without joining them into one. All three options can be left out |
 
 A value takes the type of the column it meets: with a decimal column `10` is `["decimal", "10"]`, and with a
-float one `["float", 10]`. A decimal or a float that meets an int column keeps its own type. Without a column,
+float one `["float", 10]`. It takes its size too, so an `int16` divided with `floordiv` by `2` is an `int16`. A whole
+number too large for that size is refused where it would be part of the answer. A decimal or a float that meets an int column keeps its own type. Without a column,
 as in `when(a, 1).otherwise(0)`, the values decide together. `"NaN"`, `"Infinity"` and `"-Infinity"` are floats.
 
 **Arguments and options.** What can be a column is an expression, such as the length in `slice`. The rest are

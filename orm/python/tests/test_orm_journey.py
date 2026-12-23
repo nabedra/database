@@ -128,7 +128,11 @@ class Journey(unittest.TestCase):
     def test_tables_and_files_without_a_model(self):
         self.answers["query.collect"] = result(COLUMNS[:3], ["a"], ["ES"], ["10.50"])
         orders = self.db.table("orders")
-        self.assertEqual((orders.id, orders.key, orders.types["price"]), (TABLE, "id", "decimal(12,2)"))
+        found = orders.describe()
+        self.assertEqual((found.id, found.key, found.columns["price"]), (TABLE, "id", "decimal(12,2)"))
+        with self.assertRaisesRegex(QueryError, "Order.price is not in this step, because the table was opened without a "
+                                                "model. Write col.price."):
+            orders.where(Order.price > 5)
         row = orders.select(col.id, col.country, col.price).collect()[0]
         self.assertIsInstance(row, Row)
         self.assertEqual((row.price, row["country"]), (Decimal("10.50"), "ES"))
@@ -156,6 +160,9 @@ class Journey(unittest.TestCase):
         self.answers["query.count"] = [gone, gone]
         with self.assertRaises(NotFoundError):
             orders.count()
+
+        orders.stream()  # A stream isn't sent twice, so it looks the name up before it starts.
+        self.assertEqual(self.server.seen[-1], ("table.describe", {"name": "orders"}))
 
         self.answers["query.count"] = 1
         extra = [["note", "text?"], *reversed(COLUMNS)]
@@ -259,6 +266,16 @@ class Journey(unittest.TestCase):
             self.answers["query.collect"] = first
             with self.assertRaises(ProtocolError):
                 query.to_arrow()
+
+    def test_a_model_inside_a_function_that_imports_what_it_needs(self):
+        space = {}
+        exec(compile("from __future__ import annotations\n"
+                     "def made():\n"
+                     "    from nabedra import Column, Model\n"
+                     "    class Inside(Model, table='inside', key='id'):\n"
+                     "        id: Column[str]\n"
+                     "    return Inside\n", "program.py", "exec"), space)
+        self.assertEqual(list(space["made"]().__columns__), ["id"])
 
     def test_importing_nabedra_brings_no_other_package(self):
         code = ("import sys, nabedra, nabedra._rows; "

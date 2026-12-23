@@ -1,7 +1,7 @@
 """Synchronous, pull-based OLAP query batches and shared snapshot leases."""
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 import re
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Self, TypeVar

@@ -97,7 +97,7 @@ class ReadOutcomeTests(unittest.TestCase):
         db = Database(self.peer.url, 'test', mode='olap', **options)
         self.addCleanup(db.close)
         table = db.table(User)
-        table.id  # Asks for the table once, so that each test sees only its own requests.
+        table.describe()  # Asks for the table once, so that each test sees only its own requests.
         self.peer.seen.clear()
         return db, table
 
@@ -145,14 +145,14 @@ class ReadOutcomeTests(unittest.TestCase):
         with self.assertRaises(TransportError) as caught:
             db.receipt(run_id, request_id)
         self.assertEqual((caught.exception.request_id, caught.exception.outcome), (request_id, 'not_applied'))
-        plan = {'version': 2, 'from': {'table': users.id}, 'steps': []}
+        plan = {'version': 2, 'from': {'table': users.describe().id}, 'steps': []}
         self.peer.replies.append(UNKNOWN)
         with self.assertRaises(TransportError) as caught:
             db.submit('query.count', {'plan': plan}, request_id=request_id)
         self.assertNotIsInstance(caught.exception, UnknownOutcomeError)
         self.peer.replies.append(UNKNOWN)
         with self.assertRaises(UnknownOutcomeError) as caught:
-            db.submit('table.delete', {'table_id': users.id, 'key': 'ada'}, request_id=request_id)
+            db.submit('table.delete', {'table_id': users.describe().id, 'key': 'ada'}, request_id=request_id)
         self.assertEqual(caught.exception.request_id, request_id)
 
     def test_read_retries_resend_reads_only(self):

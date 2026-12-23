@@ -18,7 +18,7 @@ from .validation import validate_identifier
 if TYPE_CHECKING:
     from .client import Database
 
-__all__ = ["BadRows", "FileFormat", "Loaded", "Table"]
+__all__ = ["BadRows", "FileFormat", "Loaded", "Table", "TableInfo"]
 
 R = TypeVar("R")
 BadRows: TypeAlias = Literal["stop", "skip", "keep"]
@@ -34,6 +34,17 @@ class Loaded:
     files: int
     rows: int
     bad_rows: int
+
+
+@dataclass(frozen=True, slots=True)
+class TableInfo:
+    """What the server says about a table. A table created again with the same name has another id."""
+
+    id: str
+    name: str
+    key: str | None
+    columns: dict[str, str]
+    """Each column with its type as the server writes it, such as {"price": "decimal(12,2)"}."""
 
 
 class Described:
@@ -148,23 +159,18 @@ class Table(Query[R], Generic[R]):
 
     @property
     def name(self) -> str:
+        """The name of the table."""
         source = self._source
         return source.name if isinstance(source, Described) else cast(str, cast("type[Model]", source).__table__)
 
-    @property
-    def id(self) -> str:
-        """The identity the server gave it. A table created again with the same name has another one."""
-        return self._described().id
+    def describe(self) -> TableInfo:
+        """What the server says about the table: its id, its key and the type of each column.
 
-    @property
-    def key(self) -> str | None:
-        return self._described().key
-
-    @property
-    def types(self) -> dict[str, str]:
-        """Each column with its type as the server writes it, such as {"price": "decimal(12,2)"}."""
-        return {slot.name: slot.type.wire + ("?" if slot.empty is not None else "")
-                for slot in self._described().scope.slots}
+        A table opened without a model keeps what it was when you opened it. Open it again after add_column().
+        """
+        table = self._described()
+        return TableInfo(table.id, table.name, table.key,
+                         {slot.name: slot.type.wire + ("?" if slot.empty is not None else "") for slot in table.scope.slots})
 
     def _described(self) -> Described:
         source = self._source

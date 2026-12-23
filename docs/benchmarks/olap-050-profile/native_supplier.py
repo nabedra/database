@@ -1,11 +1,12 @@
 """Time one public native grouped join per call on the original supplier fixtures."""
-from argparse import ArgumentParser, Namespace
+from argparse import ArgumentParser
 import json
 from pathlib import Path
 from statistics import median
 from time import monotonic, perf_counter_ns, sleep
 
-from benchmark_three_vm import NabedraBackend, equal, fixture, oracle
+from benchmark_three_vm import equal, fixture, oracle
+from nabedra import Cluster, Database, NabedraError, col, count
 
 
 parser = ArgumentParser(description=__doc__)
@@ -20,40 +21,34 @@ equal(supplement['paired_run'], paired['run'])
 rows, nations, digest = fixture(99000, 1000, root / 'data/supplier.jsonl', root / 'data/nation.jsonl')
 equal(digest, paired['fixture']['sha256'])
 expected = oracle(rows, nations, paired['fixture']['filter_nation'])['keyed_join']
-params = Namespace(nabedra_url='https://192.168.247.11:8040', timeout=120, batch_size=5000,
-                   nabedra_auth_file=Path('/home/ubuntu/nb-test/auth'),
-                   nabedra_ca_file=Path('/home/ubuntu/nb-test/ca.pem'))
-backend = NabedraBackend(params)
+url, ca_file = 'https://192.168.247.11:8040', '/home/ubuntu/nb-test/ca.pem'
+auth = json.loads(Path('/home/ubuntu/nb-test/auth').read_bytes())
+cluster = Cluster(url, auth['admin_token'], timeout=120, ca_file=ca_file)
 samples = []
-try:
-    from nabedra import NabedraError
+with Database(url, auth['data_token'], mode='olap', timeout=120, ca_file=ca_file) as database:
     deadline = monotonic() + 90
     while True:
         try:
-            backend.topology()
-            dimension = backend.database.table(supplement['dimension_table'])
+            status = cluster.status()
+            if sum(node['state'] == 'ready' for node in status['nodes']) != 2 or not status['controller']['active']:
+                raise RuntimeError('Nabedra needs an active supervisor and exactly two ready workers')
+            dimension = database.table(supplement['dimension_table'])
             break
         except (NabedraError, RuntimeError):
             if monotonic() >= deadline:
                 raise
             sleep(1)
     for trial in range(1, 4):
-        fact = backend.database.table(f"{paired['run']}_{trial}")
+        fact = database.table(f"{paired['run']}_{trial}")
         for repeat in range(5):
             start = perf_counter_ns()
-            grouped = fact.inner_join(
-                dimension, left_on='nation', right_on='nation',
-                group_by=[('right', 'name')],
-                aggregates={'n': ('count',), 'total': ('sum', 'left', 'cents')},
-            ).collect()
-            result = sorted((row['key'][0], row['values']['n'], row['values']['total'])
-                            for row in grouped)
+            grouped = (fact.join(dimension, on='nation')
+                       .select(col.name, n=count(), total=col.cents.sum()).collect())
+            result = sorted((row.name, row.n, row.total) for row in grouped)
             elapsed = perf_counter_ns() - start
             equal(result, expected)
             samples.append(dict(trial=trial, repeat=repeat, elapsed_ns=elapsed))
         print(f'trial {trial} verified', flush=True)
-finally:
-    backend.close()
 assert len(samples) == 15
 report = dict(server_revision=revision, paired_run=paired['run'], input_digest=digest,
               oracle_groups=len(expected), status='verified', samples=samples,

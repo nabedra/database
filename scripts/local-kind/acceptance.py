@@ -863,10 +863,11 @@ class Traffic:
                                      original_status=original, initial=initial, response=terminal)
             else:
                 failures.append(dict(original_status=original, receipt=terminal))
-        query = dict(table_id=self.table, query=dict(select=None, filter=None, limit=None,
-                                                     group_by=None, aggregates=None,
-                                                     order_by=dict(column='id', desc=False)))
-        rows = success(*self.op(operation('query.collect', query)))
+        query = {'plan': {'version': 2, 'from': {'table': self.table},
+                          'steps': [{'do': 'sort', 'by': [['asc', ['col', 0]]]}]}}
+        reply = success(*self.op(operation('query.collect', query)))
+        assert reply['columns'] == [['id', 'int'], ['value', 'int']] and reply['next'] is None, reply
+        rows = [dict(id=key, value=value) for key, value in zip(*reply['values'], strict=True)]
         assert rows == sorted(expected, key=lambda row: row['id']), (len(rows), len(expected))
         assert success(*self.op(operation('query.count', query))) == len(expected)
         self.evidence.record('O17/O18 row and receipt oracle', exact_rows=len(rows),

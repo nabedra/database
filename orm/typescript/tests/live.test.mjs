@@ -142,7 +142,7 @@ test("O01/T06 live ORM and Q04–Q06 receipt identity", { skip: !binary, timeout
     const table = await db.createTable(Batch)
     const rows = Array.from({ length: size }, (_, index) => ({ id: BigInt(index), value: `row-${index}-é` }))
     const start = performance.now()
-    await table.insert(...rows)
+    assert.equal(await table.insertMany(rows), rows.length)
     perBatch.push({ rows: size, insertMs: Number((performance.now() - start).toFixed(2)) })
     assert.equal(await table.count(), BigInt(size))
     assert.deepEqual(await table.orderBy(Batch.id).collect(), rows)
