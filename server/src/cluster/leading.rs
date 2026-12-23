@@ -29,7 +29,9 @@ use crate::{
     worker_pool::WorkerPool,
 };
 use nabedra_rt::{ids, time};
+use nabedra_swim::Liveness;
 use std::{
+    collections::BTreeMap,
     future::Future,
     sync::{
         Arc, Mutex,
@@ -58,6 +60,32 @@ pub(crate) trait Others: Send + Sync + 'static {
     fn looks_dead(&self, node: Uuid) -> bool;
     /// Asks the worker itself. Only the incarnation that the root names can answer.
     fn answers(&self, root: &Control, node: &Node) -> impl Future<Output = bool> + Send;
+}
+
+/// A machine that hears fewer than half of the others may be the one that is cut off, so it leaves
+/// it to them for this long. The same for a machine that is not on the list as it is known here.
+const DEFER: Duration = Duration::from_secs(5);
+
+/// Since when the machines that SWIM does not reach are silent.
+#[derive(Default)]
+pub(crate) struct Silence(Mutex<BTreeMap<Uuid, Instant>>);
+
+impl Silence {
+    /// Whether what SWIM holds for this machine is a reason to doubt it.
+    pub(crate) fn doubts(
+        &self,
+        node: Uuid,
+        liveness: Option<Liveness>,
+        hears_half: impl FnOnce() -> bool,
+    ) -> bool {
+        let mut silent = self.0.lock().unwrap();
+        if matches!(liveness, Some(Liveness::Alive | Liveness::Suspect)) {
+            silent.remove(&node);
+            return false;
+        }
+        let since = *silent.entry(node).or_insert_with(time::now);
+        (liveness.is_some() && hears_half()) || time::elapsed(since) >= DEFER
+    }
 }
 
 #[derive(Default)]

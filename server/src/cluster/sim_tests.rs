@@ -1,0 +1,1781 @@
+//! OLAP-041: 3 to 50 machines on one simulated network and bucket, without heartbeats.
+//!
+//! Real here: SWIM's core, [`Lead`] with its lease, its losses and its clean-up, the control root,
+//! the catalog with its fence, the pins and the reads that follow them, and the commit protocol of a
+//! table. Every machine is a node of the simulated world with a clock of its own, so a freeze stops
+//! it between any two steps, with a request to the bucket under way or not.
+//!
+//! Played by the harness: the network, the clients, the offer of work to a machine, and the rows of
+//! a partition, which are the numbers of the inserts. The replicated queue is not here. A client
+//! sends an unanswered request again, with the same identity.
+//!
+//! A run: work while machines are split, frozen and crashed, one after the other. Then the network
+//! is whole, everything is answered and cleaned up, and nobody asks for anything for half an hour.
+//! `NABEDRA_SEED=7 NABEDRA_CASES=1` runs one seed again.
+#![allow(clippy::disallowed_methods)] // The test measures its own real time.
+use super::{
+    configuration::{Template, Timing},
+    leading::{LOOK_ANYWAY, Lead, Others, Silence, Start},
+    member::{Node, NodeState, Registration},
+    membership::{
+        ReadinessInput, RegistrationPlan, ready_candidate, registration_plan, unassigned_candidate,
+    },
+    olap::MaintenanceCursor,
+    state::{Control, LeaseState},
+    store::LoadedControl,
+};
+use crate::{
+    api::response,
+    engine::create_descriptor,
+    node::{
+        auth::verify_enrollment,
+        http::{Result, unavailable},
+        queue_runtime::{QueueCapture, capture_request, members, now_ms, release_settled_capture},
+    },
+    protocol::{ColumnType, ErrorCode, Key, Operation, parse_request},
+    storage::{
+        CatalogFence, Decision, Download, EXTEND_BELOW_MS, HistoryBudget, IndexedShard, KeyRange,
+        Namespace, ObjectHash, ObjectKey, ObjectStore, PartitionFile, PreparedTablePublication,
+        PublicationOutcome, Storage, StorageError, TableHeadState, TableSnapshot, WriteCondition,
+        sim::{Fault, SimObjectStore},
+    },
+};
+use nabedra_check::rng::SplitMix64;
+use nabedra_rt::{
+    ids,
+    sim::{NodeClock, World, run},
+    time,
+};
+use nabedra_swim::{Config, Input, Liveness, Message, Output, Swim};
+use ring::signature::{Ed25519KeyPair, KeyPair};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    future::Future,
+    net::SocketAddr,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::sync::{mpsc, watch};
+use uuid::Uuid;
+
+const NAMESPACE: &str = "sim/";
+/// Of a hundred messages, how many are lost.
+const LOSS: u64 = 20;
+const DEAD_WITHIN: Duration = Duration::from_secs(10);
+const AGREE_WITHIN: Duration = Duration::from_secs(30);
+/// How far a clock is from the right time at most, in milliseconds.
+const CLOCK_MS: u64 = 2_000;
+const IDLE: Duration = Duration::from_secs(1_800);
+const REQUESTS_AN_HOUR: u64 = 60;
+/// Longer than any query of the workload takes, with all its retries.
+const EVERYTHING_ANSWERED: Duration = Duration::from_secs(2_400);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Build {
+    Real,
+    /// The negative control: whoever cleans up takes a suspicion as proof that a machine is gone,
+    /// and lets go of what its queries have pinned.
+    SuspicionIsProof,
+}
+
+fn secs(n: u64) -> Duration {
+    Duration::from_secs(n)
+}
+fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+fn id(machine: usize) -> Uuid {
+    Uuid::from_u128(
+        ((machine as u128 + 1) * 0x5851_F42D_4C95_7F2D_1405_7B7E_F767_814F) % (1 << 127),
+    )
+}
+fn cluster_id() -> Uuid {
+    Uuid::from_u128(1)
+}
+fn addr(machine: usize) -> SocketAddr {
+    SocketAddr::from(([10, 0, 0, machine as u8], 8000))
+}
+fn node(machine: usize) -> u64 {
+    machine as u64 + 1
+}
+fn between(random: &mut SplitMix64, low: u64, high: u64) -> u64 {
+    low + random.next_u64() % (high - low + 1)
+}
+fn budget() -> HistoryBudget {
+    HistoryBudget::new(4096, 64 << 20, time::now() + secs(30)).unwrap()
+}
+
+/// The bucket as one machine reaches it: every request takes a while, before and after it is done.
+#[derive(Clone)]
+struct Bucket {
+    store: SimObjectStore,
+    requests: Arc<AtomicU64>,
+    /// The harness itself looks at once and is not counted.
+    slow: bool,
+}
+impl Bucket {
+    async fn way(&self) {
+        if self.slow {
+            time::sleep(ms(2 + ids::random_u64() % 25)).await;
+        }
+    }
+    async fn ask<T>(&self, request: impl Future<Output = T>) -> T {
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        self.way().await;
+        let answer = request.await;
+        self.way().await;
+        answer
+    }
+}
+impl ObjectStore for Bucket {
+    async fn get(&self, key: &str) -> std::result::Result<Download, StorageError> {
+        self.ask(self.store.get(key)).await
+    }
+    async fn put(
+        &self,
+        key: &str,
+        bytes: Vec<u8>,
+        condition: WriteCondition<'_>,
+    ) -> std::result::Result<String, StorageError> {
+        self.ask(self.store.put(key, bytes, condition)).await
+    }
+    async fn list_keys(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> std::result::Result<crate::storage::KeyPage, StorageError> {
+        self.ask(self.store.list_keys(prefix, after, limit)).await
+    }
+    async fn list_versions(
+        &self,
+        prefix: &str,
+        cursor: Option<&crate::storage::VersionCursor>,
+        limit: usize,
+    ) -> std::result::Result<crate::storage::VersionPage, StorageError> {
+        self.ask(self.store.list_versions(prefix, cursor, limit))
+            .await
+    }
+    async fn delete_version(
+        &self,
+        key: &str,
+        version: &str,
+    ) -> std::result::Result<(), StorageError> {
+        self.ask(self.store.delete_version(key, version)).await
+    }
+}
+
+struct Net {
+    random: SplitMix64,
+    loss: u64,
+    /// The side of the split that each machine is on, and after them the clients.
+    side: Vec<u64>,
+}
+impl Net {
+    /// How long one packet takes, if it arrives.
+    fn packet(&mut self, from: usize, to: usize) -> Option<Duration> {
+        let lost = between(&mut self.random, 1, 100) <= self.loss;
+        let takes = ms(between(&mut self.random, 1, 30));
+        (!lost && self.side[from] == self.side[to]).then_some(takes)
+    }
+}
+
+/// What really happened, which no machine can see.
+#[derive(Default)]
+struct Truth {
+    /// The rows of every version that was ever planned, by the root of its index.
+    versions: BTreeMap<[u8; 32], BTreeSet<u64>>,
+    acknowledged: BTreeMap<Uuid, BTreeSet<u64>>,
+    /// Inserts that the database said will never happen.
+    refused: BTreeSet<u64>,
+    dropping: BTreeSet<Uuid>,
+    dropped: BTreeSet<Uuid>,
+    /// The machines that read what a query pinned, until the query lets go of it itself.
+    pins: BTreeMap<Uuid, (Uuid, BTreeSet<usize>)>,
+    problems: Vec<String>,
+    crashed_at: BTreeMap<usize, tokio::time::Instant>,
+    thawed_at: BTreeMap<usize, tokio::time::Instant>,
+    reads: usize,
+    writes: Vec<Duration>,
+    pins_ended: u64,
+    missing: u64,
+    dead_ms: u64,
+    agree_ms: u64,
+}
+
+struct Cluster {
+    world: Arc<World>,
+    began: tokio::time::Instant,
+    build: Build,
+    count: usize,
+    store: SimObjectStore,
+    net: Mutex<Net>,
+    running: Mutex<BTreeMap<usize, Arc<Machine>>>,
+    truth: Mutex<Truth>,
+    tables: Mutex<Vec<(String, Uuid)>>,
+    next: AtomicU64,
+}
+
+impl Cluster {
+    fn problem(&self, what: String) {
+        let at = time::elapsed(self.began).as_secs_f64();
+        self.truth
+            .lock()
+            .unwrap()
+            .problems
+            .push(format!("{what} (at {at:.1} s)"));
+    }
+    fn machine(&self, n: usize) -> Option<Arc<Machine>> {
+        self.running.lock().unwrap().get(&n).cloned()
+    }
+    fn direct(&self) -> Storage<Bucket> {
+        let bucket = Bucket {
+            store: self.store.clone(),
+            requests: Arc::default(),
+            slow: false,
+        };
+        Storage::new(bucket, Namespace::new(NAMESPACE).unwrap())
+    }
+
+    /// One message over a connection, which sends it again until it arrives.
+    async fn message(&self, from: usize, to: usize) {
+        let mut again = ms(200);
+        loop {
+            let packet = self.net.lock().unwrap().packet(from, to);
+            if let Some(takes) = packet {
+                return time::sleep(takes).await;
+            }
+            time::sleep(again).await;
+            again = (again * 2).min(secs(3));
+        }
+    }
+    /// Asks a machine to do something. It goes on with it when the caller gives up.
+    async fn call<T, F>(
+        self: &Arc<Self>,
+        from: usize,
+        to: usize,
+        limit: Duration,
+        work: impl FnOnce(Arc<Machine>) -> F + Send,
+    ) -> Option<T>
+    where
+        T: Send + 'static,
+        F: Future<Output = T> + Send + 'static,
+    {
+        time::timeout(limit, async {
+            self.message(from, to).await;
+            let work = work(self.machine(to)?);
+            let cluster = self.clone();
+            self.world
+                .spawn_node(node(to), async move {
+                    let answer = work.await;
+                    cluster.message(to, from).await;
+                    answer
+                })
+                .await
+                .ok()
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    fn boot(self: &Arc<Self>, n: usize) {
+        let machine = Machine::start(self, n);
+        self.running.lock().unwrap().insert(n, machine);
+        self.truth.lock().unwrap().crashed_at.remove(&n);
+    }
+    fn crash(&self, n: usize) {
+        self.world.crash(node(n));
+        self.running.lock().unwrap().remove(&n);
+        let mut truth = self.truth.lock().unwrap();
+        truth.crashed_at.insert(n, time::now());
+    }
+    fn thaw(&self, n: usize) {
+        self.world.thaw(node(n));
+        let mut truth = self.truth.lock().unwrap();
+        truth.thawed_at.insert(n, time::now());
+    }
+    fn split(&self, sides: u64) {
+        let mut net = self.net.lock().unwrap();
+        for at in 0..net.side.len() {
+            net.side[at] = between(&mut net.random, 0, sides - 1);
+        }
+    }
+
+    /// Every running machine offers work to every running one and to no other.
+    fn agree(&self) -> bool {
+        let running = self.running.lock().unwrap();
+        running.values().all(|machine| {
+            let swim = machine.view.swim.lock().unwrap();
+            (0..self.count).all(|other| {
+                let offered = matches!(
+                    swim.liveness(id(other)),
+                    Some(Liveness::Alive | Liveness::Suspect)
+                );
+                offered == running.contains_key(&other)
+            })
+        })
+    }
+    async fn agrees(&self, after: &str) {
+        let began = time::now();
+        while !self.agree() {
+            if time::elapsed(began) > AGREE_WITHIN {
+                return self.problem(format!("(5) the machines do not agree 30 s after {after}"));
+            }
+            time::sleep(ms(100)).await;
+        }
+        let mut truth = self.truth.lock().unwrap();
+        truth.agree_ms = truth.agree_ms.max(time::elapsed(began).as_millis() as u64);
+    }
+
+    /// `from` offers work to `to`.
+    fn offers(&self, from: usize, to: usize) {
+        let now = time::now();
+        let mut truth = self.truth.lock().unwrap();
+        // A machine that was frozen has 10 s from there on.
+        let since = truth
+            .crashed_at
+            .get(&to)
+            .copied()
+            .map(|at| at.max(truth.thawed_at.get(&from).copied().unwrap_or(at)));
+        let Some(dead) = since.map(|since| now.saturating_duration_since(since)) else {
+            return;
+        };
+        truth.dead_ms = truth.dead_ms.max(dead.as_millis() as u64);
+        if dead > DEAD_WITHIN {
+            drop(truth);
+            self.problem(format!("(4) a dead machine got new work after {dead:?}"));
+        }
+    }
+}
+
+/// What SWIM tells one machine.
+struct View {
+    n: usize,
+    cluster: Arc<Cluster>,
+    swim: Mutex<Swim>,
+    news: watch::Sender<u64>,
+    silence: Silence,
+    doubtful: Mutex<BTreeSet<Uuid>>,
+}
+impl View {
+    fn liveness(&self, node: Uuid) -> Option<Liveness> {
+        self.swim.lock().unwrap().liveness(node)
+    }
+    fn hears_half(&self) -> bool {
+        let swim = self.swim.lock().unwrap();
+        let hears = (0..self.cluster.count)
+            .filter(|n| {
+                matches!(
+                    swim.liveness(id(*n)),
+                    Some(Liveness::Alive | Liveness::Suspect)
+                )
+            })
+            .count();
+        2 * hears >= self.cluster.count
+    }
+
+    /// The socket and the timer of SWIM.
+    async fn gossip(self: Arc<Self>, mut inbox: mpsc::Receiver<Message>) {
+        let start = time::now();
+        let now = || time::elapsed(start).as_millis() as u64;
+        self.step(
+            now(),
+            Input::Members {
+                revision: 1,
+                members: (0..self.cluster.count).map(|n| (id(n), addr(n))).collect(),
+            },
+        );
+        loop {
+            let due = start + ms(self.swim.lock().unwrap().due());
+            tokio::select! {
+                biased;
+                message = inbox.recv() => match message {
+                    Some(message) => self.step(now(), Input::Receive(message)),
+                    None => return,
+                },
+                () = time::sleep_until(due) => self.step(now(), Input::Tick),
+            }
+        }
+    }
+    fn step(&self, now: u64, input: Input) {
+        let out = {
+            let mut swim = self.swim.lock().unwrap();
+            let before = swim.me();
+            let out = swim.step(now, input);
+            if swim.me() != before {
+                self.news.send_modify(|count| *count += 1);
+            }
+            out
+        };
+        for output in out {
+            match output {
+                Output::Send { to, message } => {
+                    let SocketAddr::V4(to) = to else { continue };
+                    let to = usize::from(to.ip().octets()[3]);
+                    let packet = self.cluster.net.lock().unwrap().packet(self.n, to);
+                    if let Some(takes) = packet {
+                        let cluster = self.cluster.clone();
+                        // On its way it belongs to nobody, so no freeze and no crash stops it.
+                        tokio::spawn(async move {
+                            tokio::time::sleep(takes).await;
+                            if let Some(machine) = cluster.machine(to) {
+                                let _ = machine.inbox.try_send(message);
+                            }
+                        });
+                    }
+                }
+                Output::Changed(_) => self.news.send_modify(|count| *count += 1),
+                Output::Refresh => {}
+            }
+        }
+    }
+}
+impl Others for Arc<View> {
+    fn looks_dead(&self, node: Uuid) -> bool {
+        self.doubtful.lock().unwrap().contains(&node)
+            || self
+                .silence
+                .doubts(node, self.liveness(node), || self.hears_half())
+    }
+    async fn answers(&self, _root: &Control, node: &Node) -> bool {
+        let Some(to) = (0..self.cluster.count).find(|n| id(*n) == node.node_id) else {
+            return false;
+        };
+        let asked = node.incarnation;
+        let answers = self
+            .cluster
+            .call(self.n, to, secs(2), move |machine| async move {
+                *machine.incarnation.lock().unwrap() == asked
+            })
+            .await
+            == Some(true);
+        if answers {
+            self.doubtful.lock().unwrap().remove(&node.node_id);
+        }
+        answers
+    }
+}
+
+/// The answer to a client.
+#[derive(Debug, Clone)]
+enum Answer {
+    Rows {
+        root: [u8; 32],
+        rows: Vec<u64>,
+    },
+    Done {
+        table: Uuid,
+        status: u16,
+    },
+    /// The change was not made and never will be, or the table is not there.
+    Refused,
+    /// The query could not extend its pin.
+    PinEnded,
+}
+
+/// One process: its API, its worker and SWIM.
+struct Machine {
+    n: usize,
+    cluster: Arc<Cluster>,
+    storage: Arc<Storage<Bucket>>,
+    requests: Arc<AtomicU64>,
+    lead: Lead<Bucket, Arc<View>>,
+    view: Arc<View>,
+    inbox: mpsc::Sender<Message>,
+    /// The worker as it enrolled last.
+    incarnation: Mutex<Option<Uuid>>,
+}
+
+impl Machine {
+    fn start(cluster: &Arc<Cluster>, n: usize) -> Arc<Self> {
+        let requests: Arc<AtomicU64> = Arc::default();
+        let bucket = Bucket {
+            store: cluster.store.clone(),
+            requests: requests.clone(),
+            slow: true,
+        };
+        let storage = Arc::new(Storage::new(bucket, Namespace::new(NAMESPACE).unwrap()));
+        let view = Arc::new(View {
+            n,
+            cluster: cluster.clone(),
+            swim: Mutex::new(Swim::new(Config::default(), id(n), ids::random_u64())),
+            news: watch::Sender::new(0),
+            silence: Silence::default(),
+            doubtful: Mutex::default(),
+        });
+        let lead = Lead::new(
+            storage.clone(),
+            None,
+            view.clone(),
+            ids::uuid_v4(),
+            Some(id(n)),
+            Start::default(),
+        );
+        // What a process that stopped left behind.
+        lead.owes_clean_up();
+        let (inbox, messages) = mpsc::channel(256);
+        let machine = Arc::new(Self {
+            n,
+            cluster: cluster.clone(),
+            storage,
+            requests,
+            lead,
+            view,
+            inbox,
+            incarnation: Mutex::default(),
+        });
+        let world = &cluster.world;
+        world.spawn_node(node(n), machine.view.clone().gossip(messages));
+        let this = machine.clone();
+        world.spawn_node(node(n), async move {
+            let renewal = ms(Timing::default().renew_ms);
+            loop {
+                this.lead.tend(renewal).await;
+            }
+        });
+        for (lane, cursor) in MaintenanceCursor::lanes().into_iter().enumerate() {
+            world.spawn_node(node(n), machine.clone().clean(lane, cursor));
+        }
+        world.spawn_node(node(n), machine.clone().repair());
+        world.spawn_node(node(n), machine.clone().observe());
+        world.spawn_node(node(n), machine.clone().hear());
+        world.spawn_node(node(n), machine.clone().work());
+        machine
+    }
+
+    async fn clean(self: Arc<Self>, lane: usize, mut cursor: MaintenanceCursor) {
+        loop {
+            time::sleep(secs(2)).await;
+            if self.cluster.build == Build::SuspicionIsProof && self.lead.leads() {
+                self.let_go_of_suspects().await;
+            }
+            self.lead.clean_page(lane, &mut cursor).await;
+        }
+    }
+    async fn let_go_of_suspects(&self) {
+        let pins: Vec<_> = self
+            .cluster
+            .truth
+            .lock()
+            .unwrap()
+            .pins
+            .iter()
+            .filter(|(_, (_, readers))| {
+                readers.iter().any(|reader| {
+                    matches!(
+                        self.view.liveness(id(*reader)),
+                        Some(Liveness::Suspect | Liveness::Dead)
+                    )
+                })
+            })
+            .map(|(pin, (table, _))| (*table, *pin))
+            .collect();
+        for (table, pin) in pins {
+            let _ = self.storage.release_reader_pin(table, pin).await;
+        }
+    }
+
+    /// Brings root and catalog together again, and lets in who waits.
+    async fn repair(self: Arc<Self>) {
+        loop {
+            time::sleep(ms(500)).await;
+            if !self.lead.in_order.load(Ordering::Acquire) {
+                let _work = self.lead.work.read().await;
+                if let Ok(owner) = self.lead.owner()
+                    && let Ok(loaded) = self.lead.ensure_catalog_fence(owner).await
+                    && loaded.root().scheduler.coordinator_node.is_none()
+                {
+                    let _ = self.fill(loaded).await;
+                }
+            }
+            let waits = self
+                .lead
+                .seen()
+                .is_some_and(|root| root.nodes.iter().any(|n| n.state == NodeState::Starting));
+            if waits {
+                let _work = self.lead.work.read().await;
+                if self.lead.leads() {
+                    let _ = self.let_in().await;
+                }
+            }
+        }
+    }
+    async fn input(&self, loaded: &LoadedControl, member: Node) -> Option<ReadinessInput> {
+        if !self.view.answers(loaded.root(), &member).await {
+            return None;
+        }
+        let challenge = ids::uuid_v4();
+        Some(ReadinessInput {
+            cluster_id: cluster_id(),
+            member,
+            observation: super::controller::OwnershipObservation::new(loaded.root()).ok()?,
+            challenge,
+            verified_challenge: challenge,
+            initialized: true,
+        })
+    }
+    async fn inputs(&self, loaded: &LoadedControl, state: NodeState) -> Vec<ReadinessInput> {
+        let waiting = loaded.root().nodes.iter().filter(|n| n.state == state);
+        let asked = waiting.map(|n| self.input(loaded, n.clone()));
+        let answers = futures_util::future::join_all(asked).await;
+        answers.into_iter().flatten().collect()
+    }
+    /// Without a coordinator, the first member that answers becomes it.
+    async fn fill(&self, loaded: LoadedControl) -> Result<()> {
+        let state = if members(loaded.root()).is_empty() {
+            NodeState::Starting
+        } else {
+            NodeState::Ready
+        };
+        let inputs = self.inputs(&loaded, state).await;
+        let input = inputs.into_iter().next().ok_or_else(unavailable)?;
+        let _serial = self.lead.changes.lock().await;
+        let now = self.lead.load().await?;
+        let catalog = self.storage.load_table_namespace().await;
+        let fence = catalog.map_err(|_| unavailable())?.fence();
+        if now != loaded || fence.scheduler_term != now.root().scheduler.scheduler_term {
+            return Err(unavailable());
+        }
+        let owner = self.lead.owner()?;
+        let run = fence.run_id;
+        let candidate = unassigned_candidate(now.root(), owner, &input, fence, run, ids::uuid_v4())
+            .map_err(|_| unavailable())?;
+        self.lead.publish(now, candidate).await.map(|_| ())
+    }
+    async fn let_in(&self) -> Result<()> {
+        let loaded = self.lead.load().await?;
+        if loaded.root().scheduler.coordinator_node.is_none() {
+            return self.fill(loaded).await;
+        }
+        let inputs = self.inputs(&loaded, NodeState::Starting).await;
+        if inputs.is_empty() {
+            return Ok(());
+        }
+        let _serial = self.lead.changes.lock().await;
+        if self.lead.load().await? != loaded {
+            return Err(unavailable());
+        }
+        let candidate = ready_candidate(loaded.root(), self.lead.owner()?, &inputs, ids::uuid_v4())
+            .map_err(|_| unavailable())?;
+        self.lead.publish(loaded, candidate).await.map(|_| ())
+    }
+    async fn observe(self: Arc<Self>) {
+        loop {
+            if self.lead.leads() {
+                let _work = self.lead.work.read().await;
+                let _ = self.lead.observe_losses().await;
+            }
+            time::sleep(ms(250)).await;
+        }
+    }
+    async fn hear(self: Arc<Self>) {
+        loop {
+            let _ = self.view.news.subscribe().changed().await;
+            time::sleep(ms(500)).await;
+            let _ = self.lead.load().await;
+        }
+    }
+
+    /// The worker: enrolls, and again when the cluster no longer counts on it.
+    async fn work(self: Arc<Self>) {
+        loop {
+            let me = ids::uuid_v4();
+            *self.incarnation.lock().unwrap() = Some(me);
+            let mut news = self.view.news.subscribe();
+            while self.enroll(me).await.is_err() {
+                time::sleep(ms(500)).await;
+            }
+            'counted_on: loop {
+                tokio::select! {
+                    _ = news.changed() => {}
+                    () = frozen() => {}
+                    () = time::sleep(LOOK_ANYWAY) => {}
+                }
+                for _ in 0..3 {
+                    time::sleep(secs(1)).await;
+                    if let Ok(root) = self.lead.load().await
+                        && !root.root().nodes.iter().any(|n| {
+                            n.incarnation == Some(me)
+                                && matches!(n.state, NodeState::Starting | NodeState::Ready)
+                        })
+                    {
+                        break 'counted_on;
+                    }
+                }
+            }
+        }
+    }
+    async fn enroll(&self, me: Uuid) -> Result<()> {
+        let _work = self.lead.work.read().await;
+        self.lead.ownership().await?;
+        let _serial = self.lead.changes.lock().await;
+        let loaded = self.lead.load().await?;
+        let owner = self.lead.owner()?;
+        let proof = verify_enrollment(&enrollment(self.n, me)).map_err(|_| unavailable())?;
+        match registration_plan(loaded.root(), owner, &proof, ids::uuid_v4()) {
+            Ok(RegistrationPlan::Existing(_)) => Ok(()),
+            Ok(RegistrationPlan::Change(candidate)) => {
+                self.lead.publish(loaded, candidate).await.map(|_| ())
+            }
+            Err(_) => {
+                // The place is taken by the process before this one, which may be over.
+                self.view.doubtful.lock().unwrap().insert(id(self.n));
+                Err(unavailable())
+            }
+        }
+    }
+
+    /// A client's request: this machine finds the coordinator and waits for its answer.
+    async fn route(self: Arc<Self>, body: Arc<Vec<u8>>, pace: Duration) -> Option<Answer> {
+        let mutation = parse_request(&body).unwrap().operation.is_mutation();
+        let end = time::now() + secs(25);
+        while time::now() < end {
+            let coordinator = match self.lead.load().await {
+                Ok(root) => root.root().scheduler.coordinator_node,
+                Err(_) => None,
+            };
+            if let Some(to) = (0..self.cluster.count).find(|n| Some(id(*n)) == coordinator)
+                && !self.lead.others.looks_dead(id(to))
+            {
+                self.cluster.offers(self.n, to);
+                let work = body.clone();
+                let answer = self
+                    .until_dead(to, EVERYTHING_ANSWERED, move |machine| async move {
+                        machine.execute(work, pace).await
+                    })
+                    .await;
+                if let Some(Ok(answer)) = answer {
+                    if mutation {
+                        self.lead.owes_clean_up();
+                    }
+                    return Some(answer);
+                }
+            }
+            time::sleep(ms(250)).await;
+        }
+        None
+    }
+    /// Work on another machine, for as long as that one does not look dead from here.
+    async fn until_dead<T, F>(
+        &self,
+        to: usize,
+        limit: Duration,
+        work: impl FnOnce(Arc<Machine>) -> F + Send,
+    ) -> Option<T>
+    where
+        T: Send + 'static,
+        F: Future<Output = T> + Send + 'static,
+    {
+        let dead = async {
+            while !self.lead.others.looks_dead(id(to)) {
+                time::sleep(ms(250)).await;
+            }
+        };
+        tokio::select! {
+            answer = self.cluster.call(self.n, to, limit, work) => answer,
+            () = dead => None,
+        }
+    }
+
+    /// The coordinator runs a request.
+    async fn execute(self: Arc<Self>, body: Arc<Vec<u8>>, pace: Duration) -> Result<Answer> {
+        let root = self.lead.load().await?;
+        let root = root.root();
+        let mine = root.nodes.iter().any(|n| {
+            n.node_id == id(self.n)
+                && n.incarnation == *self.incarnation.lock().unwrap()
+                && n.state == NodeState::Ready
+        });
+        let catalog = self.storage.load_table_namespace().await;
+        let catalog = catalog.map_err(|_| unavailable())?;
+        let fence = catalog.fence();
+        if !mine
+            || root.scheduler.coordinator_node != Some(id(self.n))
+            || catalog.is_frozen()
+            || fence.scheduler_term != root.scheduler.scheduler_term
+        {
+            return Err(unavailable());
+        }
+        let capture = match capture_request(&self.storage, fence, &body).await {
+            Ok(capture) => capture,
+            Err(error) if error.code == ErrorCode::NotFound => return Ok(Answer::Refused),
+            Err(error) => return Err(error),
+        };
+        match capture {
+            QueueCapture::Reader {
+                table,
+                pin,
+                ends_at,
+                ..
+            } => {
+                let pins = |truth: &mut Truth| {
+                    truth.pins.insert(pin, (table, BTreeSet::new()));
+                };
+                pins(&mut self.cluster.truth.lock().unwrap());
+                let query = self.query(root, fence, table, pin, pace);
+                let answer = tokio::select! {
+                    answer = query => answer,
+                    () = self.keep(table, pin, ends_at) => unreachable!(),
+                };
+                self.cluster.truth.lock().unwrap().pins.remove(&pin);
+                release_settled_capture(&self.storage, Some(capture), fence).await;
+                answer
+            }
+            _ => self.change(&body, fence).await,
+        }
+    }
+    /// As the coordinator does it for every read it has accepted.
+    async fn keep(&self, table: Uuid, pin: Uuid, mut end: u64) {
+        loop {
+            time::sleep(secs(5)).await;
+            if end < now_ms() + EXTEND_BELOW_MS
+                && let Ok(next) = self.storage.extend_reader_pin(table, pin).await
+            {
+                end = next;
+            }
+        }
+    }
+    async fn query(
+        &self,
+        root: &Control,
+        fence: CatalogFence,
+        table: Uuid,
+        pin: Uuid,
+        pace: Duration,
+    ) -> Result<Answer> {
+        let parts = 1 + ids::random_u64() as usize % 3;
+        let rows = futures_util::future::try_join_all((0..parts).map(|part| async move {
+            loop {
+                let alive: Vec<_> = (0..self.cluster.count)
+                    .filter(|n| {
+                        let ready = root.nodes.iter().any(|node| {
+                            node.node_id == id(*n)
+                                && node.state == NodeState::Ready
+                                && node.registration == Registration::Verified
+                        });
+                        ready && !self.lead.others.looks_dead(id(*n))
+                    })
+                    .collect();
+                if alive.is_empty() {
+                    return Err(unavailable());
+                }
+                let to = alive[ids::random_u64() as usize % alive.len()];
+                self.cluster.offers(self.n, to);
+                let read = self
+                    .until_dead(to, EVERYTHING_ANSWERED, move |machine| async move {
+                        machine.scan(table, pin, fence, (part, parts), pace).await
+                    })
+                    .await;
+                match read {
+                    Some(Ok(rows)) => return Ok(rows),
+                    Some(Err(StorageError::PinEnded)) => return Ok(None),
+                    // The part goes to another machine, and this one may still be reading.
+                    _ => time::sleep(ms(250)).await,
+                }
+            }
+        }))
+        .await?;
+        let Some(rows) = rows.into_iter().collect::<Option<Vec<_>>>() else {
+            return Ok(Answer::PinEnded);
+        };
+        let pinned = self.storage.load_reader_pin(table, pin).await;
+        let root = pinned.map_err(|_| unavailable())?.snapshot().index.root;
+        let mut rows: Vec<u64> = rows.into_iter().flatten().collect();
+        rows.sort_unstable();
+        Ok(Answer::Rows {
+            root: *root.as_bytes(),
+            rows,
+        })
+    }
+    /// One part of a query, on whichever machine got it.
+    async fn scan(
+        self: Arc<Self>,
+        table: Uuid,
+        pin_id: Uuid,
+        fence: CatalogFence,
+        (part, parts): (usize, usize),
+        pace: Duration,
+    ) -> std::result::Result<Option<Vec<u64>>, StorageError> {
+        let read = async {
+            let pin = self.storage.load_reader_pin(table, pin_id).await?;
+            if pin.fence().run_id != fence.run_id
+                || pin.fence().scheduler_term > fence.scheduler_term
+            {
+                return Err(StorageError::Conflict);
+            }
+            if let Some((_, readers)) = self.cluster.truth.lock().unwrap().pins.get_mut(&pin_id) {
+                readers.insert(self.n);
+            }
+            let reads = self.storage.following(&pin);
+            let read = async {
+                let head = &pin.snapshot().index;
+                let index = reads
+                    .open_range_index(table, head, ColumnType::Int64)
+                    .await?;
+                let everything = KeyRange {
+                    lower: None,
+                    upper: None,
+                };
+                let mut shards = index.cursor(&everything)?;
+                let mut rows = Vec::new();
+                let mut at = 0;
+                while let Some(found) = shards.next().await? {
+                    if at % parts == part {
+                        time::sleep(pace).await;
+                        rows.extend(rows_of(&reads, table, &found.shard).await?);
+                    }
+                    at += 1;
+                }
+                Ok(Some(rows))
+            };
+            let rows = read.await;
+            if matches!(
+                rows,
+                Err(StorageError::NotFound | StorageError::InvalidCatalog)
+            ) && !reads.pin_ended()
+                && self
+                    .cluster
+                    .truth
+                    .lock()
+                    .unwrap()
+                    .pins
+                    .contains_key(&pin_id)
+            {
+                self.cluster.truth.lock().unwrap().missing += 1;
+                self.cluster
+                    .problem(format!("(3) a query found a file missing: {rows:?}"));
+            }
+            rows
+        };
+        read.await
+    }
+
+    /// Makes a change of a table at this fence, or finds that it was made.
+    async fn change(&self, body: &[u8], fence: CatalogFence) -> Result<Answer> {
+        let failed = |_: StorageError| unavailable();
+        let storage = &self.storage;
+        let request = parse_request(body)?;
+        let binding = storage
+            .load_table_request(request.request_id)
+            .await
+            .map_err(failed)?;
+        let table = binding.table_id();
+        for _ in 0..5 {
+            if let Some(found) = super::olap::replay(storage, &binding).await? {
+                return Ok(Answer::Done {
+                    table,
+                    status: found.response_status,
+                });
+            }
+            if let Operation::Create(payload) = &request.operation {
+                let descriptor = create_descriptor(table, payload)?;
+                let index = storage.build_range_index(table, ColumnType::Int64, &[]);
+                let index = index.await.map_err(failed)?;
+                self.cluster
+                    .truth
+                    .lock()
+                    .unwrap()
+                    .versions
+                    .insert(*index.root.as_bytes(), BTreeSet::new());
+                let answer = response::encode_success(request.request_id, &descriptor, false);
+                let snapshot = TableSnapshot {
+                    last_column_id: descriptor.schema.len() as u64,
+                    descriptor,
+                    index,
+                };
+                let decision = decision(None, request.request_id, body, answer.body);
+                match storage
+                    .publish_table_create(fence, &binding, &payload.name, snapshot, decision)
+                    .await
+                {
+                    Ok(Some(found)) => {
+                        return Ok(Answer::Done {
+                            table,
+                            status: found.response_status,
+                        });
+                    }
+                    Ok(None) | Err(StorageError::Conflict | StorageError::Ambiguous) => continue,
+                    Err(error) => return Err(failed(error)),
+                }
+            }
+            let base = storage.load_table_head(table).await.map_err(failed)?;
+            if base.state() != TableHeadState::Live || base.fence() != fence {
+                return Err(unavailable());
+            }
+            let answer = json!({"request_id": request.request_id, "data": {}}).to_string();
+            let drops = matches!(request.operation, Operation::Drop(_));
+            let decision = decision(
+                Some((base.decision_head(), base.revision())),
+                request.request_id,
+                body,
+                answer.into_bytes(),
+            );
+            let prepared = if drops {
+                PreparedTablePublication::prepare_drop(base, fence, binding.clone(), decision)
+            } else {
+                let row = serde_json::from_slice::<Value>(body).unwrap()["payload"]["row"]["id"]
+                    .as_u64()
+                    .unwrap();
+                let next = self.insert(base.snapshot(), decision.id, row).await;
+                let next = next.map_err(failed)?;
+                PreparedTablePublication::prepare(base, fence, binding.clone(), next, decision)
+            }
+            .map_err(failed)?;
+            match prepared.publish(storage, budget()).await.map_err(failed)? {
+                PublicationOutcome::Terminal(found) => {
+                    if drops {
+                        let _ = storage.finish_table_drop(fence, table).await;
+                    }
+                    return Ok(Answer::Done {
+                        table,
+                        status: found.response_status,
+                    });
+                }
+                PublicationOutcome::NeedsRecompute => {}
+                _ => break,
+            }
+        }
+        Err(unavailable())
+    }
+    /// The next version: the partition that the row belongs to is written again with it.
+    async fn insert(
+        &self,
+        base: &TableSnapshot,
+        commit: Uuid,
+        row: u64,
+    ) -> std::result::Result<TableSnapshot, StorageError> {
+        let table = base.descriptor.id;
+        let everything = KeyRange {
+            lower: None,
+            upper: None,
+        };
+        let index = self
+            .storage
+            .open_range_index(table, &base.index, ColumnType::Int64)
+            .await?;
+        let mut cursor = index.cursor(&everything)?;
+        let mut shards = Vec::new();
+        while let Some(found) = cursor.next().await? {
+            shards.push(found.shard);
+        }
+        let at = shards
+            .iter()
+            .position(|shard| match shard.file.range.upper {
+                Some(Key::Int64(upper)) => (row as i64) < upper,
+                _ => true,
+            });
+        let (at, range, mut rows) = match at {
+            Some(at) => {
+                let old = shards.remove(at);
+                let rows = rows_of(&self.storage, table, &old).await?;
+                (at, old.file.range, rows)
+            }
+            None => (0, everything, Vec::new()),
+        };
+        rows.push(row);
+        rows.sort_unstable();
+        let middle = (rows.len() > 6).then(|| rows[rows.len() / 2]);
+        let pieces = match middle {
+            Some(middle) => {
+                let bound = Some(Key::Int64(middle as i64));
+                let (low, high) = rows.iter().partition::<Vec<u64>, _>(|row| **row < middle);
+                vec![
+                    (low, range.lower, bound.clone()),
+                    (high, bound, range.upper),
+                ]
+            }
+            None => vec![(rows, range.lower, range.upper)],
+        };
+        for (ordinal, (rows, lower, upper)) in pieces.into_iter().enumerate() {
+            let key = ObjectKey::partition(table, commit, ordinal as u32);
+            let bytes = serde_json::to_vec(&rows).unwrap();
+            let shard = IndexedShard {
+                file: PartitionFile {
+                    object: key.as_str().into(),
+                    range: KeyRange { lower, upper },
+                    row_count: rows.len() as u64,
+                    byte_size: bytes.len() as u64,
+                    payload_bytes: 8 * rows.len() as u64,
+                },
+                object_sha256: ObjectHash::digest(&bytes),
+            };
+            match self.storage.put(&key, bytes, WriteCondition::Create).await {
+                Ok(_) | Err(StorageError::Ambiguous) => {}
+                Err(error) => return Err(error),
+            }
+            shards.insert(at + ordinal, shard);
+        }
+        for shard in shards.iter().skip(at).take(2) {
+            // An answer that was lost: the file has to be there before anybody refers to it.
+            rows_of(&self.storage, table, shard).await?;
+        }
+        let next = self
+            .storage
+            .build_range_index(table, ColumnType::Int64, &shards)
+            .await?;
+        let mut truth = self.cluster.truth.lock().unwrap();
+        let mut rows = truth.versions[base.index.root.as_bytes()].clone();
+        rows.insert(row);
+        truth.versions.insert(*next.root.as_bytes(), rows);
+        Ok(TableSnapshot {
+            index: next,
+            ..base.clone()
+        })
+    }
+}
+
+async fn rows_of(
+    storage: &Storage<Bucket>,
+    table: Uuid,
+    shard: &IndexedShard,
+) -> std::result::Result<Vec<u64>, StorageError> {
+    let key = ObjectKey::parse_partition(&shard.file.object, table)?;
+    let bytes = storage.read(&key, 1 << 20).await?.bytes;
+    if ObjectHash::digest(&bytes) != shard.object_sha256 {
+        return Err(StorageError::InvalidCatalog);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| StorageError::InvalidCatalog)
+}
+
+/// Returns after this process stood still, as `machine/serve.rs` finds it out.
+async fn frozen() {
+    loop {
+        let began = time::now();
+        time::sleep(secs(1)).await;
+        if time::elapsed(began) >= secs(5) {
+            return;
+        }
+    }
+}
+
+fn decision(
+    base: Option<(Option<Uuid>, u64)>,
+    request_id: Uuid,
+    body: &[u8],
+    answer: Vec<u8>,
+) -> Decision {
+    let (parent, base_revision) = base.unwrap_or_default();
+    Decision {
+        version: Decision::TABLE_FORMAT,
+        id: ids::uuid_v4(),
+        parent,
+        base_revision,
+        revision: base_revision + 1,
+        request_id,
+        request_body: String::from_utf8(body.to_vec()).unwrap(),
+        response_status: 200,
+        response_body: String::from_utf8(answer).unwrap(),
+    }
+}
+
+fn enrollment(n: usize, incarnation: Uuid) -> Vec<u8> {
+    let hex = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
+    let mut seed = [n as u8; 32];
+    seed[..16].copy_from_slice(incarnation.as_bytes());
+    let key = Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+    let mut session = *incarnation.as_bytes();
+    session[15] ^= 1;
+    let unsigned = format!(
+        r#"{{"version":1,"cluster_id":"{}","node_id":"{}","request_id":null,"incarnation":"{incarnation}","session_id":"{}","public_key":"{}","endpoint":"http://worker-{n}:8000","operation_slots":4,"partition_slots":4,"queue_size":64"#,
+        cluster_id(),
+        id(n),
+        Uuid::from_bytes(session),
+        hex(key.public_key().as_ref()),
+    );
+    let message = [b"nabedra.enroll.v1\0", unsigned.as_bytes(), b"}"].concat();
+    let proof = hex(key.sign(&message).as_ref());
+    format!(r#"{unsigned},"proof":"{proof}"}}"#).into_bytes()
+}
+
+fn first_root() -> Control {
+    let template = json!({"api_urls":["http://api/"],"listen":"worker:0","storage":{"driver":"http","options":{"base_url":"http://store/","namespace":"nabedra/","token_file":"/synthetic-token","ca_file":null}},"tls":null,"operation_slots":4,"partition_slots":4,"queue_size":64,"partition_size":"64 MiB"});
+    let fingerprint = Template::decode(&serde_json::to_vec(&template).unwrap())
+        .unwrap()
+        .fingerprint()
+        .unwrap();
+    let root = json!({"version":2,"cluster_id":cluster_id(),"name":"Fleet",
+        "config":{"generation":1,"worker_semantic_fingerprint":"d".repeat(64),"storage_fingerprint":"a".repeat(64),"auth_fingerprint":"b".repeat(64),"template_fingerprint":fingerprint,"lifecycle_fingerprint":"c".repeat(64),"adapter_contract":null},
+        "provisioning":"external","template":template,"timing":Timing::default(),"revision":1,"change_id":Uuid::from_u128(2),
+        "policy":{"revision":1,"mode":"fixed","desired":0,"min_nodes":0,"max_nodes":0},
+        "controller":{"owner_id":null,"epoch":0,"lease_state":"released","lease_until_ms":null},
+        "scheduler":{"cooldown_until_ms":0,"backoff_until_ms":0,"failures":0,"low_since_ms":null},
+        "admin_seq":0,"admin_head":null,"nodes":[],"intents":[]});
+    Control::decode(&serde_json::to_vec(&root).unwrap()).unwrap()
+}
+
+/// One client: a request after another, each until it knows how it ended.
+struct Client {
+    cluster: Arc<Cluster>,
+    /// Its place on the network.
+    at: usize,
+    random: SplitMix64,
+}
+impl Client {
+    fn pick(&mut self, n: usize) -> usize {
+        (self.random.next_u64() % n as u64) as usize
+    }
+    /// Sends a request to one machine after another until one answers.
+    async fn ask(&mut self, body: Vec<u8>, pace: Duration) -> Answer {
+        let body = Arc::new(body);
+        loop {
+            let to = self.pick(self.cluster.count);
+            let cluster = self.cluster.clone();
+            let at = self.at;
+            // A connection to a machine that is gone is noticed after a few seconds.
+            let gone = async {
+                let mut silent = 0;
+                while silent < 10 {
+                    time::sleep(ms(500)).await;
+                    let apart = {
+                        let net = cluster.net.lock().unwrap();
+                        net.side[at] != net.side[to]
+                    };
+                    if cluster.machine(to).is_none() {
+                        break;
+                    }
+                    silent = if apart || cluster.world.is_frozen(node(to)) {
+                        silent + 1
+                    } else {
+                        0
+                    };
+                }
+            };
+            let work = body.clone();
+            let answer = tokio::select! {
+                answer = self.cluster.call(at, to, EVERYTHING_ANSWERED, move |machine| {
+                    machine.route(work, pace)
+                }) => answer,
+                () = gone => None,
+            };
+            if let Some(Some(answer)) = answer {
+                return answer;
+            }
+            time::sleep(ms(200)).await;
+        }
+    }
+    async fn send(&mut self, operation: &str, payload: Value, pace: Duration) -> Answer {
+        let request = Uuid::from_u128(
+            u128::from(self.random.next_u64()) << 64 | u128::from(self.random.next_u64()),
+        );
+        let request = uuid::Builder::from_random_bytes(*request.as_bytes()).into_uuid();
+        let body = json!({"request_id": request, "operation": operation, "payload": payload});
+        let began = time::now();
+        let answer = self.ask(body.to_string().into_bytes(), pace).await;
+        let mut truth = self.cluster.truth.lock().unwrap();
+        if operation == "table.collect" {
+            truth.reads += 1;
+        } else {
+            truth.writes.push(time::elapsed(began));
+        }
+        drop(truth);
+        answer
+    }
+
+    async fn create(&mut self) {
+        let k = self.cluster.next.fetch_add(1, Ordering::Relaxed);
+        let name = format!("t{k}");
+        let payload =
+            json!({"name": name, "schema": {"id": "int64"}, "key": "id", "format": "parquet"});
+        match self.send("table.create", payload, Duration::ZERO).await {
+            Answer::Done { table, status: 200 } => {
+                self.cluster.tables.lock().unwrap().push((name, table));
+            }
+            // Its machine lost the lead before it was made. The next one has another name.
+            Answer::Refused => {}
+            other => self
+                .cluster
+                .problem(format!("a create ended with {other:?}")),
+        }
+    }
+    async fn insert(&mut self, table: Uuid) {
+        let k = self.cluster.next.fetch_add(1, Ordering::Relaxed);
+        // Unique, and all over the range of the keys.
+        let row = k.wrapping_mul(0x9E37_79B1) % (1 << 32);
+        let payload = json!({"table_id": table, "row": {"id": row}});
+        let answer = self.send("table.insert", payload, Duration::ZERO).await;
+        let mut truth = self.cluster.truth.lock().unwrap();
+        match answer {
+            Answer::Done { status: 200, .. } => {
+                truth.acknowledged.entry(table).or_default().insert(row);
+            }
+            Answer::Refused => {
+                truth.refused.insert(row);
+            }
+            other => {
+                drop(truth);
+                self.cluster
+                    .problem(format!("an insert ended with {other:?}"));
+            }
+        }
+    }
+    async fn drop_table(&mut self, table: Uuid) {
+        self.cluster.truth.lock().unwrap().dropping.insert(table);
+        let answer = self
+            .send("table.drop", json!({ "table_id": table }), Duration::ZERO)
+            .await;
+        let mut truth = self.cluster.truth.lock().unwrap();
+        match answer {
+            Answer::Done { status: 200, .. } => {
+                truth.dropped.insert(table);
+            }
+            // It stays, and nobody uses it any more.
+            Answer::Refused => {}
+            other => {
+                drop(truth);
+                self.cluster.problem(format!("a drop ended with {other:?}"));
+            }
+        }
+    }
+    async fn collect(&mut self, table: Uuid, pace: Duration) {
+        let before = {
+            let truth = self.cluster.truth.lock().unwrap();
+            truth.acknowledged.get(&table).cloned().unwrap_or_default()
+        };
+        let payload = json!({"table_id": table, "query": {"select": null, "filter": null, "group_by": null, "aggregates": null, "order_by": null, "limit": null}});
+        let answer = self.send("table.collect", payload, pace).await;
+        let mut truth = self.cluster.truth.lock().unwrap();
+        let wrong = match answer {
+            Answer::Rows { root, rows } => {
+                let version = truth.versions.get(&root);
+                let is_version = version.is_some_and(|version| version.iter().eq(rows.iter()));
+                let old = before.iter().find(|row| rows.binary_search(row).is_err());
+                let refused = rows.iter().find(|row| truth.refused.contains(row));
+                if !is_version {
+                    Some("(1) an answer equals no version of the table".to_owned())
+                } else if let Some(row) = old {
+                    Some(format!(
+                        "(2) an answer misses the insert {row}, acknowledged before"
+                    ))
+                } else {
+                    refused.map(|row| format!("(2) an answer has the refused insert {row}"))
+                }
+            }
+            Answer::PinEnded => {
+                truth.pins_ended += 1;
+                None
+            }
+            Answer::Refused if truth.dropping.contains(&table) => None,
+            other => Some(format!("a query ended with {other:?}")),
+        };
+        drop(truth);
+        if let Some(wrong) = wrong {
+            self.cluster.problem(wrong);
+        }
+    }
+
+    async fn run(mut self, stop: watch::Receiver<bool>) {
+        while !*stop.borrow() {
+            let tables = self.cluster.tables.lock().unwrap().clone();
+            let roll = self.random.next_u64() % 100;
+            if tables.is_empty() || (tables.len() < 6 && roll < 5) {
+                self.create().await;
+                continue;
+            }
+            let at = self.pick(tables.len());
+            let table = tables[at].1;
+            match roll {
+                5..12 if tables.len() > 2 => {
+                    self.cluster
+                        .tables
+                        .lock()
+                        .unwrap()
+                        .retain(|(_, other)| *other != table);
+                    self.drop_table(table).await;
+                }
+                12..55 => self.insert(table).await,
+                // A query takes the pace for each partition: most a moment, some many minutes.
+                _ => {
+                    let pace = match self.random.next_u64() % 10 {
+                        0 => ms(between(&mut self.random, 5_000, 120_000)),
+                        1..4 => ms(between(&mut self.random, 200, 5_000)),
+                        _ => ms(between(&mut self.random, 0, 100)),
+                    };
+                    self.collect(table, pace).await;
+                }
+            }
+            time::sleep(ms(between(&mut self.random, 0, 1_500))).await;
+        }
+    }
+}
+
+#[derive(Default, Debug)]
+struct Report {
+    machines: usize,
+    reads: usize,
+    writes: usize,
+    pins_ended: u64,
+    missing: u64,
+    dropped: usize,
+    slowest_write: Duration,
+    dead_ms: u64,
+    agree_ms: u64,
+    requests_an_hour: u64,
+    problems: Vec<String>,
+    trace: u64,
+}
+
+/// Machines fail for a while. Everything is whole again at the end.
+async fn trouble(cluster: &Arc<Cluster>, random: &mut SplitMix64) {
+    let count = cluster.count;
+    match random.next_u64() % 4 {
+        0 => {
+            cluster.split(between(random, 2, 3));
+            time::sleep(ms(between(random, 1_000, 120_000))).await;
+            cluster.net.lock().unwrap().side.fill(0);
+        }
+        1 => {
+            let long = ms(between(random, 1_000, 600_000));
+            let mut frozen = BTreeSet::new();
+            for _ in 0..between(random, 1, 1 + count as u64 / 3) {
+                frozen.insert(between(random, 0, count as u64 - 1) as usize);
+            }
+            for n in &frozen {
+                cluster.world.freeze(node(*n));
+            }
+            time::sleep(long).await;
+            for n in &frozen {
+                cluster.thaw(*n);
+            }
+        }
+        2 => {
+            // A short freeze and a split, one inside the other.
+            let n = between(random, 0, count as u64 - 1) as usize;
+            cluster.world.freeze(node(n));
+            time::sleep(ms(between(random, 100, 20_000))).await;
+            cluster.split(2);
+            time::sleep(ms(between(random, 100, 30_000))).await;
+            cluster.thaw(n);
+            time::sleep(ms(between(random, 100, 30_000))).await;
+            cluster.net.lock().unwrap().side.fill(0);
+        }
+        _ => {
+            let mut down = BTreeSet::new();
+            for _ in 0..between(random, 1, 2) {
+                down.insert(between(random, 0, count as u64 - 1) as usize);
+            }
+            for n in &down {
+                cluster.crash(*n);
+                time::sleep(ms(between(random, 0, 3_000))).await;
+            }
+            time::sleep(ms(between(random, 1_000, 60_000))).await;
+            for n in &down {
+                cluster.world.restart(node(*n));
+                cluster.boot(*n);
+            }
+        }
+    }
+}
+
+async fn history(world: Arc<World>, seed: u64, build: Build) -> Report {
+    let mut random = SplitMix64::new(seed ^ 0xA5A5);
+    let count = between(&mut random, 3, 50) as usize;
+    let clients = between(&mut random, 3, 6) as usize;
+    let store = SimObjectStore::new();
+    let cluster = Arc::new(Cluster {
+        world: world.clone(),
+        began: time::now(),
+        build,
+        count,
+        store: store.clone(),
+        net: Mutex::new(Net {
+            random: SplitMix64::new(seed ^ 0x7E7),
+            loss: LOSS,
+            side: vec![0; count + clients],
+        }),
+        running: Mutex::default(),
+        truth: Mutex::default(),
+        tables: Mutex::default(),
+        next: AtomicU64::new(1),
+    });
+    let direct = cluster.direct();
+    direct
+        .initialize_control(&first_root(), time::now() + secs(5))
+        .await
+        .unwrap();
+    let first = CatalogFence {
+        run_id: ids::uuid_v4(),
+        scheduler_term: 1,
+    };
+    direct
+        .initialize_table_namespace(first, Some(cluster_id()))
+        .await
+        .unwrap();
+    for n in 0..count {
+        let off = i128::from(between(&mut random, 0, 2 * CLOCK_MS)) - i128::from(CLOCK_MS);
+        world.add_node(
+            node(n),
+            NodeClock {
+                wall_offset_nanos: off * 1_000_000,
+                ..NodeClock::default()
+            },
+        );
+        cluster.boot(n);
+    }
+    cluster.agrees("the start").await;
+    store.random_faults(
+        seed,
+        between(&mut random, 0, 10),
+        vec![
+            Fault::LostResponse,
+            Fault::Status(503),
+            Fault::DelayApply { steps: 40 },
+        ],
+    );
+    let (stop, stopped) = watch::channel(false);
+    let work: Vec<_> = (0..clients)
+        .map(|k| {
+            let client = Client {
+                cluster: cluster.clone(),
+                at: count + k,
+                random: SplitMix64::new(seed.wrapping_mul(31) ^ k as u64),
+            };
+            tokio::spawn(client.run(stopped.clone()))
+        })
+        .collect();
+    for _ in 0..4 {
+        time::sleep(ms(between(&mut random, 5_000, 40_000))).await;
+        trouble(&cluster, &mut random).await;
+        cluster.agrees("the network was whole again").await;
+    }
+    stop.send_replace(true);
+    store.clear_faults();
+    store.apply_delayed();
+    let all = futures_util::future::join_all(work);
+    match time::timeout(EVERYTHING_ANSWERED, all).await {
+        Ok(ended) => {
+            for client in ended {
+                client.unwrap();
+            }
+        }
+        Err(_) => cluster.problem("a request was never answered".into()),
+    }
+    settled(&cluster, &direct).await;
+    let requests_an_hour = idle(&cluster).await;
+    let trace = store.applied().iter().fold(seed, |hash, put| {
+        let bytes = put.key.bytes().chain(put.bytes.iter().copied());
+        bytes.fold(hash.rotate_left(5) ^ put.step, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01B3)
+        })
+    });
+    let truth = std::mem::take(&mut *cluster.truth.lock().unwrap());
+    cluster.running.lock().unwrap().clear();
+    Report {
+        machines: count,
+        reads: truth.reads,
+        writes: truth.writes.len(),
+        pins_ended: truth.pins_ended,
+        missing: truth.missing,
+        dropped: truth.dropped.len(),
+        slowest_write: truth.writes.iter().max().copied().unwrap_or_default(),
+        dead_ms: truth.dead_ms,
+        agree_ms: truth.agree_ms,
+        requests_an_hour,
+        problems: truth.problems,
+        trace,
+    }
+}
+
+/// Everything acknowledged is there once, what was dropped is gone, and nobody leads.
+async fn settled(cluster: &Arc<Cluster>, direct: &Storage<Bucket>) {
+    let end = time::now() + secs(600);
+    let left = loop {
+        let root = direct.load_control(time::now() + secs(5)).await.unwrap();
+        let root = root.root();
+        let ready = root
+            .nodes
+            .iter()
+            .filter(|n| n.state == NodeState::Ready)
+            .count();
+        let dropped = cluster.truth.lock().unwrap().dropped.clone();
+        let files: usize = dropped
+            .iter()
+            .map(|table| {
+                let prefix = format!("{NAMESPACE}tables/{table}/");
+                cluster.store.list(&prefix).len()
+            })
+            .sum();
+        let left = if ready != cluster.count {
+            format!("{ready} of {} machines take part", cluster.count)
+        } else if files != 0 {
+            format!("{files} files of dropped tables are left")
+        } else if root.controller.lease_state == LeaseState::Held {
+            "somebody still leads".into()
+        } else {
+            break None;
+        };
+        if time::now() > end {
+            break Some(left);
+        }
+        time::sleep(secs(1)).await;
+    };
+    if let Some(left) = left {
+        cluster.problem(format!("10 min after the last request {left}"));
+    }
+    let truth = {
+        let truth = cluster.truth.lock().unwrap();
+        (truth.acknowledged.clone(), truth.dropping.clone())
+    };
+    for (table, acknowledged) in truth.0 {
+        if truth.1.contains(&table) {
+            continue;
+        }
+        let head = direct.load_table_head(table).await.unwrap();
+        let index = direct
+            .open_range_index(table, &head.snapshot().index, ColumnType::Int64)
+            .await
+            .unwrap();
+        let everything = KeyRange {
+            lower: None,
+            upper: None,
+        };
+        let mut cursor = index.cursor(&everything).unwrap();
+        let mut rows = Vec::new();
+        while let Some(found) = cursor.next().await.unwrap() {
+            rows.extend(rows_of(direct, table, &found.shard).await.unwrap());
+        }
+        if !rows.iter().eq(acknowledged.iter()) {
+            cluster.problem(format!(
+                "(2) a table has {} rows, and {} inserts were acknowledged",
+                rows.len(),
+                acknowledged.len()
+            ));
+        }
+    }
+}
+
+/// Nobody asks for anything. Returns how often the busiest machine asked the bucket in an hour.
+async fn idle(cluster: &Arc<Cluster>) -> u64 {
+    // Whoever looked last may still be on it.
+    time::sleep(secs(30)).await;
+    let writes = cluster.store.applied().len();
+    // For the first ten minutes messages still get lost.
+    time::sleep(secs(600)).await;
+    cluster.net.lock().unwrap().loss = 0;
+    time::sleep(secs(30)).await;
+    let count = |cluster: &Cluster| -> Vec<u64> {
+        let running = cluster.running.lock().unwrap();
+        running
+            .values()
+            .map(|machine| machine.requests.load(Ordering::Relaxed))
+            .collect()
+    };
+    let before = count(cluster);
+    time::sleep(IDLE).await;
+    let written = cluster.store.applied().split_off(writes);
+    if let Some(first) = written.first() {
+        cluster.problem(format!(
+            "(7) an idle cluster wrote {} times, first {}",
+            written.len(),
+            first.key
+        ));
+    }
+    let busiest = count(cluster)
+        .iter()
+        .zip(&before)
+        .map(|(after, before)| after - before)
+        .max()
+        .unwrap_or(0);
+    let an_hour = busiest * 3_600 / IDLE.as_secs();
+    if an_hour > REQUESTS_AN_HOUR {
+        cluster.problem(format!(
+            "an idle machine asks the bucket {an_hour} times an hour"
+        ));
+    }
+    an_hour
+}
+
+fn setting(name: &str, default: u64) -> u64 {
+    std::env::var(name).map_or(default, |value| value.parse().unwrap())
+}
+
+fn simulate(seed: u64, build: Build) -> Report {
+    let result = std::panic::catch_unwind(|| run(seed, |world| history(world, seed, build)));
+    result.unwrap_or_else(|panic| {
+        let text = panic
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| panic.downcast_ref::<&str>().map(|text| (*text).to_owned()));
+        Report {
+            problems: vec![format!("panic: {}", text.unwrap_or_default())],
+            ..Report::default()
+        }
+    })
+}
+fn sweep(first: u64, runs: u64, build: Build) -> BTreeMap<u64, Report> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8)) as u64;
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|thread| {
+                scope.spawn(move || {
+                    (first..first + runs)
+                        .filter(|seed| seed % threads == thread)
+                        .map(|seed| (seed, simulate(seed, build)))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().unwrap())
+            .collect()
+    })
+}
+
+#[test]
+fn being_wrong_about_who_is_alive_costs_time_only() {
+    let start = std::time::Instant::now();
+    let (first, runs) = (setting("NABEDRA_SEED", 1), setting("NABEDRA_CASES", 20));
+    let reports = sweep(first, runs, Build::Real);
+    let most = |f: fn(&Report) -> u64| reports.values().map(f).max().unwrap_or(0);
+    let sum = |f: fn(&Report) -> u64| reports.values().map(f).sum::<u64>();
+    println!(
+        "{runs} seeds from {first} in {:?}: {} queries, {} changes, {} tables dropped, {} queries \
+         ended with their pin, a dead machine got its last work after at most {} ms, agreed after \
+         at most {} ms, the slowest change took {} ms, an idle machine asks at most {} times an hour",
+        start.elapsed(),
+        sum(|r| r.reads as u64),
+        sum(|r| r.writes as u64),
+        sum(|r| r.dropped as u64),
+        sum(|r| r.pins_ended),
+        most(|r| r.dead_ms),
+        most(|r| r.agree_ms),
+        most(|r| r.slowest_write.as_millis() as u64),
+        most(|r| r.requests_an_hour),
+    );
+    let mut red = 0;
+    for (seed, report) in &reports {
+        if !report.problems.is_empty() {
+            red += 1;
+            println!(
+                "seed {seed} ({} machines): {}",
+                report.machines,
+                report.problems[..report.problems.len().min(4)].join("; ")
+            );
+        }
+    }
+    assert_eq!(red, 0, "{red} of {runs} seeds are red");
+    // The same seed takes the same steps.
+    if nabedra_rt::sim::TOKIO_RNG_SEEDED {
+        for seed in first..first + runs.min(3) {
+            assert_eq!(simulate(seed, Build::Real).trace, reports[&seed].trace);
+        }
+    }
+}
+
+/// The check can fail: a build that takes a suspicion as proof deletes what a frozen machine reads.
+#[test]
+fn a_build_that_takes_a_suspicion_as_proof_is_caught() {
+    let reports = sweep(
+        1,
+        setting("NABEDRA_CASES", 20).min(40),
+        Build::SuspicionIsProof,
+    );
+    let caught = reports.values().filter(|report| report.missing > 0).count();
+    println!("{caught} of {} seeds found a file missing", reports.len());
+    assert!(caught > 0);
+}

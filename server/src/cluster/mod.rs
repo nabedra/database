@@ -20,3 +20,6 @@ pub(crate) mod startup_config;
 pub(crate) mod startup_material;
 
 pub(crate) mod olap;
+
+#[cfg(all(test, feature = "sim"))]
+mod sim_tests;

@@ -5,26 +5,21 @@ use super::{
     http, time,
 };
 use crate::cluster::{
-    leading::{Others, counted_on},
+    leading::{Others, Silence, counted_on},
     member::Node,
     state::Control,
 };
 use axum::body::Body;
 use futures_util::{StreamExt, stream};
-use nabedra_swim::Liveness;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Mutex,
     time::Duration,
 };
-use tokio::time::Instant;
 use uuid::Uuid;
 
 /// How long the worker may take to answer before it counts as lost.
 const ANSWER: Duration = Duration::from_secs(2);
-/// A machine that hears fewer than half of the others may be the one that is cut off, so it leaves
-/// it to them for this long. The same for a machine that is not on the list as it is known here.
-const DEFER: Duration = Duration::from_secs(5);
 /// How often a worker without SWIM is asked whether it answers.
 pub(super) const PROBE: Duration = Duration::from_secs(2);
 const PROBES_AT_ONCE: usize = 64;
@@ -38,8 +33,7 @@ pub(super) struct Machines {
     pub(super) signer: Arc<Signer>,
     pub(super) storage: Arc<Storage<RuntimeStore>>,
     pub(super) pool: WorkerPool,
-    /// Since when a machine of SWIM does not answer.
-    silent: Mutex<BTreeMap<Uuid, Instant>>,
+    silence: Silence,
     /// Workers that something else than SWIM makes doubtful.
     doubtful: Mutex<BTreeSet<Uuid>>,
     /// How often in a row a worker did not answer, without SWIM.
@@ -60,7 +54,7 @@ impl Machines {
             signer,
             storage,
             pool,
-            silent: Mutex::default(),
+            silence: Silence::default(),
             doubtful: Mutex::default(),
             missed: Mutex::default(),
         }
@@ -136,13 +130,8 @@ impl Others for Machines {
             return false;
         };
         let liveness = seat.directory.liveness(node);
-        let mut silent = self.silent.lock().unwrap();
-        if matches!(liveness, Some(Liveness::Alive | Liveness::Suspect)) {
-            silent.remove(&node);
-            return false;
-        }
-        let since = *silent.entry(node).or_insert_with(time::now);
-        (liveness.is_some() && seat.directory.hears_half()) || time::elapsed(since) >= DEFER
+        self.silence
+            .doubts(node, liveness, || seat.directory.hears_half())
     }
 
     async fn answers(&self, root: &Control, node: &Node) -> bool {
