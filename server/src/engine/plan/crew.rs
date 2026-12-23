@@ -66,7 +66,11 @@ impl Crew {
     pub fn new(pool: &WorkerPool, request: u64, task_bytes: u64) -> Self {
         let threads = pool.worker_count().get();
         #[cfg(feature = "sim")]
-        let threads = if nabedra_rt::sim::world().is_some() { 1 } else { threads };
+        let threads = if nabedra_rt::sim::world().is_some() {
+            1
+        } else {
+            threads
+        };
         Self {
             pool: (threads > 1).then(|| pool.clone()),
             request,

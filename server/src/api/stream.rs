@@ -317,10 +317,7 @@ async fn execute<B: Backend>(
                 if size == 0 || size > wire::MAX_BATCH_BYTES {
                     return Err(internal().into());
                 }
-                let content_type = match batch.format {
-                    wire::Format::Rows => "application/json",
-                    wire::Format::Arrow => "application/vnd.apache.arrow.stream",
-                };
+                let content_type = batch.format.content_type();
                 let proxy_bytes = B::PROXY_BATCH_BYTES.min(size + wire::BATCH_FRAME_PREFIX_BYTES);
                 charge.shrink_to((proxy_bytes + 2 * EGRESS_CHUNK_BYTES) as u64)?;
                 let live = delivery.as_ref().map(|delivery| delivery.live.clone());

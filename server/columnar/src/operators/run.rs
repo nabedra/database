@@ -318,7 +318,11 @@ impl Kept {
 
 /// One sorted stream of parts that `sort` left in this order.
 pub fn merge(parts: Vec<Kept>, schema: &SchemaRef, by: &[By], space: &Space) -> Result<Rows> {
-    let kinds: Vec<_> = schema.fields().iter().map(|f| f.data_type().clone()).collect();
+    let kinds: Vec<_> = schema
+        .fields()
+        .iter()
+        .map(|f| f.data_type().clone())
+        .collect();
     let by = by.to_vec();
     let orders: Orders = Box::new(move || {
         let kind = |column: usize| &kinds[column];

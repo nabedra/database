@@ -48,12 +48,10 @@ path = "src/main.rs"
 
 [features]
 default = ["olap", "s3"]
-olap = ["dep:nabedra-protocol", "dep:nabedra-resources", "dep:nabedra-columnar", "dep:arrow-array", "dep:arrow-buffer", "dep:arrow-ipc", "dep:arrow-schema", "dep:arrow-select", "dep:parquet"]
+olap = ["dep:base64", "dep:nabedra-protocol", "dep:nabedra-resources", "dep:nabedra-columnar", "dep:arrow-array", "dep:arrow-buffer", "dep:arrow-ipc", "dep:arrow-schema", "dep:arrow-select", "dep:parquet"]
 oltp = ["dep:nabedra-protocol", "dep:nabedra-resources", "dep:nabedra-oltp-types", "dep:nabedra-transport", "dep:nabedra-oltp-storage", "dep:nabedra-oltp-replication", "dep:nabedra-kv", "dep:openraft", "dep:tokio-rustls", "dep:socket2"]
 cache = ["nabedra-rt/net", "dep:clock-bound-client", "dep:hashbrown", "dep:smallvec", "dep:toml", "dep:openraft", "dep:tokio-rustls"]
 test-hooks = []
-# Standalone HTTP collect verification. The default build advertises no join.
-olap-join-preview = ["olap"]
 oltp-backup-s3 = ["oltp", "s3", "nabedra-oltp-replication/s3"]
 s3 = ["dep:aws-config", "dep:aws-sdk-s3", "dep:aws-smithy-http-client", "dep:aws-types"]
 # Simulation builds of the library only (nabedra-rt deterministic runtime). src/main.rs
@@ -63,6 +61,7 @@ sim = ["dep:tower-service", "nabedra-rt/sim", "nabedra-rt/sim-openraft", "dep:na
 [dependencies]
 ring = "=0.17.14"
 sha2 = "=0.11.1"
+base64 = { version = "=0.23.1", optional = true }
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio"] }
 axum-server = { version = "=0.9.2", default-features = false, features = ["tls-rustls-ring"] }
 rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }

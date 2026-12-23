@@ -452,8 +452,6 @@ impl Reply {
 }
 pub(super) struct QueueRuntime {
     pub(super) streams: Arc<super::stream::Registry>,
-    #[cfg(any(test, feature = "olap-join-preview"))]
-    pub(super) join_retry: super::stream::join_retry::JoinRetry,
     queue: Mutex<Option<RequestQueue>>,
     retained_data: Mutex<BTreeMap<RequestKey, super::runtime::DataGrant>>,
     pub(super) seen: Mutex<queue_transport::ReplayCache>,
@@ -491,8 +489,6 @@ impl QueueRuntime {
     pub(super) fn new() -> Self {
         Self {
             streams: Arc::new(super::stream::Registry::new()),
-            #[cfg(any(test, feature = "olap-join-preview"))]
-            join_retry: super::stream::join_retry::JoinRetry::new(),
             queue: Mutex::new(None),
             retained_data: Mutex::new(BTreeMap::new()),
             seen: Mutex::new(queue_transport::ReplayCache::new()),
@@ -831,14 +827,21 @@ impl QueueRuntime {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum QueueCapture {
     NoSnapshot,
+    /// Every table that is read, all as they were at one moment.
     Reader {
-        table: Uuid,
-        pin: Uuid,
-        index: crate::storage::RangeIndexHead,
+        tables: Vec<ReadCapture>,
     },
     Mutation {
         schema: crate::protocol::TableDescriptor,
     },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReadCapture {
+    pub table: Uuid,
+    pub pin: Uuid,
+    pub index: crate::storage::RangeIndexHead,
 }
 
 pub(crate) fn queue_capture(record: &RequestRecord) -> Result<Option<QueueCapture>> {
@@ -849,18 +852,13 @@ pub(crate) fn queue_capture(record: &RequestRecord) -> Result<Option<QueueCaptur
         .transpose()
 }
 
-/// The partition dispatcher needs only the replicated pin identity. Receipt
-/// authorization also decodes the captured index from the same queue record.
-pub(super) enum RequestCapture {
-    Reader { table: Uuid, pin: Uuid },
-}
-
-pub(super) fn request_capture(record: &RequestRecord) -> Result<Option<RequestCapture>> {
+/// Whether the request holds this pin of a table.
+pub(super) fn request_has_pin(record: &RequestRecord, table: Uuid, pin: Uuid) -> Result<bool> {
     Ok(match queue_capture(record)? {
-        Some(QueueCapture::Reader { table, pin, .. }) => {
-            Some(RequestCapture::Reader { table, pin })
-        }
-        _ => None,
+        Some(QueueCapture::Reader { tables }) => tables
+            .iter()
+            .any(|held| (held.table, held.pin) == (table, pin)),
+        _ => false,
     })
 }
 
@@ -873,48 +871,143 @@ pub(super) fn request_mutation_schema(
     })
 }
 
-pub(super) async fn request_reader_pin(
+/// The pins of the tables that a request reads, in the order it names them.
+pub(super) async fn request_reader_pins(
     record: &RequestRecord,
     storage: &Storage<RuntimeStore>,
-) -> Result<Option<ReaderPin>> {
-    let Some(QueueCapture::Reader { table, pin, index }) = queue_capture(record)? else {
-        return Ok(None);
+) -> Result<Vec<ReaderPin>> {
+    let Some(QueueCapture::Reader { tables }) = queue_capture(record)? else {
+        return Ok(Vec::new());
     };
     let operation = crate::protocol::parse_request(&record.body)?.operation;
-    if reader_table(&operation) != Some(table) {
+    if !reader_tables(&operation)
+        .iter()
+        .eq(tables.iter().map(|held| &held.table))
+    {
         return Err(invalid());
     }
-    let count = matches!(operation, crate::protocol::Operation::Count(_));
-    let active = storage.load_reader_pin(table, pin).await.map_err(|error| {
-        if count {
-            super::count_failure(record.request_id, None, "coordinator_pin_load", error);
+    let load = tables.into_iter().map(|held| async move {
+        let active = storage
+            .load_reader_pin(held.table, held.pin)
+            .await
+            .map_err(|_| unavailable())?;
+        if active.fence().run_id != record.run_id
+            || active.fence().scheduler_term > record.scheduler_term
+            || active.snapshot().index != held.index
+        {
+            return Err(unavailable());
         }
-        unavailable()
-    })?;
-    if active.fence().run_id != record.run_id
-        || active.fence().scheduler_term > record.scheduler_term
-        || active.snapshot().index != index
-    {
-        if count {
-            super::count_failure(
-                record.request_id,
-                None,
-                "coordinator_pin_binding",
-                crate::protocol::ErrorCode::StorageUnavailable,
-            );
-        }
-        return Err(unavailable());
-    }
-    Ok(Some(active))
+        Ok(active)
+    });
+    futures_util::future::try_join_all(load).await
 }
 
-pub(crate) fn reader_table(operation: &crate::protocol::Operation) -> Option<Uuid> {
+/// The tables that an operation only reads, each once.
+pub(crate) fn reader_tables(operation: &crate::protocol::Operation) -> Vec<Uuid> {
     use crate::protocol::Operation;
     match operation {
-        Operation::Get(_) | Operation::Collect(_) | Operation::Count(_) | Operation::Explain(_) => {
-            crate::engine::operation_table_id(operation)
+        Operation::Get(payload) => vec![payload.table_id],
+        Operation::CollectPlan(payload)
+        | Operation::CountPlan(payload)
+        | Operation::ExplainPlan(payload) => plan_tables(payload.plan.plan()),
+        _ => Vec::new(),
+    }
+}
+
+pub(crate) fn plan_tables(plan: &nabedra_protocol::plan::Plan) -> Vec<Uuid> {
+    let mut tables = Vec::new();
+    for table in plan.tables() {
+        if !tables.contains(&table) {
+            tables.push(table);
         }
-        _ => None,
+    }
+    tables
+}
+
+/// Tries to find a moment at which no table was being changed.
+const MOMENT_ATTEMPTS: u32 = 20;
+
+/// Pins tables as they were at one moment. `pin` pins one table as it is when it is called.
+pub(crate) async fn pin_at_one_moment<B: ObjectStore, F>(
+    storage: &Storage<B>,
+    tables: &[Uuid],
+    pin: impl Fn(Uuid) -> F,
+) -> Result<Vec<ReaderPin>>
+where
+    F: Future<Output = std::result::Result<ReaderPin, StorageError>>,
+{
+    let missing = |error| match error {
+        StorageError::NotFound => {
+            http::operation_error(crate::protocol::ErrorCode::NotFound, "table not found")
+        }
+        StorageError::Conflict => http::failure(crate::protocol::ErrorCode::Conflict),
+        _ => unavailable(),
+    };
+    let release = |pins: Vec<ReaderPin>| async move {
+        for pin in pins {
+            release_pin(storage, pin.snapshot().descriptor.id, pin.pin_id()).await;
+        }
+    };
+    let found = futures_util::future::join_all(tables.iter().map(|table| pin(*table))).await;
+    let mut pins = Vec::with_capacity(tables.len());
+    let mut failed = None;
+    for one in found {
+        match one {
+            Ok(one) => pins.push(one),
+            Err(error) => failed = Some(missing(error)),
+        }
+    }
+    let mut attempt = 0;
+    while failed.is_none() && pins.len() > 1 {
+        // Each table is looked at twice. One whose last change is the same both times didn't change
+        // between them, and all the first looks came before all the second ones.
+        let look = || async {
+            let heads = tables.iter().map(|table| storage.load_table_head(*table));
+            futures_util::future::try_join_all(heads).await
+        };
+        let (first, second) = match (look().await, look().await) {
+            (Ok(first), Ok(second)) => (first, second),
+            (Err(error), _) | (_, Err(error)) => {
+                failed = Some(missing(error));
+                break;
+            }
+        };
+        let old: Vec<usize> = (0..pins.len())
+            .filter(|at| {
+                first[*at].decision_head() != second[*at].decision_head()
+                    || first[*at].snapshot() != pins[*at].snapshot()
+            })
+            .collect();
+        if old.is_empty() {
+            break;
+        }
+        attempt += 1;
+        if attempt == MOMENT_ATTEMPTS {
+            failed = Some(http::operation_error(
+                crate::protocol::ErrorCode::Overloaded,
+                "the tables of the query change too often to read them at one moment. Try again",
+            ));
+            break;
+        }
+        for at in old {
+            match pin(tables[at]).await {
+                Ok(new) => {
+                    let old = std::mem::replace(&mut pins[at], new);
+                    release(vec![old]).await;
+                }
+                Err(error) => {
+                    failed = Some(missing(error));
+                    break;
+                }
+            }
+        }
+    }
+    match failed {
+        Some(error) => {
+            release(pins).await;
+            Err(error)
+        }
+        None => Ok(pins),
     }
 }
 
@@ -1012,24 +1105,22 @@ pub(crate) async fn capture_request<B: ObjectStore>(
                 schema: schema.clone(),
             });
         }
-    } else if let Some(table) = reader_table(&request.operation) {
-        let pin = nabedra_rt::ids::uuid_v4();
-        let active =
-            storage
-                .pin_table_reader(table, fence, pin)
-                .await
-                .map_err(|error| match error {
-                    StorageError::NotFound => http::operation_error(
-                        crate::protocol::ErrorCode::NotFound,
-                        "table not found",
-                    ),
-                    StorageError::Conflict => http::failure(crate::protocol::ErrorCode::Conflict),
-                    _ => unavailable(),
-                })?;
+    } else {
+        let tables = reader_tables(&request.operation);
+        if tables.is_empty() {
+            return Ok(QueueCapture::NoSnapshot);
+        }
+        let pins = pin_at_one_moment(storage, &tables, |table| {
+            storage.pin_table_reader(table, fence, nabedra_rt::ids::uuid_v4())
+        })
+        .await?;
+        let tables = pins.iter().map(|pin| ReadCapture {
+            table: pin.snapshot().descriptor.id,
+            pin: pin.pin_id(),
+            index: pin.snapshot().index.clone(),
+        });
         return Ok(QueueCapture::Reader {
-            table,
-            pin,
-            index: active.snapshot().index.clone(),
+            tables: tables.collect(),
         });
     }
     Ok(QueueCapture::NoSnapshot)
@@ -1056,10 +1147,11 @@ async fn authorize_retained_read(
                 ObjectAccessError::Storage(_) => unavailable(),
             })
     };
-    if let Some(table) = crate::engine::operation_table_id(&operation) {
+    let Some(QueueCapture::Reader { tables }) = queue_capture(record)? else {
+        return Ok(());
+    };
+    for ReadCapture { table, index, .. } in tables {
         authorize(ObjectKey::table_head(table)).await?;
-    }
-    if let Some(QueueCapture::Reader { table, index, .. }) = queue_capture(record)? {
         let root_key = ObjectKey::range_index_page(table, index.root.as_bytes());
         authorize(root_key).await?;
         let root = crate::engine::open_accounted_index(storage, pool, table, &index, true).await?;
@@ -1075,14 +1167,20 @@ async fn authorize_retained_read(
     Ok(())
 }
 
+async fn release_pin<B: ObjectStore>(storage: &Storage<B>, table: Uuid, pin: Uuid) {
+    if let Err(error) = storage.release_reader_pin(table, pin).await {
+        eprintln!("nabedra-db: OLAP reader pin release for {table} will need recovery ({error})");
+    }
+}
+
 pub(crate) async fn release_capture<B: ObjectStore>(
     storage: &Storage<B>,
     capture: Option<QueueCapture>,
 ) {
-    if let Some(QueueCapture::Reader { table, pin, .. }) = capture
-        && let Err(error) = storage.release_reader_pin(table, pin).await
-    {
-        eprintln!("nabedra-db: OLAP reader pin release for {table} will need recovery ({error})");
+    if let Some(QueueCapture::Reader { tables }) = capture {
+        for held in tables {
+            release_pin(storage, held.table, held.pin).await;
+        }
     }
 }
 /// A replay at a later term cannot drain a read begun under the pin's
@@ -1092,13 +1190,16 @@ pub(crate) async fn release_settled_capture<B: ObjectStore>(
     capture: Option<QueueCapture>,
     attempt: CatalogFence,
 ) {
-    if let Some(QueueCapture::Reader { table, pin, .. }) = &capture
-        && storage
-            .load_reader_pin(*table, *pin)
-            .await
-            .is_ok_and(|active| active.fence() == attempt)
-    {
-        release_capture(storage, capture).await;
+    if let Some(QueueCapture::Reader { tables }) = capture {
+        for held in tables {
+            if storage
+                .load_reader_pin(held.table, held.pin)
+                .await
+                .is_ok_and(|active| active.fence() == attempt)
+            {
+                release_pin(storage, held.table, held.pin).await;
+            }
+        }
     }
 }
 
@@ -2452,10 +2553,10 @@ impl Worker {
                         let grant = self.queue_data_for_record(&record).await?;
                         self.owned_namespace(root, &grant).await?;
                         let operation = crate::protocol::parse_request(&record.body)?.operation;
-                        if reader_table(&operation).is_some()
-                            && request_reader_pin(&record, &grant.storage())
+                        if !reader_tables(&operation).is_empty()
+                            && request_reader_pins(&record, &grant.storage())
                                 .await?
-                                .is_none()
+                                .is_empty()
                         {
                             return Err(unavailable());
                         }
@@ -2871,11 +2972,8 @@ impl Worker {
         self: Arc<Self>,
         mut stop: tokio::sync::watch::Receiver<bool>,
         mut cursor: crate::cluster::olap::MaintenanceCursor,
-        _recover_join: bool,
     ) {
         let mut scope = None;
-        #[cfg(any(test, feature = "olap-join-preview"))]
-        let mut join_after = None;
         while !*stop.borrow() {
             tokio::select! {
                 _ = stop.changed() => break,
@@ -2889,10 +2987,6 @@ impl Worker {
             if !self.owns_queue_scheduler(&root) {
                 continue;
             }
-            #[cfg(any(test, feature = "olap-join-preview"))]
-            let join_complete = join_after.is_none();
-            #[cfg(not(any(test, feature = "olap-join-preview")))]
-            let join_complete = true;
             let context = {
                 let queue = self.queue.queue.lock().unwrap();
                 queue.as_ref().and_then(|q| {
@@ -2903,7 +2997,7 @@ impl Worker {
                             if context.validate(now_ms() / 1000).is_err()
                                 || scope.as_ref().is_some_and(|last| {
                                     &identity < last
-                                        || (&identity == last && cursor.complete() && join_complete)
+                                        || (&identity == last && cursor.complete())
                                 })
                             {
                                 return None;
@@ -2917,18 +3011,10 @@ impl Worker {
             let Some((key, context)) = context else {
                 scope = None;
                 cursor.reset();
-                #[cfg(any(test, feature = "olap-join-preview"))]
-                {
-                    join_after = None;
-                }
                 continue;
             };
             if scope.as_ref() != Some(&key) {
                 cursor.reset();
-                #[cfg(any(test, feature = "olap-join-preview"))]
-                {
-                    join_after = None;
-                }
             }
             scope = Some(key);
             let page = async {
@@ -2941,28 +3027,14 @@ impl Worker {
                     .await
                     .map_err(|_| StorageError::Unavailable)?;
                 let store = grant.storage();
-                if !cursor.complete() {
-                    crate::cluster::olap::sweep_page(
-                        &store,
-                        Some(root.cluster_id),
-                        namespace.fence(),
-                        &mut cursor,
-                        false,
-                    )
-                    .await?;
-                }
-                #[cfg(any(test, feature = "olap-join-preview"))]
-                if _recover_join {
-                    join_after = super::stream::recover_join_intents(
-                        &self,
-                        &store,
-                        &root,
-                        namespace.fence(),
-                        join_after,
-                    )
-                    .await?;
-                }
-                Ok(())
+                crate::cluster::olap::sweep_page(
+                    &store,
+                    Some(root.cluster_id),
+                    namespace.fence(),
+                    &mut cursor,
+                    false,
+                )
+                .await
             };
             let swept = tokio::select! {
                 _ = stop.changed() => break,
@@ -2986,14 +3058,12 @@ impl Worker {
             let stop = stop.clone();
             nabedra_rt::task::spawn(async move {
                 tokio::join!(
-                    state.clone().scoped_maintenance(stop.clone(), tables, true),
-                    state.scoped_maintenance(stop, metadata, false),
+                    state.clone().scoped_maintenance(stop.clone(), tables),
+                    state.scoped_maintenance(stop, metadata),
                 );
             })
         });
         let stream_reaper = super::stream::start_pin_reaper(&self, stop.clone());
-        #[cfg(any(test, feature = "olap-join-preview"))]
-        let join_reaper = super::stream::join_retry::start(&self, stop.clone());
         let mut tasks = tokio::task::JoinSet::new();
         loop {
             if *stop.borrow() {
@@ -3127,8 +3197,6 @@ impl Worker {
         }
         while tasks.join_next().await.is_some() {}
         let _ = stream_reaper.await;
-        #[cfg(any(test, feature = "olap-join-preview"))]
-        let _ = join_reaper.await;
         if let Some(sweeper) = sweeper {
             let _ = sweeper.await;
         }

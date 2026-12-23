@@ -5,7 +5,7 @@ use crate::{
     engine::Engine,
     executor::Executor,
     node::queue_runtime::{QueueCapture, capture_request, queue_capture, release_capture},
-    protocol::{ErrorCode, Outcome, ProtocolError},
+    protocol::{ErrorCode, Operation, Outcome, ProtocolError},
     request_queue::{QueueError, QueueLimits, Receipt, RequestQueue, RequestRecord, RequestState},
     storage::{CatalogFence, ObjectStore, StorageError},
 };
@@ -28,8 +28,7 @@ pub(crate) struct LocalQueue {
     active: Mutex<std::collections::BTreeSet<Uuid>>,
     tasks: Executor,
     read_slots: Semaphore,
-    #[cfg(any(test, feature = "olap-join-preview"))]
-    join_cleanup: Arc<super::join::JoinCleanup>,
+    pub(super) streams: crate::node::stream::Local,
     config: crate::config::ExecutionConfig,
     cold_start: bool,
     execution_headroom: u64,
@@ -71,8 +70,7 @@ impl LocalQueue {
             active: Mutex::new(std::collections::BTreeSet::new()),
             tasks: Executor::new(config.max_pending_requests as usize, 0)?,
             read_slots: Semaphore::new(read_slots),
-            #[cfg(any(test, feature = "olap-join-preview"))]
-            join_cleanup: super::join::JoinCleanup::new(),
+            streams: crate::node::stream::Local::new(),
             config,
             cold_start,
             execution_headroom: budget.execution_headroom,
@@ -132,31 +130,7 @@ impl LocalQueue {
                 }
             });
         }
-        #[cfg(any(test, feature = "olap-join-preview"))]
-        super::join::spawn_recovery(
-            engine.clone(),
-            self.maintenance_stop.subscribe(),
-            fence,
-            cold_start,
-            self.member,
-            self.join_cleanup.clone(),
-        );
         Ok(fence)
-    }
-    #[cfg(any(test, feature = "olap-join-preview"))]
-    pub(super) fn join_cleanup(&self) -> &super::join::JoinCleanup {
-        &self.join_cleanup
-    }
-    #[cfg(any(test, feature = "olap-join-preview"))]
-    pub(super) fn join_incarnation(&self) -> Uuid {
-        self.member
-    }
-
-    #[cfg(any(test, feature = "olap-join-preview"))]
-    pub(super) async fn join_read_slot(
-        &self,
-    ) -> Result<tokio::sync::SemaphorePermit<'_>, ProtocolError> {
-        self.read_slots.acquire().await.map_err(|_| unavailable())
     }
     pub(super) async fn submit<B: ObjectStore + 'static>(
         self: &Arc<Self>,
@@ -324,17 +298,13 @@ impl LocalQueue {
             )
             .await?;
         let result = async {
-            let pinned = if let Some(QueueCapture::Reader { table, pin, .. }) = &capture {
-                Some(
-                    engine
-                        .storage()
-                        .load_reader_pin(*table, *pin)
-                        .await
-                        .map_err(|_| unavailable())?,
-                )
-            } else {
-                None
-            };
+            let mut pins = Vec::new();
+            if let Some(QueueCapture::Reader { tables }) = &capture {
+                for one in tables {
+                    let pin = engine.storage().load_reader_pin(one.table, one.pin).await;
+                    pins.push(pin.map_err(|_| unavailable())?);
+                }
+            }
             {
                 let mut state = self.state.lock().unwrap();
                 let q = state.as_mut().ok_or_else(unavailable)?;
@@ -350,7 +320,22 @@ impl LocalQueue {
                 self.settle_mutation(&engine, bytes, fence, id, schema)
                     .await?
             } else {
-                retry_read(|| engine.execute_table_request(&bytes, fence, pinned.as_ref())).await?
+                match crate::protocol::parse_request(&bytes)?.operation {
+                    operation @ (Operation::CollectPlan(_)
+                    | Operation::CountPlan(_)
+                    | Operation::ExplainPlan(_)) => {
+                        let answer = || {
+                            let operation = operation.clone();
+                            self.streams
+                                .answer(&engine, fence.run_id, id, operation, &pins)
+                        };
+                        retry_read(answer).await?
+                    }
+                    _ => {
+                        let answer = || engine.execute_table_request(&bytes, fence, pins.first());
+                        retry_read(answer).await?
+                    }
+                }
             };
             if !mutation {
                 let current = engine

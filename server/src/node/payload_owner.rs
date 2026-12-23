@@ -3027,19 +3027,6 @@ impl PayloadOwners {
     }
 }
 impl PayloadLease {
-    #[cfg(any(test, feature = "olap-join-preview"))]
-    pub(super) fn join_spool_operation(&self, limits: SpoolLimits) -> Result<Arc<SpoolOperation>> {
-        if self.slot.kind != Kind::Process || self.slot.cancelled() {
-            return Err(OwnerError::Refused);
-        }
-        let disk = self.slot.disk.lock().map_err(|_| OwnerError::Invalid)?;
-        let spool = disk
-            .as_ref()
-            .and_then(|current| current.spool.as_ref())
-            .ok_or(OwnerError::Refused)?;
-        Ok(Arc::new(spool.operation(limits)))
-    }
-
     #[allow(dead_code)] // R07 consumes this along with configured storage/catalog completion.
     pub(super) async fn process_ready(&mut self) -> Result<ProcessReady> {
         if !matches!(self.ready().await?, Reply::Ready) {

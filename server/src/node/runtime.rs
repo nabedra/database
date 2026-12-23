@@ -114,22 +114,6 @@ impl hyper::body::Body for ResponseRetention {
     }
 }
 impl Worker {
-    #[cfg(any(test, feature = "olap-join-preview"))]
-    pub(super) fn admit_join_execution(&self) -> Result<crate::executor::Admission> {
-        if !self.accepting.load(Ordering::Acquire) {
-            return Err(http::failure(ErrorCode::Overloaded));
-        }
-        self.operations.try_admit()
-    }
-
-    #[cfg(any(test, feature = "olap-join-preview"))]
-    pub(super) fn join_spool_operation(&self) -> Result<Arc<super::spool::SpoolOperation>> {
-        let limits = SpoolLimits::new(1 << 30, 65_536).map_err(|_| invalid())?;
-        self.process
-            .join_spool_operation(limits)
-            .map_err(|_| unavailable())
-    }
-
     pub(super) async fn open_database(
         &self,
         context: crate::storage::context::RequestContext,
@@ -442,11 +426,12 @@ impl Worker {
                         .table_capture
                         .as_ref()
                         .ok_or_else(unavailable)?;
-                    if !matches!(
-                        super::queue_runtime::request_capture(&record)?,
-                        Some(super::queue_runtime::RequestCapture::Reader { table, pin })
-                            if table == job.table.id && Some(pin) == capture.pin_id
-                    ) {
+                    if !match capture.pin_id {
+                        Some(pin) => {
+                            super::queue_runtime::request_has_pin(&record, job.table.id, pin)?
+                        }
+                        None => false,
+                    } {
                         job.count_failure("worker_queue_pin", ErrorCode::StorageUnavailable);
                         return Err(unavailable());
                     }
@@ -911,6 +896,7 @@ async fn worker_process(
         let configured=super::initialization::InitializedWorker::validate(boot,initialization,ready.clone(),storage.clone(),&cpu_pool).await?;
         receiver.lock().unwrap().complete_initialization(process_ready,configured).map_err(|_|invalid())?;
         let tls=crate::runtime::retained_tls(ready.prepared.tls.as_ref())?;
+        crate::engine::plan::prepare()?;
         let worker=Arc::new(Worker{#[cfg(test)] test_job_barrier:Mutex::new(None),#[cfg(test)] test_terminal_replication_barrier:Mutex::new(None),ready,storage,registry,cpu:partition_pool.clone(),control_cpu:cpu_pool.clone(),control_budget,progress_budget,coordination_slots,signer,client,initialization,owners:owners.clone(),receiver,pin,process:Arc::new(process),operations:Executor::new(coordination_slots,0)?,partitions:Executor::new(partition_slots,0)?,controls:Executor::new(8,0)?,sending:Executor::new(partition_slots,0)?,operation_transport:Arc::new(Semaphore::new(coordination_slots)),partition_transport:Arc::new(Semaphore::new(partition_slots)),control_transport:Arc::new(Semaphore::new(8)),accepting:AtomicBool::new(true),queue:super::queue_runtime::QueueRuntime::new(),remote_scheduler:super::coordinator::RemoteScheduler::new()});
         startup.set_stage("initialize_queue");
         worker.initialize_queue().await.inspect_err(|error| {

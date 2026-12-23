@@ -2,9 +2,8 @@
 //! completion diagnostics all run inside the executor's owned operation.
 mod control;
 pub mod health;
-#[cfg(any(test, feature = "olap-join-preview"))]
-pub(crate) mod join;
 mod queue;
+pub(crate) mod result;
 pub mod response;
 pub(crate) mod stream;
 
@@ -33,10 +32,7 @@ struct ApiState<B: ObjectStore> {
     executor: Executor,
     token: String,
     queue: Arc<queue::LocalQueue>,
-    streams: crate::node::stream::Local,
     stream_frontend: Arc<stream::Frontend>,
-    #[cfg(any(test, feature = "olap-join-preview"))]
-    join_scratch: Option<join::Scratch>,
 }
 
 impl<B: ObjectStore + 'static> stream::Backend for ApiState<B> {
@@ -70,7 +66,7 @@ impl<B: ObjectStore + 'static> stream::Backend for ApiState<B> {
         _context: Option<crate::storage::context::RequestContext>,
     ) -> Result<crate::node::stream::wire::Reply, crate::node::stream::wire::Error> {
         let fence = self.queue.initialize(&self.engine).await?;
-        self.streams.call(&self.engine, fence.run_id, request).await
+        self.queue.streams.call(&self.engine, fence.run_id, request).await
     }
 }
 
@@ -120,13 +116,10 @@ pub(crate) fn router_with_queue_startup<B: ObjectStore + 'static>(
     cold_start: bool,
     stream_frontend: Arc<stream::Frontend>,
 ) -> Result<(Router, Executor, Arc<queue::LocalQueue>), ProtocolError> {
+    crate::engine::plan::prepare()?;
     let queue = queue::LocalQueue::new(&engine, execution, cold_start)?;
     let tasks = queue.executor();
-    #[cfg(any(test, feature = "olap-join-preview"))]
-    let join_scratch = join::Scratch::configured()?;
     let router = Router::new();
-    #[cfg(any(test, feature = "olap-join-preview"))]
-    let router = router.route(join::PATH, post(join::collect::<B>));
     Ok((
         router
             .route("/v1/operations", post(operations::<B>))
@@ -142,10 +135,7 @@ pub(crate) fn router_with_queue_startup<B: ObjectStore + 'static>(
                 executor,
                 token,
                 queue: queue.clone(),
-                streams: crate::node::stream::Local::new(),
                 stream_frontend,
-                #[cfg(any(test, feature = "olap-join-preview"))]
-                join_scratch,
             })),
         tasks,
         queue,
@@ -260,16 +250,19 @@ async fn execute_request<B: ObjectStore + 'static>(
     let request_id = Some(parsed.request_id);
     let name = Some(parsed.operation.name());
     drop(parsed);
-    let mut record = match state.queue.submit(state.engine.clone(), bytes).await {
-        Ok(r) => r,
-        Err(error) => return failure(request_id, name, started, error),
+    let submit = |bytes, _| async {
+        let mut record = state.queue.submit(state.engine.clone(), bytes).await?;
+        record.body = Vec::new();
+        record.pinned_catalog = None;
+        record.response_body = None;
+        drop(_staging);
+        state.queue.wait(&state.engine, &record).await
     };
-    record.body = Vec::new();
-    record.pinned_catalog = None;
-    record.response_body = None;
-    drop(_staging);
-    match state.queue.wait(&state.engine, &record).await {
-        Ok(encoded) => complete(encoded, request_id, name, started, None),
+    match result::answer(&*state, bytes, None, submit).await {
+        Ok(answer) => {
+            log_completion(answer.status, request_id, name, started, None);
+            answer.respond()
+        }
         Err(error) => failure(request_id, name, started, error),
     }
 }
@@ -479,6 +472,23 @@ fn complete_body(
     started: Instant,
     code: Option<ErrorCode>,
 ) -> Response {
+    log_completion(status, id, operation, started, code);
+    let mut response = Response::new(body);
+    *response.status_mut() = StatusCode::from_u16(status).expect("protocol HTTP status");
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    response
+}
+
+fn log_completion(
+    status: u16,
+    id: Option<Uuid>,
+    operation: Option<&'static str>,
+    started: Instant,
+    code: Option<ErrorCode>,
+) {
     let code = match status {
         413 => Some(ErrorCode::LimitExceeded),
         500 => Some(ErrorCode::InternalError),
@@ -494,11 +504,4 @@ fn complete_body(
         status,
         "operation completed"
     );
-    let mut response = Response::new(body);
-    *response.status_mut() = StatusCode::from_u16(status).expect("protocol HTTP status");
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json"),
-    );
-    response
 }

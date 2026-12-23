@@ -27,12 +27,17 @@ impl Temp {
         let wrong = |message: String| {
             ProtocolError::new(ErrorCode::ValidationError, message, Outcome::NotApplied)
         };
-        let limit = match std::env::var(LIMIT) {
-            Ok(text) => Some(text.parse().ok().filter(|limit| *limit > 0).ok_or_else(|| {
-                wrong(format!("{LIMIT} is the number of bytes one query can use, such as 10000000000"))
-            })?),
-            Err(_) => None,
-        };
+        let limit =
+            match std::env::var(LIMIT) {
+                Ok(text) => Some(text.parse().ok().filter(|limit| *limit > 0).ok_or_else(
+                    || {
+                        wrong(format!(
+                            "{LIMIT} is the number of bytes one query can use, such as 10000000000"
+                        ))
+                    },
+                )?),
+                Err(_) => None,
+            };
         let parent = std::env::var_os(DIRECTORY).map_or_else(std::env::temp_dir, PathBuf::from);
         // SAFETY: getuid has no arguments, no memory of ours and no errors.
         let user = unsafe { libc::getuid() };
@@ -69,9 +74,13 @@ fn clear(dir: &Path) {
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let owner = name
-            .to_str()
-            .and_then(|name| name.strip_prefix("columnar-")?.split('-').next()?.parse().ok());
+        let owner = name.to_str().and_then(|name| {
+            name.strip_prefix("columnar-")?
+                .split('-')
+                .next()?
+                .parse()
+                .ok()
+        });
         // Another server of the same user can be running.
         let alive = |process: i32| {
             // SAFETY: signal 0 sends nothing. It only asks whether the process is there.

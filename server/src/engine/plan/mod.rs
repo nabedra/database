@@ -11,8 +11,10 @@ mod expression;
 mod meter;
 mod optimize;
 mod pages;
+mod pinned;
 mod run;
 mod scan;
+mod serve;
 mod skip;
 mod source;
 mod temp;
@@ -20,8 +22,11 @@ mod tree;
 
 pub(crate) use explain::Report;
 pub(crate) use pages::{Part, Parts, Place, Reader, with_next};
+pub(crate) use pinned::PinnedPlan;
 pub(crate) use scan::{Bucket, Stop, Table};
-pub(crate) use source::{Store, tables};
+pub(crate) use serve::{Asked, collected, expected_plan, go_on, prepare};
+pub(crate) use source::Store;
+use source::tables;
 pub(crate) use temp::Temp;
 
 use crate::{
@@ -33,7 +38,10 @@ use arrow_array::RecordBatch;
 use budget::{Budget, Capped, Files, StepSpace};
 use crew::Crew;
 use meter::Step;
-use nabedra_columnar::{Error, operators::{Disk, Rows, Space}};
+use nabedra_columnar::{
+    Error,
+    operators::{Disk, Rows, Space},
+};
 use nabedra_protocol::{
     check::{Column, Schemas, TypedPlan},
     plan::{Plan, Source},
@@ -88,7 +96,11 @@ pub(crate) struct Query {
 impl Query {
     pub(crate) fn new(plan: &Plan, tables: &Tables) -> Result<Self, ProtocolError> {
         let typed = checked(plan, tables)?;
-        Ok(Self::of(tree::grow(&typed), typed.result().to_vec(), tables))
+        Ok(Self::of(
+            tree::grow(&typed),
+            typed.result().to_vec(),
+            tables,
+        ))
     }
 
     /// How many rows the query has, instead of the rows.
@@ -101,7 +113,11 @@ impl Query {
 
     fn of(tree: Tree, columns: Vec<Column>, tables: &Tables) -> Self {
         let sizes = Sizes {
-            rows: tables.0.iter().map(|(id, table)| (*id, table.rows())).collect(),
+            rows: tables
+                .0
+                .iter()
+                .map(|(id, table)| (*id, table.rows()))
+                .collect(),
             keys: tables
                 .0
                 .iter()
@@ -316,6 +332,21 @@ impl Running {
         Ok(())
     }
 
+    /// The number that a query made by [`Query::count`] gives.
+    fn count(&mut self) -> Result<u64, ProtocolError> {
+        use arrow_array::{cast::AsArray, types::Int64Type};
+        let mut count = 0;
+        while let Some((_, batch)) = self.next()? {
+            let found = batch
+                .columns()
+                .first()
+                .and_then(|one| one.as_primitive_opt::<Int64Type>());
+            let found = found.ok_or_else(|| internal(&"a count is no number"))?;
+            count += found.iter().flatten().sum::<i64>() as u64;
+        }
+        Ok(count)
+    }
+
     fn by_file(&self) -> bool {
         matches!(self.rows, Answer::Files(_))
     }
@@ -357,7 +388,8 @@ fn internal(error: &dyn std::fmt::Display) -> ProtocolError {
 
 /// An error of the engine as the user reads it.
 fn told(error: Error, temp: &Temp) -> ProtocolError {
-    let wrong = |message| ProtocolError::new(ErrorCode::ValidationError, message, Outcome::NotApplied);
+    let wrong =
+        |message| ProtocolError::new(ErrorCode::ValidationError, message, Outcome::NotApplied);
     match error {
         Error::Source(error) => match error.downcast::<ProtocolError>() {
             Ok(error) => *error,

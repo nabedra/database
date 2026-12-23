@@ -178,7 +178,9 @@ fn push(tree: Tree, mut all: Vec<Expr>) -> Tree {
             columns,
         },
         Node::Explode { from, column } => {
-            let down = part(&mut all, |one| !can_fail(one) && !reads(one).contains(&column));
+            let down = part(&mut all, |one| {
+                !can_fail(one) && !reads(one).contains(&column)
+            });
             Tree {
                 node: Node::Explode {
                     from: Box::new(push(*from, down)),
@@ -210,10 +212,18 @@ fn push_join(
         above.iter().any(|one| rejects_empty(one, side))
     };
     if matches!(how, How::Left | How::Full) && rejects(&above, &|at| at >= width) {
-        how = if how == How::Left { How::Inner } else { How::Right };
+        how = if how == How::Left {
+            How::Inner
+        } else {
+            How::Right
+        };
     }
     if matches!(how, How::Right | How::Full) && rejects(&above, &|at| at < width) {
-        how = if how == How::Right { How::Inner } else { How::Left };
+        how = if how == How::Right {
+            How::Inner
+        } else {
+            How::Left
+        };
     }
     let (mut to_left, mut to_right) = (Vec::new(), Vec::new());
     if matches!(how, How::Inner | How::Left | How::Semi | How::Anti) {
@@ -235,13 +245,15 @@ fn push_join(
             !can_fail(one) && is_right(one) && !reads(one).is_empty()
         }));
     }
-    rest.retain(|one| match equal_sides(one, &|at| usize::from(at >= width)) {
-        Some((a, b)) if !can_fail(one) => {
-            on.push((a, moved(&b, |at| at - width)));
-            false
-        }
-        _ => true,
-    });
+    rest.retain(
+        |one| match equal_sides(one, &|at| usize::from(at >= width)) {
+            Some((a, b)) if !can_fail(one) => {
+                on.push((a, moved(&b, |at| at - width)));
+                false
+            }
+            _ => true,
+        },
+    );
     // What an `or` asks of one side alone goes there too, next to the whole condition.
     if how == How::Inner {
         for one in &rest {
@@ -420,10 +432,7 @@ fn settle(tree: Tree) -> Tree {
     };
     let (width, other) = (left.columns.len(), right.columns.len());
     let (mut a, mut b) = (Wider::new(*left), Wider::new(*right));
-    let on: Vec<_> = on
-        .iter()
-        .map(|(x, y)| (a.place(x), b.place(y)))
-        .collect();
+    let on: Vec<_> = on.iter().map(|(x, y)| (a.place(x), b.place(y))).collect();
     let (left, right) = (a.finish(), b.finish());
     let shift = left.columns.len();
     let on = on
@@ -439,7 +448,10 @@ fn settle(tree: Tree) -> Tree {
     let rest = rest.iter().map(|one| moved(one, to)).collect();
     let grew = left.columns.len() > width || right.columns.len() > other;
     let mut joined = left.join(right, on, rest, how);
-    if let Node::Join { build_left: side, .. } = &mut joined.node {
+    if let Node::Join {
+        build_left: side, ..
+    } = &mut joined.node
+    {
         *side = build_left;
     }
     if !grew {
@@ -492,7 +504,10 @@ fn prune(tree: Tree, need: &BTreeSet<usize>) -> Pruned {
                 node: Node::Scan {
                     table,
                     read: used.iter().map(|at| read[*at]).collect(),
-                    all: all.iter().map(|one| moved(one, |old| at(&used, old))).collect(),
+                    all: all
+                        .iter()
+                        .map(|one| moved(one, |old| at(&used, old)))
+                        .collect(),
                     keep: given.iter().map(|old| at(&used, keep[*old])).collect(),
                 },
                 columns: chosen(&columns, &given),
@@ -502,16 +517,17 @@ fn prune(tree: Tree, need: &BTreeSet<usize>) -> Pruned {
         Node::Filter { from, all } => {
             let inner = need.iter().copied().chain(reads_all(&all)).collect();
             let (from, given) = prune(*from, &inner);
-            let all = all.iter().map(|one| moved(one, |old| at(&given, old))).collect();
+            let all = all
+                .iter()
+                .map(|one| moved(one, |old| at(&given, old)))
+                .collect();
             (from.filter(all), given)
         }
         Node::Project { from, exprs } => {
             let given: Vec<_> = need.iter().copied().collect();
             let exprs: Vec<_> = given.iter().map(|old| exprs[*old].clone()).collect();
             let (from, inner) = prune(*from, &reads_all(&exprs));
-            let exprs = exprs
-                .iter()
-                .map(|expr| moved(expr, |old| at(&inner, old)));
+            let exprs = exprs.iter().map(|expr| moved(expr, |old| at(&inner, old)));
             let tree = from.project(exprs.zip(chosen(&columns, &given)).collect());
             (merge(tree), given)
         }
@@ -535,14 +551,25 @@ fn prune(tree: Tree, need: &BTreeSet<usize>) -> Pruned {
             b.extend(reads_all(on.iter().map(|on| &on.1)));
             let (left, right) = (exact(prune(*left, &a), &a), exact(prune(*right, &b), &b));
             let (a, b): (Vec<_>, Vec<_>) = (a.into_iter().collect(), b.into_iter().collect());
-            let given: Vec<_> = a.iter().copied().chain(b.iter().map(|at| at + width)).collect();
+            let given: Vec<_> = a
+                .iter()
+                .copied()
+                .chain(b.iter().map(|at| at + width))
+                .collect();
             let on = on
                 .iter()
                 .map(|(x, y)| (moved(x, |old| at(&a, old)), moved(y, |old| at(&b, old))))
                 .collect();
-            let rest = rest.iter().map(|one| moved(one, |old| at(&given, old))).collect();
+            let rest = rest
+                .iter()
+                .map(|one| moved(one, |old| at(&given, old)))
+                .collect();
             let tree = left.join(right, on, rest, how);
-            let given = if matches!(how, How::Semi | How::Anti) { a } else { given };
+            let given = if matches!(how, How::Semi | How::Anti) {
+                a
+            } else {
+                given
+            };
             (tree, given)
         }
         Node::Total {
@@ -715,7 +742,8 @@ fn merge(tree: Tree) -> Tree {
             columns: names,
         } => {
             let once = before.iter().enumerate().all(|(index, expr)| {
-                weight(expr) == 0 || exprs.iter().map(|outer| uses(outer, index)).sum::<usize>() <= 1
+                weight(expr) == 0
+                    || exprs.iter().map(|outer| uses(outer, index)).sum::<usize>() <= 1
             });
             if once {
                 let exprs = exprs
@@ -858,9 +886,16 @@ impl Sizes {
                         }) && reads(one).len() == 1,
                         _ => false,
                     });
-                if one { rows.min(1.0) } else { rows * met(conditions) }
+                if one {
+                    rows.min(1.0)
+                } else {
+                    rows * met(conditions)
+                }
             }
-            Node::Filter { from, all: conditions } => self.rows(from, all) * met(conditions),
+            Node::Filter {
+                from,
+                all: conditions,
+            } => self.rows(from, all) * met(conditions),
             Node::Project { from, .. } | Node::Window { from, .. } => self.rows(from, all),
             Node::Join {
                 left,
@@ -883,15 +918,25 @@ impl Sizes {
                 }
             }
             Node::Total { from, keys, .. } => {
-                if keys.is_empty() { 1.0 } else { self.rows(from, all) * 0.2 }
+                if keys.is_empty() {
+                    1.0
+                } else {
+                    self.rows(from, all) * 0.2
+                }
             }
             Node::Sort { from, limit, .. } => {
                 let rows = self.rows(from, all);
                 limit.map_or(rows, |limit| rows.min(limit as f64))
             }
-            Node::Limit { from, rows, per, .. } => {
+            Node::Limit {
+                from, rows, per, ..
+            } => {
                 let from = self.rows(from, all);
-                if per.is_empty() { from.min(*rows as f64) } else { from * 0.5 }
+                if per.is_empty() {
+                    from.min(*rows as f64)
+                } else {
+                    from * 0.5
+                }
             }
             Node::Union { left, right } => self.rows(left, all) + self.rows(right, all),
             Node::Explode { from, .. } => self.rows(from, all) * 4.0,
@@ -926,7 +971,13 @@ impl Sizes {
     /// Joins the tables of inner joins in another order than they were written, when that keeps the
     /// rows on the way fewer.
     fn reorder(&self, tree: Tree) -> Tree {
-        if !matches!(&tree.node, Node::Join { how: How::Inner, .. }) {
+        if !matches!(
+            &tree.node,
+            Node::Join {
+                how: How::Inner,
+                ..
+            }
+        ) {
             return tree.each_input(|from| self.reorder(from));
         }
         let columns = tree.columns.clone();
@@ -958,7 +1009,9 @@ impl Sizes {
                 for (a, b) in on {
                     let a = replace(&a, &|at| given[at].clone());
                     let b = replace(&b, &|at| right[at].clone());
-                    group.all.push(call(Function::Eq, vec![a, b], ColumnType::Bool));
+                    group
+                        .all
+                        .push(call(Function::Eq, vec![a, b], ColumnType::Bool));
                 }
                 given.extend(right);
                 let rest = rest.iter().map(|one| replace(one, &|at| given[at].clone()));
@@ -1154,7 +1207,11 @@ struct Group {
 
 impl Group {
     fn width(&self) -> usize {
-        self.sources.iter().flatten().map(|tree| tree.columns.len()).sum()
+        self.sources
+            .iter()
+            .flatten()
+            .map(|tree| tree.columns.len())
+            .sum()
     }
 
     fn add(&mut self, tree: Tree) -> Vec<Expr> {
@@ -1220,9 +1277,8 @@ impl Ordering<'_> {
         let mut places: Vec<_> =
             (self.starts[root]..self.starts[root] + self.widths[root]).collect();
         for (_, child, others) in below {
-            let has = |places: &[usize], expr: &Expr| {
-                reads(expr).iter().all(|at| places.contains(at))
-            };
+            let has =
+                |places: &[usize], expr: &Expr| reads(expr).iter().all(|at| places.contains(at));
             let mut on = Vec::new();
             self.edges.retain(|(_, a, _, b)| {
                 for (a, b) in [(a, b), (b, a)] {

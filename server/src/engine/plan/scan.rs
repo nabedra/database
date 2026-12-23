@@ -155,7 +155,12 @@ pub(super) struct Scan {
 }
 
 /// The files of a table that can have rows that meet the conditions, by their number.
-pub(super) fn chosen(table: &Table, read: &[usize], columns: &[Column], all: &[Expr]) -> Vec<usize> {
+pub(super) fn chosen(
+    table: &Table,
+    read: &[usize],
+    columns: &[Column],
+    all: &[Expr],
+) -> Vec<usize> {
     let mut chosen = possible(table, read, columns, all);
     if table.part.is_some() {
         let ranges = table.ranges();
@@ -235,7 +240,10 @@ impl Condition {
         match self.all.matches(batch) {
             Ok(rows) => Ok(BooleanArray::new(rows, None)),
             Err(error) => {
-                let found = self.each.iter().find(|(_, one)| one.matches(batch).is_err());
+                let found = self
+                    .each
+                    .iter()
+                    .find(|(_, one)| one.matches(batch).is_err());
                 Err(match found {
                     Some((name, _)) => named(error, name),
                     None => error,
@@ -287,11 +295,14 @@ pub(super) fn parts(
     for number in numbers {
         let all = ranges[number].clone();
         let rows = all.len();
-        let count = if threads > 1 { rows.div_ceil(part).max(1) } else { 1 };
+        let count = if threads > 1 {
+            rows.div_ceil(part).max(1)
+        } else {
+            1
+        };
         let shared = Arc::new(Mutex::new(None));
         for index in 0..count {
-            let range =
-                all.start + rows * index / count..all.start + rows * (index + 1) / count;
+            let range = all.start + rows * index / count..all.start + rows * (index + 1) / count;
             let (reader, shared) = (Arc::clone(&reader), Arc::clone(&shared));
             files.push(number);
             parts.push(Box::new(move || {

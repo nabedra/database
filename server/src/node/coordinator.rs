@@ -41,7 +41,7 @@ fn terminal(d: Decision) -> EncodedResponse {
     }
 }
 struct Peers<'a> {
-    worker: &'a Worker,
+    worker: &'a std::sync::Arc<Worker>,
     key: crate::request_queue::RequestKey,
     data: super::runtime::DataGrant,
     binding: Binding,
@@ -527,7 +527,7 @@ impl Peers<'_> {
 }
 
 pub(super) async fn execute(
-    worker: &Worker,
+    worker: &std::sync::Arc<Worker>,
     key: crate::request_queue::RequestKey,
     data: super::runtime::DataGrant,
     binding: Binding,
@@ -616,14 +616,28 @@ async fn execute_inner(
             ExecuteResult::TableListPage(engine::membership_page(&storage, &ns, p).await?)
         }
         Operation::Explain(p) => {
-            let pin = super::queue_runtime::request_reader_pin(record, &storage)
+            let pin = super::queue_runtime::request_reader_pins(record, &storage)
                 .await?
+                .pop()
                 .ok_or_else(unavailable)?;
             ExecuteResult::Explain(engine::explain_query(&pin.snapshot().descriptor, &p.query)?)
         }
+        op @ (Operation::CollectPlan(_) | Operation::CountPlan(_) | Operation::ExplainPlan(_)) => {
+            let pins = super::queue_runtime::request_reader_pins(record, &storage).await?;
+            return super::stream::answer_on_worker(
+                peers.worker,
+                peers.fence.scheduler_term,
+                record.context.clone(),
+                id,
+                op,
+                &pins,
+            )
+            .await;
+        }
         op @ (Operation::Get(_) | Operation::Collect(_) | Operation::Count(_)) => {
-            let pin = super::queue_runtime::request_reader_pin(record, &storage)
+            let pin = super::queue_runtime::request_reader_pins(record, &storage)
                 .await?
+                .pop()
                 .ok_or_else(unavailable)?;
             // The queue owns this replicated pin across attempts. query()
             // drains all dispatched children before queue terminal settlement.

@@ -76,7 +76,11 @@ fn walk(
                 number(table.shards.len() as u64),
                 number(rows),
                 size(bytes),
-                listed("column", "columns", columns.iter().map(|column| column.name.clone())),
+                listed(
+                    "column",
+                    "columns",
+                    columns.iter().map(|column| column.name.clone())
+                ),
             );
             if !all.is_empty() {
                 let _ = write!(text, "; keep rows where {}", conditions(all, &columns));
@@ -144,7 +148,10 @@ fn walk(
             let names: Vec<_> = functions.iter().map(|one| one.name.clone()).collect();
             let mut text = format!("calculate {}", names.join(", "));
             if !per.is_empty() {
-                let per: Vec<_> = per.iter().map(|at| from.columns[*at].name.clone()).collect();
+                let per: Vec<_> = per
+                    .iter()
+                    .map(|at| from.columns[*at].name.clone())
+                    .collect();
                 let _ = write!(text, " for each {}", per.join(", "));
             }
             if !order.is_empty() {
@@ -167,7 +174,10 @@ fn walk(
                 let _ = write!(text, " after leaving out {}", number(*skip as u64));
             }
             if !per.is_empty() {
-                let per: Vec<_> = per.iter().map(|at| tree.columns[*at].name.clone()).collect();
+                let per: Vec<_> = per
+                    .iter()
+                    .map(|at| tree.columns[*at].name.clone())
+                    .collect();
                 let _ = write!(text, " for each {}", per.join(", "));
             }
             text
@@ -209,7 +219,11 @@ fn listed(one: &str, many: &str, names: impl Iterator<Item = String>) -> String 
         [] => format!("no {many}"),
         [name] => format!("{one} {name}"),
         names if names.len() > 12 => {
-            format!("{} {many}, {} and more", names.len(), names[..10].join(", "))
+            format!(
+                "{} {many}, {} and more",
+                names.len(),
+                names[..10].join(", ")
+            )
         }
         names => format!("{many} {}", names.join(", ")),
     }
@@ -258,7 +272,12 @@ pub(super) fn plan(lines: &[Line], reads: &Reads) -> String {
     for (index, line) in lines.iter().enumerate() {
         let rows = number(line.expected.min(1e18) as u64);
         let indent = "  ".repeat(line.depth);
-        let _ = writeln!(text, "{:>3}. {indent}{} (about {rows} rows)", index + 1, line.text);
+        let _ = writeln!(
+            text,
+            "{:>3}. {indent}{} (about {rows} rows)",
+            index + 1,
+            line.text
+        );
     }
     text
 }

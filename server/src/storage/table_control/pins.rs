@@ -234,8 +234,26 @@ impl<B: ObjectStore> Storage<B> {
         expected: CatalogFence,
         pin_id: Uuid,
     ) -> Result<ReaderPin, StorageError> {
-        self.admit_reader_pin(table, expected, pin_id, None, None)
+        self.admit_reader_pin(table, expected, pin_id, None, None, None)
             .await
+    }
+
+    /// Keeps the snapshot of a pin that is held now, for a reader that goes on after it is released.
+    pub(crate) async fn pin_stream_of(
+        &self,
+        held: &ReaderPin,
+        expected: CatalogFence,
+        hard_expires_at: u64,
+    ) -> Result<ReaderPin, StorageError> {
+        self.admit_reader_pin(
+            held.snapshot.descriptor.id,
+            expected,
+            nabedra_rt::ids::uuid_v4(),
+            Some(hard_expires_at),
+            None,
+            Some(held),
+        )
+        .await
     }
 
     pub(crate) async fn pin_table_stream(
@@ -245,7 +263,7 @@ impl<B: ObjectStore> Storage<B> {
         pin_id: Uuid,
         hard_expires_at: u64,
     ) -> Result<ReaderPin, StorageError> {
-        self.admit_reader_pin(table, expected, pin_id, Some(hard_expires_at), None)
+        self.admit_reader_pin(table, expected, pin_id, Some(hard_expires_at), None, None)
             .await
     }
 
@@ -256,6 +274,7 @@ impl<B: ObjectStore> Storage<B> {
         pin_id: Uuid,
         hard_expires_at: Option<u64>,
         renewable_version: Option<u32>,
+        held: Option<&ReaderPin>,
     ) -> Result<ReaderPin, StorageError> {
         if pin_id.is_nil() {
             return Err(StorageError::InvalidPath);
@@ -280,9 +299,15 @@ impl<B: ObjectStore> Storage<B> {
                 }
                 return Ok(pin);
             }
-            if base.state() == TableHeadState::Retired {
-                return Err(StorageError::NotFound);
-            }
+            // The files of a held pin stay, also when the table is dropped.
+            let snapshot = match held {
+                Some(held) if base.head.pins.contains(&held.pin_id) => &held.snapshot,
+                Some(_) => return Err(StorageError::NotFound),
+                None if base.state() == TableHeadState::Retired => {
+                    return Err(StorageError::NotFound);
+                }
+                None => base.snapshot(),
+            };
             if base.fence() != expected {
                 return Err(StorageError::Conflict);
             }
@@ -293,7 +318,7 @@ impl<B: ObjectStore> Storage<B> {
                 format_version: CONTROL_FORMAT,
                 pin_id,
                 fence: expected,
-                snapshot: base.snapshot().clone(),
+                snapshot: snapshot.clone(),
                 hard_expires_at,
                 renewable_version,
             };

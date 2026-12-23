@@ -1096,10 +1096,14 @@ async fn operations(State(api): State<Arc<Api>>, request: Request) -> Response {
                 time::now() + Duration::from_secs(30),
             )
             .await?;
-            api.route(bytes, context, _staging, disconnected).await
+            let submit = |bytes, context| api.route(bytes, context, _staging, disconnected);
+            crate::api::result::answer(&*api, bytes, context, submit).await
         }
         .await;
-        Ok(response(result.unwrap_or_else(|e| encode_error(None, e))))
+        Ok(match result {
+            Ok(answer) => answer.respond(),
+            Err(error) => response(encode_error(None, error)),
+        })
     });
     match work {
         Ok(work) => work
@@ -1107,86 +1111,6 @@ async fn operations(State(api): State<Arc<Api>>, request: Request) -> Response {
             .await
             .unwrap_or_else(|e| response(encode_error(None, e))),
         Err(e) => response(encode_error(None, e)),
-    }
-}
-
-#[cfg(any(test, feature = "olap-join-preview"))]
-async fn collect_join(State(api): State<Arc<Api>>, request: Request) -> Response {
-    let task = async {
-        if !http::bearer(
-            request.headers(),
-            &api.attached.local().prepared.auth.data_token,
-        ) {
-            return Err(failure(ErrorCode::Unauthorized));
-        }
-        if !api.accepting.load(Ordering::Acquire) {
-            return Err(failure(ErrorCode::Overloaded));
-        }
-        let context = api.request_context(request.headers())?;
-        if request.uri().query().is_some() || !crate::api::json_content_type(request.headers()) {
-            return Err(invalid());
-        }
-        api.data.try_admit()?.spawn(move || async move {
-            use crate::{api::join, node::queue_runtime::scheduler};
-            let budget = api.pool.scheduler();
-            let _memory = budget.charge_memory(0, 16 * join::REQUEST_BYTES as u64)?;
-            let length = http::framing(request.headers(), join::REQUEST_BYTES, false)?
-                .ok_or_else(invalid)?;
-            let body = http::read_small(
-                request.into_body(),
-                length,
-                time::now() + Duration::from_secs(30),
-            )
-            .await?;
-            let id = join::parse_request(&body)?.request_id();
-            let body = String::from_utf8(body).map_err(|_| invalid())?;
-            let result = async {
-                let expected = api.load().await?;
-                let root = expected.root();
-                let (status, body) = crate::node::stream::remote_join(
-                    &api.client,
-                    &api.signer,
-                    root,
-                    body,
-                    context.clone(),
-                    budget,
-                )
-                .await?;
-                let current = api.load().await?;
-                let current = current.root();
-                let before = scheduler(root)?;
-                let after = scheduler(current)?;
-                if current.cluster_id != root.cluster_id
-                    || current.scheduler.scheduler_term != root.scheduler.scheduler_term
-                    || before.node_id != after.node_id
-                    || before.incarnation != after.incarnation
-                    || before.session != after.session
-                {
-                    return Err(unavailable());
-                }
-                crate::request_queue::admission::validate_context(
-                    &current.template,
-                    context.as_ref(),
-                    crate::node::queue_runtime::now_ms() / 1000,
-                )?;
-                Ok(Response::builder()
-                    .status(status)
-                    .header("content-type", "application/json")
-                    .body(Body::from(body))
-                    .expect("validated signed join response"))
-            }
-            .await;
-            Ok(result.unwrap_or_else(|error| response(encode_error(Some(id), error))))
-        })
-    }
-    .await;
-
-    match task {
-        Ok(task) => task
-            .receive()
-            .await
-            .unwrap_or_else(|error| response(encode_error(None, error))),
-        Err(error) => response(encode_error(None, error)),
     }
 }
 
@@ -1771,8 +1695,6 @@ async fn api_process(
     api.accepting.store(true, Ordering::Release);
     let ready = send(channel, json!({"version":1,"type":"ready","cluster_id":api.attached.root().cluster_id,"bound_url":bound_url}), deadline()).await;
     let app = Router::new();
-    #[cfg(any(test, feature = "olap-join-preview"))]
-    let app = app.route(crate::api::join::PATH, post(collect_join));
     let app = app
         .route("/v1/operations", post(operations))
         .route(

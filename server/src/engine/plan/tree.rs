@@ -1,8 +1,6 @@
 //! The work of a query as a tree: what each step takes its rows from. It starts as the user wrote it,
 //! and `optimize` changes it.
-use super::expression::{
-    all_columns, cast, column, describe, engine, every, moved, reads, total,
-};
+use super::expression::{all_columns, cast, column, describe, engine, every, moved, reads, total};
 use crate::columns::data_type;
 use crate::protocol::ColumnType;
 use arrow_schema::{Field, Schema, SchemaRef};
@@ -147,16 +145,12 @@ impl Tree {
         self.project(columns)
     }
 
-    pub fn join(
-        self,
-        right: Self,
-        on: Vec<(Expr, Expr)>,
-        rest: Vec<Expr>,
-        how: How,
-    ) -> Self {
+    pub fn join(self, right: Self, on: Vec<(Expr, Expr)>, rest: Vec<Expr>, how: How) -> Self {
         let empty = |columns: &[Column], empty: bool| -> Vec<Column> {
             let mut columns = columns.to_vec();
-            columns.iter_mut().for_each(|column| column.nullable |= empty);
+            columns
+                .iter_mut()
+                .for_each(|column| column.nullable |= empty);
             columns
         };
         let mut columns = empty(&self.columns, matches!(how, How::Right | How::Full));
@@ -284,11 +278,16 @@ pub(super) fn grow(plan: &TypedPlan) -> Tree {
                     .collect();
                 let from = wider.finish();
                 let mut given: Vec<_> = keys.iter().map(|key| from.columns[*key].clone()).collect();
-                given.extend(totals.iter().zip(&functions).map(|(one, (name, _))| Column {
-                    name: name.clone(),
-                    ty: one.ty.clone(),
-                    nullable: one.nullable,
-                }));
+                given.extend(
+                    totals
+                        .iter()
+                        .zip(&functions)
+                        .map(|(one, (name, _))| Column {
+                            name: name.clone(),
+                            ty: one.ty.clone(),
+                            nullable: one.nullable,
+                        }),
+                );
                 Tree {
                     node: Node::Total {
                         from: Box::new(from),
@@ -344,7 +343,12 @@ pub(super) fn grow(plan: &TypedPlan) -> Tree {
             TypedOperation::Distinct => distinct(tree),
             TypedOperation::Union(with) => {
                 let same = |tree: Tree| {
-                    if tree.columns.iter().zip(&step.columns).all(|(a, b)| a.ty == b.ty) {
+                    if tree
+                        .columns
+                        .iter()
+                        .zip(&step.columns)
+                        .all(|(a, b)| a.ty == b.ty)
+                    {
                         return tree;
                     }
                     let columns = all_columns(&tree.columns)
@@ -502,7 +506,9 @@ fn ranked(expr: &Expr, wider: &mut Wider) -> WindowFunction {
     else {
         unreachable!("the checker refuses anything else in an over");
     };
-    let number = options.number.and_then(|number| usize::try_from(number).ok());
+    let number = options
+        .number
+        .and_then(|number| usize::try_from(number).ok());
     let mut place = |at: usize| wider.place(&arguments[at]);
     match function {
         Function::RowNumber => WindowFunction::RowNumber,
@@ -592,5 +598,8 @@ pub(super) fn bind(
     columns: &[Column],
 ) -> nabedra_columnar::Result<Vec<nabedra_columnar::functions::Bound>> {
     let schema = schema(columns);
-    exprs.iter().map(|expr| engine(expr).bind(&schema)).collect()
+    exprs
+        .iter()
+        .map(|expr| engine(expr).bind(&schema))
+        .collect()
 }

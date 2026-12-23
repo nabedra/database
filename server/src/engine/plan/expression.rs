@@ -221,9 +221,7 @@ fn placed(function: Function, options: &Options) -> Vec<Option<Literal>> {
     use Function as F;
     let text = |value: &Option<String>| value.clone().map(Literal::Text);
     let whole = |value: Option<i64>| value.map(Literal::Int);
-    let errors = options
-        .empty_on_error
-        .then(|| Literal::Text("null".into()));
+    let errors = options.empty_on_error.then(|| Literal::Text("null".into()));
     match function {
         F::Round => vec![whole(options.number)],
         F::Extract => vec![text(&options.pattern), whole(options.number)],

@@ -1,0 +1,228 @@
+//! What a request asks of a plan, for one server and for a cluster alike.
+use super::{
+    Part, Parts, Place, Query, Reader, Report, Site, Stop, Store, Tables, Temp, source::Remote,
+    tables,
+};
+use crate::{
+    protocol::{ErrorCode, Outcome, PlanText, ProtocolError, ResultFormat},
+    storage::{ObjectStore, ReaderPin},
+    worker_pool::WorkerPool,
+};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex, OnceLock, PoisonError},
+};
+
+/// Rows of one part of a collected result, at most.
+pub(crate) const PART_ROWS: usize = 10_000;
+/// Bytes of one part, which is also what a stream sends at once.
+pub(crate) const PART_BYTES: usize = crate::node::stream::wire::MAX_BATCH_BYTES;
+/// Queries whose last run `explain` can tell about.
+const REPORTS: usize = 64;
+
+/// The parts of a collected result.
+pub(crate) fn collected(format: ResultFormat) -> Parts {
+    Parts {
+        format,
+        rows: PART_ROWS,
+        bytes: PART_BYTES,
+        exact: false,
+        drop_last: false,
+    }
+}
+
+/// What all the queries of this process share.
+struct Shared {
+    temp: Arc<Temp>,
+    reports: Mutex<VecDeque<([u8; 32], Report)>>,
+}
+
+static SHARED: OnceLock<Shared> = OnceLock::new();
+
+fn shared() -> Result<&'static Shared, ProtocolError> {
+    if let Some(shared) = SHARED.get() {
+        return Ok(shared);
+    }
+    let made = Shared {
+        temp: Arc::new(Temp::configured()?),
+        reports: Mutex::default(),
+    };
+    Ok(SHARED.get_or_init(|| made))
+}
+
+/// Called when a server starts: checks the settings for temporary files, and deletes the files that a
+/// killed server left.
+pub(crate) fn prepare() -> Result<(), ProtocolError> {
+    shared().map(drop)
+}
+
+fn identity(plan: &PlanText) -> [u8; 32] {
+    Sha256::digest(plan.json()).into()
+}
+
+/// Says to a query that nobody waits for it any more.
+struct StopOnDrop(Stop);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.now();
+    }
+}
+
+/// A plan with its tables, on the worker that answers it.
+pub(crate) struct Asked<S> {
+    pub store: S,
+    pub pool: WorkerPool,
+    pub plan: PlanText,
+    pub tables: Tables,
+}
+
+impl<S> Asked<S> {
+    pub(crate) async fn new<B: ObjectStore + 'static>(
+        store: S,
+        pool: &WorkerPool,
+        plan: PlanText,
+        pins: &[ReaderPin],
+    ) -> Result<Self, ProtocolError>
+    where
+        S: Store<B>,
+    {
+        let tables = tables(store.storage(), pool, pins).await?;
+        Ok(Self {
+            store,
+            pool: pool.clone(),
+            plan,
+            tables,
+        })
+    }
+
+    /// Runs `work` as a job of the pool. When the caller stops waiting, the job stops soon after.
+    async fn job<B: ObjectStore + 'static, T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Site) -> Result<T, ProtocolError> + Send + 'static,
+    ) -> Result<T, ProtocolError>
+    where
+        S: Store<B>,
+    {
+        let request = self.pool.request_id();
+        let granted = self.pool.resources().task_memory_limit_bytes;
+        let site = Site {
+            pool: self.pool.clone(),
+            request,
+            granted,
+            temp: Arc::clone(&shared()?.temp),
+            bucket: Arc::new(Remote::new(self.store.clone())),
+            stop: Stop::default(),
+        };
+        let mut waiting = Some(StopOnDrop(site.stop.clone()));
+        let job = self
+            .pool
+            .submit_request(request, 1, granted, move |_, _| work(&site))
+            .await?;
+        let done = job.receive().await;
+        // A reader that goes on after its first part stops when it is dropped.
+        if done.is_ok()
+            && let Some(waiting) = waiting.take()
+        {
+            std::mem::forget(waiting);
+        }
+        done
+    }
+
+    /// The part of the result after `place`, and what reads the ones after it.
+    pub(crate) async fn read<B: ObjectStore + 'static>(
+        &self,
+        place: Place,
+        parts: Parts,
+    ) -> Result<(Part, Option<Reader>), ProtocolError>
+    where
+        S: Store<B>,
+    {
+        let query = Query::new(self.plan.plan(), &self.tables)?;
+        let identity = identity(&self.plan);
+        self.job(move |site| {
+            let mut reader = Reader::open(&query, site, &place, &parts)?;
+            let part = reader.part(&parts)?;
+            remember(identity, &reader);
+            if part.next.end {
+                return Ok((part, None));
+            }
+            reader.outlive_job()?;
+            Ok((part, Some(reader)))
+        })
+        .await
+    }
+
+    pub(crate) async fn count<B: ObjectStore + 'static>(&self) -> Result<u64, ProtocolError>
+    where
+        S: Store<B>,
+    {
+        let query = Query::count(self.plan.plan(), &self.tables)?;
+        if let Some(count) = query.known_count() {
+            return Ok(count);
+        }
+        self.job(move |site| query.start(site)?.count()).await
+    }
+
+    pub(crate) fn explain(&self) -> Result<String, ProtocolError> {
+        let query = Query::new(self.plan.plan(), &self.tables)?;
+        let mut text = query.explain();
+        let identity = identity(&self.plan);
+        let reports = shared()?
+            .reports
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, report)) = reports.iter().rev().find(|(one, _)| *one == identity) {
+            text.push('\n');
+            text.push_str(report.text());
+        }
+        Ok(text)
+    }
+}
+
+/// The part after the last one of a reader.
+pub(crate) async fn go_on(
+    pool: &WorkerPool,
+    plan: &PlanText,
+    mut reader: Reader,
+    parts: Parts,
+) -> Result<(Part, Option<Reader>), ProtocolError> {
+    let identity = identity(plan);
+    let bytes = pool
+        .resources()
+        .task_memory_limit_bytes
+        .min(8 * PART_BYTES as u64);
+    pool.submit_request(pool.request_id(), 1, bytes, move |_, _| {
+        let part = reader.part(&parts)?;
+        remember(identity, &reader);
+        let rest = (!part.next.end).then_some(reader);
+        Ok((part, rest))
+    })
+    .await?
+    .receive()
+    .await
+}
+
+fn remember(identity: [u8; 32], reader: &Reader) {
+    let (Some(report), Ok(shared)) = (reader.report(), shared()) else {
+        return;
+    };
+    let mut reports = shared
+        .reports
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    reports.retain(|(one, _)| *one != identity);
+    if reports.len() == REPORTS {
+        reports.pop_front();
+    }
+    reports.push_back((identity, report));
+}
+
+pub(crate) fn expected_plan() -> ProtocolError {
+    ProtocolError::new(
+        ErrorCode::ValidationError,
+        "a query of an OLAP table is a plan",
+        Outcome::NotApplied,
+    )
+}

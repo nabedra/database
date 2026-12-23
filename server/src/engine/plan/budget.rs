@@ -91,9 +91,9 @@ impl Memory for Budget {
         if used > total {
             let missing = used - total;
             let piece = missing.max(PIECE).min(self.limit - total);
-            let charge = self
-                .scheduler
-                .charge_memory_with_headroom(self.node, piece, self.headroom);
+            let charge =
+                self.scheduler
+                    .charge_memory_with_headroom(self.node, piece, self.headroom);
             match charge {
                 Ok(charge) => state.more.push(charge),
                 Err(_) => return false,
@@ -204,7 +204,10 @@ impl Files {
                 *alone = true;
                 break None;
             }
-            alone = self.free.wait(alone).unwrap_or_else(PoisonError::into_inner);
+            alone = self
+                .free
+                .wait(alone)
+                .unwrap_or_else(PoisonError::into_inner);
         };
         FileSpace {
             files: Arc::clone(self),

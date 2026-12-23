@@ -75,11 +75,8 @@ impl<B: ObjectStore + 'static, S: Store<B>> Bucket for Remote<B, S> {
         #[cfg(feature = "sim")]
         if nabedra_rt::sim::world().is_some() {
             return Box::new(move || {
-                let bytes = nabedra_rt::task::block_on_inline(download(
-                    store.storage(),
-                    table,
-                    &shard,
-                ))?;
+                let bytes =
+                    nabedra_rt::task::block_on_inline(download(store.storage(), table, &shard))?;
                 check(bytes, &shard)
             });
         }

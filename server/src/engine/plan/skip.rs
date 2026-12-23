@@ -62,12 +62,14 @@ impl Skip {
 pub(super) fn ranges(ty: &ColumnType, ranges: &[&KeyRange]) -> (ArrayRef, ArrayRef) {
     let array = |bound: &dyn Fn(&KeyRange) -> Option<Key>| -> ArrayRef {
         match ty {
-            ColumnType::Utf8 => Arc::new(StringArray::from_iter(ranges.iter().map(|range| {
-                match bound(range) {
-                    Some(Key::Utf8(key)) => Some(key),
-                    _ => None,
-                }
-            }))),
+            ColumnType::Utf8 => {
+                Arc::new(StringArray::from_iter(ranges.iter().map(
+                    |range| match bound(range) {
+                        Some(Key::Utf8(key)) => Some(key),
+                        _ => None,
+                    },
+                )))
+            }
             _ => Arc::new(Int64Array::from_iter(ranges.iter().map(
                 |range| match bound(range) {
                     Some(Key::Int64(key)) => Some(key),
@@ -83,11 +85,7 @@ pub(super) fn ranges(ty: &ColumnType, ranges: &[&KeyRange]) -> (ArrayRef, ArrayR
 }
 
 /// What the bounds have to meet for some row to meet `one`. Bounds that aren't known always do.
-fn possible(
-    one: &Expr,
-    known: &impl Fn(usize) -> bool,
-    used: &mut Vec<usize>,
-) -> Option<Expr> {
+fn possible(one: &Expr, known: &impl Fn(usize) -> bool, used: &mut Vec<usize>) -> Option<Expr> {
     use Function as F;
     let Kind::Call {
         function,
@@ -161,14 +159,16 @@ fn possible(
     ) {
         return None;
     }
-    let place = used.iter().position(|known| *known == at).unwrap_or_else(|| {
-        used.push(at);
-        used.len() - 1
-    });
-    let bound = |high: bool| {
-        super::expression::moved(value, |_| 2 * place + usize::from(high))
-    };
-    let compare = |function, a: Expr, b: &Expr| call(function, vec![a, b.clone()], ColumnType::Bool);
+    let place = used
+        .iter()
+        .position(|known| *known == at)
+        .unwrap_or_else(|| {
+            used.push(at);
+            used.len() - 1
+        });
+    let bound = |high: bool| super::expression::moved(value, |_| 2 * place + usize::from(high));
+    let compare =
+        |function, a: Expr, b: &Expr| call(function, vec![a, b.clone()], ColumnType::Bool);
     let unknown = |high: bool, met: Expr| {
         let mut own = &value.kind;
         let mut ty = &value.ty;

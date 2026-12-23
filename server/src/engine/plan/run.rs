@@ -26,10 +26,7 @@ use nabedra_columnar::{
     },
 };
 use nabedra_protocol::check::{Column, Expr};
-use std::{
-    collections::BTreeMap,
-    sync::Arc,
-};
+use std::{collections::BTreeMap, sync::Arc};
 use uuid::Uuid;
 
 /// Into how many parts rows are divided by key. It is always the same, because it decides their order.
@@ -225,7 +222,9 @@ impl Runner {
                 });
                 let from = self.flow(from, below)?;
                 let space = self.space(at).space.clone();
-                self.grouped(from, per, step, output, move |rows| window.run(rows, &space))
+                self.grouped(from, per, step, output, move |rows| {
+                    window.run(rows, &space)
+                })
             }
             Node::Sort { from, by, limit } => {
                 let from = self.flow(from, below)?;
@@ -253,11 +252,7 @@ impl Runner {
     }
 
     /// One part.
-    fn one(
-        &self,
-        schema: SchemaRef,
-        part: impl FnOnce() -> Result<Rows> + Send + 'static,
-    ) -> Flow {
+    fn one(&self, schema: SchemaRef, part: impl FnOnce() -> Result<Rows> + Send + 'static) -> Flow {
         let same = Arc::clone(&schema);
         Flow::new(schema, vec![Box::new(move || conform(part()?, &same))])
     }
@@ -293,7 +288,9 @@ impl Runner {
 
     /// All the rows in the order of the parts. With `most`, no more than that many are wanted.
     fn gather(&self, from: Flow, space: &StepSpace, most: Option<usize>) -> Result<Rows> {
-        let Flow { schema, mut parts, .. } = from;
+        let Flow {
+            schema, mut parts, ..
+        } = from;
         if parts.len() <= 1 {
             return match parts.pop() {
                 Some(part) => part(),
@@ -346,8 +343,7 @@ impl Runner {
             .into_iter()
             .map(|part| {
                 let (space, stop, keys) = (space.clone(), self.stop.clone(), Arc::clone(&keys));
-                Box::new(move || spread_one(part()?, &keys, always, &space, &stop))
-                    as Task<Spread>
+                Box::new(move || spread_one(part()?, &keys, always, &space, &stop)) as Task<Spread>
             })
             .collect();
         let all: Vec<Spread> = self.crew.run(tasks).collect::<Result<_>>()?;
@@ -640,7 +636,11 @@ impl Runner {
                 .map(|kept| Box::new(move || kept.read()) as Task<Rows>)
                 .collect();
             let mine = self.spread(again, &keys(side), true, &step.space)?;
-            let otherwise = if side == Built::Left { Built::Right } else { Built::Left };
+            let otherwise = if side == Built::Left {
+                Built::Right
+            } else {
+                Built::Left
+            };
             let others = self.spread(other.parts, &keys(otherwise), true, &step.space)?;
             let parts = |spread| match spread {
                 Spread::Parts(parts) => parts,
@@ -702,7 +702,9 @@ impl Runner {
         output: SchemaRef,
     ) -> Result<Flow> {
         let passing = lookup.clone();
-        let passed = self.each(from, step, Arc::clone(&output), move |rows| passing.pass(rows));
+        let passed = self.each(from, step, Arc::clone(&output), move |rows| {
+            passing.pass(rows)
+        });
         if !lookup.owes() {
             return Ok(passed);
         }
@@ -838,9 +840,7 @@ fn read_all(kept: Vec<Kept>, schema: &SchemaRef) -> Rows {
     Rows::new(Arc::clone(schema), chain(kept.into_iter().map(Ok)))
 }
 
-fn chain(
-    kept: impl Iterator<Item = Result<Kept>>,
-) -> impl Iterator<Item = Result<RecordBatch>> {
+fn chain(kept: impl Iterator<Item = Result<Kept>>) -> impl Iterator<Item = Result<RecordBatch>> {
     let mut kept = kept;
     let mut now: Option<Rows> = None;
     std::iter::from_fn(move || {
@@ -908,7 +908,9 @@ fn conform(rows: Rows, schema: &SchemaRef) -> Result<Rows> {
         })
         .collect::<Result<Vec<_>>>()?;
     if rows.schema().fields().len() != schema.fields().len() {
-        return Err(Error::Type("a step gave other columns than its plan says".into()));
+        return Err(Error::Type(
+            "a step gave other columns than its plan says".into(),
+        ));
     }
     let same = Arc::clone(schema);
     Ok(Rows::new(
