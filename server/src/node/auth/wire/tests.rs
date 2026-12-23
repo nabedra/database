@@ -236,7 +236,7 @@ fn small_body_shapes_and_enrollment_reply_are_separate() {
     );
     for s in [
         reply.replace("\"barrier\":true", "\"barrier\":false"),
-        reply.replace("\"idle\":false,", ""),
+        reply.replace(",\"idle\":false", ""),
     ] {
         assert!(DrainReply::decode(s.as_bytes()).is_err());
     }

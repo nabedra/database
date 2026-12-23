@@ -57,7 +57,7 @@ QUERY = {"select": None, "filter": None, "group_by": None, "aggregates": None, "
 
 def scheduler_state(control, *, term=None):
     """Read the scheduler from a live OLAP control root."""
-    assert isinstance(control, dict) and type(control.get("version")) is int and control["version"] == 1
+    assert isinstance(control, dict) and type(control.get("version")) is int and control["version"] == 2
     assert "scheduler" in control, "control root lacks scheduler"
     scheduler = control["scheduler"]
     counters = ("scheduler_term", "cooldown_until_ms", "backoff_until_ms", "failures")

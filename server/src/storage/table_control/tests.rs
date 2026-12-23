@@ -90,7 +90,8 @@ async fn retired_stream_pin_cutoff_fences_missing_activity_and_spares_query() {
         .unwrap();
     let stream = id(300);
     let query = id(301);
-    let expiry = crate::node::queue_runtime::now_ms() + 90_000;
+    // Before the end of the query's pin, which nobody extends here.
+    let expiry = crate::node::queue_runtime::now_ms() + 20_000;
     // A worker can exit between durable pin admission and stream replication.
     // Reclaim that slot even if the table remains live.
     let orphan = id(299);
@@ -179,13 +180,14 @@ async fn retired_stream_pin_cutoff_fences_missing_activity_and_spares_query() {
         store.load_reader_pin(table, stream).await,
         Err(StorageError::NotFound)
     );
-    assert_eq!(
+    assert!(
         store
             .load_reader_pin(table, query)
             .await
             .unwrap()
-            .expires_at(),
-        None
+            .expires_at()
+            .is_some_and(|end| end > expiry + 4_000),
+        "the query's pin ends later"
     );
     assert_eq!(store.read(&data, 1).await.unwrap().bytes, vec![1]);
     store.release_reader_pin(table, query).await.unwrap();

@@ -101,7 +101,7 @@ fn strict_objects_nulls_numbers_and_identities() {
     }
     let raw = original.to_string();
     for (needle, replacement) in [
-        ("\"version\":1", "\"version\":1,\"version\":1"),
+        ("\"version\":2", "\"version\":2,\"version\":2"),
         ("\"generation\":2", "\"generation\":2,\"generation\":2"),
         (
             "\"mode\":\"fixed\"",
@@ -115,7 +115,7 @@ fn strict_objects_nulls_numbers_and_identities() {
     for bad in ["1.0", "1e0", "true", "-1", "18446744073709551616"] {
         assert!(
             Control::decode(
-                raw.replace("\"version\":1", &format!("\"version\":{bad}"))
+                raw.replace("\"version\":2", &format!("\"version\":{bad}"))
                     .as_bytes()
             )
             .is_err()
@@ -135,7 +135,7 @@ fn independent_corruptions_reject_decode_and_constructed_encode() {
     let c = fleet(2);
     let good = serde_json::to_value(&c).unwrap();
     for (pointer, bad) in [
-        ("/version", json!(2)),
+        ("/version", json!(1)),
         ("/name", json!("bad-name")),
         ("/config/generation", json!(1)),
         ("/config/auth_fingerprint", json!("A".repeat(64))),
@@ -460,7 +460,7 @@ fn policy_lease_nested_strictness_and_template_hash_use_real_codecs() {
 fn generation_two_requires_worker_semantic_identity() {
     let good = root();
     let c = decode(&good).unwrap();
-    assert_eq!(c.version, 1);
+    assert_eq!(c.version, 2);
     assert_eq!(c.config.generation, 2);
     c.validate().unwrap();
     assert_eq!(Control::decode(&c.encode().unwrap()).unwrap(), c);

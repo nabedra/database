@@ -404,7 +404,7 @@ async fn bounded_complete_original_reads_reject_corruption_and_empty_tokens() {
         (
             root()
                 .to_string()
-                .replace("\"version\":1", "\"version\":1,\"version\":1")
+                .replace("\"version\":2", "\"version\":2,\"version\":2")
                 .into_bytes(),
             "opaque",
             StorageError::InvalidCatalog,

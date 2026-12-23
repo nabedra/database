@@ -151,7 +151,9 @@ async fn read<T: ObjectStore>(s: &T, key: &str) -> Result<(Vec<u8>, String), Sto
     Ok((bytes, d.etag))
 }
 fn record(ns: &str) -> String {
-    format!("{ns}control-decisions/{}.json", nabedra_rt::ids::uuid_v4())
+    // One of the objects that are written again and again.
+    let (table, pin) = (nabedra_rt::ids::uuid_v4(), nabedra_rt::ids::uuid_v4());
+    format!("{ns}table-control/stream-pin-activity/{table}/{pin}.json")
 }
 fn decision(ns: &str) -> String {
     format!("{ns}decisions/{}.json", nabedra_rt::ids::uuid_v4())

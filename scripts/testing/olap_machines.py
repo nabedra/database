@@ -108,6 +108,29 @@ while not os.path.exists('/tmp/stop-watch'):
 print(packets, sorted(found))
 '''
 
+# Runs next to a machine and counts what it asks the bucket: every request begins a packet.
+COUNT = r'''
+import json, os, re, socket, sys, time
+line = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3))
+line.bind(('eth1', 0))  # The network of the bucket.
+line.settimeout(0.5)
+began, seen = time.time(), []
+open(sys.argv[1] + '.began', 'w').close()
+while not os.path.exists(sys.argv[1]):
+    try:
+        data, (_, _, kind, *_) = line.recvfrom(65535)
+    except socket.timeout:
+        continue
+    if kind != socket.PACKET_OUTGOING or data[12:14] != b'\x08\x00' or data[23] != 6:
+        continue
+    tcp = 14 + (data[14] & 15) * 4
+    text = data[tcp + (data[tcp + 12] >> 4) * 4:][:400]
+    asked = re.match(rb'(GET|PUT|HEAD|POST|DELETE) (\S+)', text)
+    if asked:
+        seen.append([round(time.time() - began, 1), asked[1].decode(), asked[2].decode()])
+print(json.dumps(seen))
+'''
+
 
 def run(*command, timeout=120, check=True, **kwargs):
     result = subprocess.run(command, capture_output=True, text=True, timeout=timeout, **kwargs)
@@ -277,7 +300,7 @@ class Journey:
 
     def grow(self):
         self.machines, self.used = [self.first], None
-        for number in range(2, 6):
+        for number in range(2, self.options.machines + 1):
             machine = self.machine(f'm{number}')
             lines, token, _ = self.invite()
             began = time.time()
@@ -288,7 +311,55 @@ class Journey:
             self.used = self.used or lines
             self.machines.append(machine)
         states = [machine['state'] for machine in self.members().values()]
-        self.record('five machines work', states == ['works'] * 5, states=states)
+        self.record(f'{self.options.machines} machines work', states == ['works'] * self.options.machines, states=states)
+
+    def counted(self, during):
+        """What each machine asked the bucket meanwhile."""
+        stop = f'/tmp/stop-count-{secrets.token_hex(4)}'
+        log = stop.replace('/tmp/stop-', '') + '.log'
+        for machine in self.machines:
+            machine.python(COUNT, stop, log=log)
+        for machine in self.machines:
+            while machine.shell(f'ls {stop}.began', check=False).returncode:
+                time.sleep(0.1)
+        during()
+        for machine in self.machines:
+            machine.shell(f'touch {stop}')
+        time.sleep(2)
+        return [json.loads(next(row for row in machine.log(log).splitlines() if row.startswith('[')))
+                for machine in self.machines]
+
+    def one_answer(self):
+        """A query that is asked now. The counter has to see what it reads."""
+        stop, log = f'/tmp/stop-one-{secrets.token_hex(4)}', f'one-{secrets.token_hex(4)}.log'
+        self.first.python(QUERIES, 'query', stop, log=log)
+        rows, began = [], time.time()
+        while not rows and time.time() - began < 60:
+            time.sleep(0.2)
+            rows = [json.loads(row) for row in self.first.log(log).splitlines() if row.startswith('{')]
+        self.first.shell(f'touch {stop}')
+        return rows
+
+    def idle(self):
+        """Nobody asks for anything. The machines stay a cluster and leave the bucket alone."""
+        self.first.shell('touch /tmp/stop-queries')
+        seconds = self.options.idle_seconds
+        asked = self.counted(self.one_answer)
+        self.record('the counter sees what a query reads', sum(map(len, asked)) >= 16, requests=[len(a) for a in asked])
+        # The machine that led gives the lease back when it has cleaned up.
+        time.sleep(self.options.settle_seconds)
+        asked = self.counted(lambda: time.sleep(seconds))
+        writes = [row for machine in asked for row in machine if row[1] not in ('GET', 'HEAD')]
+        an_hour = [round(len(a) * 3600 / seconds, 1) for a in asked]
+        self.record('an idle machine asks the bucket at most 60 times an hour', max(an_hour) <= 60, seconds=seconds,
+                    requests=[len(a) for a in asked], an_hour=an_hour, first=[a[:12] for a in asked])
+        self.record('an idle cluster writes nothing to the bucket', not writes, writes=writes[:12])
+        states = [machine['state'] for machine in self.members().values()]
+        self.record('all machines still work after the rest', states == ['works'] * len(self.machines), states=states)
+        rows = self.one_answer()
+        self.record('a query after the rest is answered', bool(rows) and not rows[0]['error'], answer=rows[:1])
+        self.first.shell('rm -f /tmp/stop-queries')
+        self.first.python(QUERIES, 'query', log='queries.log')
 
     def impostor(self):
         """The negative control: a build that does not check who it talks to joins the wrong machine."""
@@ -560,6 +631,9 @@ def main():
     parser.add_argument('--binary', type=Path, default=ROOT / 'server/target/release/nabedra-db')
     parser.add_argument('--trusting', type=Path, help='a nabedra-db with the feature test-hooks, for the negative control and another version')
     parser.add_argument('--steps', default='grow,refuse,restart,crashes,leave,many,secrets_stay,first_leaves')
+    parser.add_argument('--machines', type=int, default=5, help='how many machines there are after the step grow')
+    parser.add_argument('--idle-seconds', type=int, default=600)
+    parser.add_argument('--settle-seconds', type=int, default=120, help='how long after the last query the step idle begins')
     parser.add_argument('--many', type=int, default=20)
     parser.add_argument('--crashes', type=int, default=20, help='how often two machines crash')
     parser.add_argument('--logs', type=Path, default=ROOT / 'target/testing-logs/olap-machines')

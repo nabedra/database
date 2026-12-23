@@ -13,7 +13,7 @@ Init ==
     s = [mode |-> "standing", epoch |-> 1, term |-> 1, coordinator |-> 1,
          run |-> 1, catalogTerm |-> 1, phase |-> "thawed", adopted |-> Ranges,
          waves |-> 0, firstElection |-> 0, proof |-> <<>>,
-         badEvidence |-> FALSE, badAdmission |-> FALSE, servedTerms |-> {},
+         doubted |-> FALSE, badEvidence |-> FALSE, badAdmission |-> FALSE, servedTerms |-> {},
          alive |-> {1, 2}, durable |-> {Committed},
          members |-> [n \in Nodes |->
              IF n \in {1, 2} THEN Member("ready", 1, 1, {Pending})
@@ -40,7 +40,7 @@ BeginLegacyCold ==
 BeginWarm ==
     /\ s.mode = "standing"
     /\ \E holder \in Ready \cap s.alive :
-        s' = [s EXCEPT !.mode = "warm", !.epoch = 2, !.term = 2,
+        s' = [s EXCEPT !.mode = "warm", !.epoch = @ + 1, !.term = 2,
               !.coordinator = holder,
               !.members[holder].records =
                   IF Mutant = "warm_discard" THEN {} ELSE @]
@@ -58,9 +58,11 @@ Thaw ==
     /\ s.phase = "frozen" /\ s.adopted = Ranges
     /\ s' = [s EXCEPT !.phase = "thawed"]
 
-\* A lease change and a lost response may overlap a captured challenge.
+\* A lease change and a lost response may overlap a captured challenge. A
+\* cluster without work gives the lease back, and whoever needs it next takes
+\* it with a new epoch and in the same term.
 ChangeLease ==
-    /\ s.mode = "cold" /\ s.epoch = 1
+    /\ s.mode \in {"standing", "cold"} /\ s.epoch = 1
     /\ s' = [s EXCEPT !.epoch = 2]
 
 CrashOld ==
@@ -70,6 +72,11 @@ CrashOld ==
 Expire ==
     \E n \in Ready \ s.alive :
         s' = [s EXCEPT !.members[n].state = "lost"]
+\* A machine that stood still or was cut off is called lost while it is alive.
+WronglyLose ==
+    \E n \in Ready \cap s.alive :
+        /\ ~s.doubted
+        /\ s' = [s EXCEPT !.members[n].state = "lost", !.doubted = TRUE]
 
 \* The old cold branch first assigned a retained record, then vacated its
 \* term after expiry. This transition has no basis in an already vacant term.
@@ -139,7 +146,7 @@ Admit ==
              !.badAdmission = @ \/ ~Matched \/ s.adopted # Ranges]
 
 Next == BeginCold \/ BeginLegacyCold \/ BeginWarm \/ ChangeLease
-        \/ Freeze \/ Adopt \/ Thaw \/ CrashOld \/ Expire \/ Vacate \/ Register
+        \/ Freeze \/ Adopt \/ Thaw \/ CrashOld \/ Expire \/ WronglyLose \/ Vacate \/ Register
         \/ LegacyReady \/ CaptureProof \/ ForgetProof \/ PublishProof \/ Admit
 Spec == Init /\ [][Next]_vars
         /\ WF_vars(Freeze) /\ WF_vars(Adopt) /\ WF_vars(Thaw)
@@ -150,9 +157,9 @@ TypeOK ==
     /\ s.mode \in {"standing", "warm", "cold", "legacy_cold"}
     /\ s.phase \in {"frozen", "thawed"}
     /\ s.coordinator \in Nodes \cup {0}
-    /\ s.catalogTerm \in 1..3 /\ s.term \in 1..3 /\ s.run \in 1..2
-    /\ s.epoch \in 1..2 /\ s.adopted \subseteq Ranges /\ s.alive \subseteq Nodes
-    /\ s.waves \in 0..2
+    /\ s.catalogTerm \in 1..4 /\ s.term \in 1..4 /\ s.run \in 1..2
+    /\ s.epoch \in 1..3 /\ s.adopted \subseteq Ranges /\ s.alive \subseteq Nodes
+    /\ s.waves \in 0..3
     /\ \A n \in Nodes :
         /\ s.members[n].state \in {"absent", "ready", "lost", "starting"}
         /\ s.members[n].incarnation \in 0..2
@@ -160,7 +167,9 @@ TypeOK ==
         /\ s.members[n].records \subseteq {Pending}
 
 AdmissionAfterBarrier == ~s.badAdmission
-SingleColdAdoption == s.mode = "cold" => s.waves <= 1
+\* The holder can be lost after its election, also by mistake, and the next
+\* term adopts again. Until the first election one adoption is enough.
+SingleColdAdoption == (s.mode = "cold" /\ s.firstElection = 0) => s.waves <= 1
 ExactRunEvidence == ~s.badEvidence
 WarmReceiptRetained ==
     s.mode = "warm" => \A n \in Ready \cap s.alive : Pending \in s.members[n].records
