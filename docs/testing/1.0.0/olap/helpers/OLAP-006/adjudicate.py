@@ -8,6 +8,7 @@ makes a float total, and the server, DuckDB and PySpark are each held against th
 from __future__ import annotations
 
 import collections
+import math
 import os
 import sys
 import tempfile
@@ -18,6 +19,7 @@ import compare
 import data
 import engines
 import queries
+import running
 
 
 def right(judge, prefix, answer, lists):
@@ -36,6 +38,7 @@ def right(judge, prefix, answer, lists):
     for row in lists:
         groups[key(row)].append(row)
     hit, seen, unmatched = collections.Counter(), collections.Counter(), 0
+    worst = collections.defaultdict(float)
     taken = collections.Counter()
     for row in compare.shaped(answer, flags):
         found = groups.get(key(row))
@@ -47,9 +50,39 @@ def right(judge, prefix, answer, lists):
         for at in loose:
             name = state.slots[at].name
             seen[name] += 1
-            hit[name] += compare.exactly(state.floats[name], other[at], row[at])
-    said = ", ".join(f"{name} {hit[name]}/{seen[name]}" for name in seen)
+            how = state.floats[name]
+            good = compare.exactly(how, other[at], row[at])
+            hit[name] += good
+            if not good and how in ("avg", "correlation") and other[at] and row[at] is not None:
+                total = running.Running(how)
+                for value in other[at]:
+                    total.add(dict_values(value) if how == "correlation" else (value,))
+                wanted = total.value()
+                if wanted and math.isfinite(wanted) and math.isfinite(row[at]):
+                    worst[name] = max(worst[name], abs(row[at] - wanted) / abs(wanted))
+    said = ", ".join(f"{name} {hit[name]}/{seen[name]}" + (f" (off by up to {worst[name]:.1g})" if worst[name] else "")
+                     for name in seen)
     return said + (f", {unmatched} rows with no group" if unmatched else "")
+
+
+def beyond(prefix, lists):
+    """How many rows have a float total whose exact value is too large for a float, from finite values."""
+    state = prefix.state
+    said = []
+    for at, slot in enumerate(state.slots):
+        if "floatagg" not in slot.flags:
+            continue
+        how = state.floats[slot.name]
+        finite = [row[at] for row in lists if row[at] is not None and all(
+            math.isfinite(x) for v in row[at] for x in (dict_values(v) if how == "correlation" else [v])
+            if x is not None)]
+        large = sum(compare.exactly(how, v, math.inf) or compare.exactly(how, v, -math.inf) for v in finite)
+        said.append(f"{slot.name} ({how}) {large} of {len(lists)}")
+    return "exact values beyond a float: " + ", ".join(said)
+
+
+def dict_values(value):
+    return (compare.dict_get(value, 0), compare.dict_get(value, 1))
 
 
 def main():
@@ -92,6 +125,8 @@ def main():
                                "duckdb": duck.run(prefix.state.statement(1)),
                                "pyspark": spark.run(prefix.state.statement(2), "arrow")}
                     print(f"  step {steps}, {len(lists)} rows: {prefix.orm[:600]}")
+                    if (answers["ours"].error or "").startswith("LimitExceededError"):
+                        print(f"    {beyond(prefix, lists)}")
                     for name, answer in answers.items():
                         print(f"    {name} exact: {answer.error[:200] if answer.error else right(judge, prefix, answer, lists)}",
                               flush=True)

@@ -8,22 +8,43 @@ import argparse
 import collections
 import itertools
 import json
+import re
 import sys
 
 import data
 import queries
 
-# The causes that the failures have been traced to, told apart by what the failure says. Each has a small
-# program in the evidence note. A failure that none of these matches is listed one by one.
+# The causes that the failures have been traced to. A rule goes by what the failure says; TRACED names the
+# queries that were told apart by hand, by replay, adjudicate.py or running.py. The evidence note has a small
+# program for each. A failure that neither has is listed one by one.
+TOTAL_DOES_NOT_FIT = r"the result of (sum|avg|stddev|variance|correlation) does not fit its type"
 CAUSES = (
-    ("over-nan-panic", lambda f: ('float("nan")' in f["orm"] and "over" in f["orm"])
+    ("over-nan-panic", lambda f: 'float("nan")' in f["orm"] and "over" in f["orm"]
      and any(said in f["why"] for said in ("request actor ended", "cluster exchange failed"))),
-    ("round-decimal-digits", lambda f: ".round(" in f["orm"] and "a decimal has more than" in f["why"]),
-    ("list-nullability-refused", lambda f: "is a list and the calculation on" in f["why"]),
+    ("round-keeps-decimal-type", lambda f: ".round(" in f["orm"] and "a decimal has more than" in f["why"]),
+    ("list-nullability-refused", lambda f: "Compare columns of one type" in f["why"]
+     or "a list, here and" in f["why"]),
+    ("documented: a float total beyond a float", lambda f: re.search(TOTAL_DOES_NOT_FIT, f["why"])),
     ("small-int-overflow", lambda f: "does not fit its type" in f["why"]),
     ("to-decimal-other-digits", lambda f: ".to_decimal(" in f["orm"] and f["verdict"] == "wrong_values"),
     ("lower-of-upper", lambda f: ".upper()" in f["orm"] and ".lower()" in f["orm"] and f["verdict"] == "wrong_values"),
+    ("bytes-to-text", lambda f: "is not a text in UTF-8" in f["why"]),
+    ("cluster-25-seconds", lambda f: "read result unavailable" in f["why"]),
+    ("documented: a row over 8 MiB", lambda f: ".to_list()" in f["orm"]
+     and ("takes more than 8323072 bytes" in f["why"] or "exceeds 8 MiB" in f["why"])),
 )
+EXACT = "no difference: our float total is the exact one and a reference's is not"
+RANKS = "the check's mistake: PySpark numbers rows with 32 bits, fixed by a cast to 64"
+TRACED = {
+    **dict.fromkeys([(18, 140), (21, 236), (69, 196), (101, 147), (134, 25), (153, 124), (153, 229), (166, 168),
+                     (166, 220), (171, 95), (192, 73), (196, 142)], EXACT),
+    **dict.fromkeys([(134, 8), (151, 234)], RANKS),
+    (28, 108): "PySpark's own bug: its Parquet filter on NaN drops the rows that have it",
+    **dict.fromkeys([(21, 216), (162, 35)], "infinite-percentile"),
+    (46, 173): "to-float-suffix",
+    (177, 78): "round-keeps-decimal-type",
+    (18, 180): "to-decimal-other-digits",
+}
 
 
 def failures_of(summary):
@@ -59,7 +80,8 @@ def main():
             sets[one["dataset"]] = one
         for failure in failures_of(summary):
             listed += 1
-            cause = next((name for name, matches in CAUSES if matches(failure)), None)
+            cause = TRACED.get((failure["dataset"], failure["query"])) or \
+                next((name for name, matches in CAUSES if matches(failure)), None)
             (causes[cause] if cause else others).append(failure)
     wanted_pairs = [f"{a}|{b}" for a, b in itertools.combinations(sorted(queries.OPS), 2)]
     coverage = {}

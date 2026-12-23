@@ -20,7 +20,7 @@ import pyarrow.parquet as pq
 from pyspark.sql import functions as F
 
 import engines
-from nabedra import Column, Model, col, column, row_number
+from nabedra import Column, Model, col, column, row_number, when
 
 
 class T(Model, table="t", key="id"):
@@ -32,14 +32,17 @@ class T(Model, table="t", key="id"):
     s: Column[str]
     tags: Column[list[str | None] | None]
     raw: Column[bytes]
+    big: Column[Decimal] = column(digits=38, scale=10)
 
 
-ROWS = [dict(id=1, h=0.1, g=1.0, e=100, n=Decimal("999.9999"), s="١٢", tags=None, raw=b"abc"),
-        dict(id=2, h=2334.0, g=2.0, e=-128, n=Decimal("1.2345"), s="straße", tags=["x"], raw=b"\xff"),
-        dict(id=3, h=0.5, g=3.0, e=1, n=Decimal("2.0000"), s="a", tags=[], raw=b"a")]
+ROWS = [dict(id=1, h=0.1, g=1.0, e=100, n=Decimal("999.9999"), s="١٢", tags=None, raw=b"abc",
+             big=Decimal("-52.8914028108")),
+        dict(id=2, h=2334.0, g=2.0, e=-128, n=Decimal("1.2345"), s="straße", tags=["x"], raw=b"\xff",
+             big=Decimal("1.0000000001")),
+        dict(id=3, h=0.5, g=3.0, e=1, n=Decimal("2.0000"), s="a", tags=[], raw=b"a", big=Decimal("2"))]
 SCHEMA = pa.schema([("id", pa.int64()), ("h", pa.float32()), ("g", pa.float64()), ("e", pa.int8()),
                     ("n", pa.decimal128(7, 4)), ("s", pa.string()), ("tags", pa.list_(pa.string())),
-                    ("raw", pa.binary())])
+                    ("raw", pa.binary()), ("big", pa.decimal128(38, 10))])
 
 
 def told(work):
@@ -71,6 +74,20 @@ def cases(t, df, con):
     yield ("round-decimal", "col.n.round(0).avg()",
            lambda: t.select(r=col.n.round(0).avg()).to_arrow().column("r").to_pylist(),
            "SELECT avg(round(n, 0)) FROM t", lambda: [r[0] for r in df.select(F.avg(F.round("n", 0))).collect()])
+    yield ("round-decimal", "col.big union col.big.round(4)",
+           lambda: t.select(r=col.big).union(t.select(r=col.big.round(4))).to_arrow().column("r").to_pylist(),
+           "SELECT big FROM t UNION ALL SELECT CAST(round(big, 4) AS DECIMAL(38, 10)) FROM t",
+           lambda: [r[0] for r in df.select("big").union(df.select(F.round("big", 4))).collect()])
+    yield ("infinite-percentile", "percentile(0.5) of -inf and 2.0",
+           lambda: t.where(col.id <= 2).select(r=when(col.id == 1, float("-inf")).otherwise(col.g).percentile(0.5))
+           .to_arrow().column("r").to_pylist(),
+           "SELECT quantile_cont(CASE WHEN id = 1 THEN '-inf'::DOUBLE ELSE g END, 0.5) FROM t WHERE id <= 2",
+           lambda: [r[0] for r in df.where("id <= 2").selectExpr(
+               "percentile(CASE WHEN id = 1 THEN double('-inf') ELSE g END, 0.5)").collect()])
+    yield ("to-float-suffix", "col.s.replace('a', '1d').to_float(errors='null')",
+           ours(col.s.replace("a", "1d").to_float(errors="null")),
+           "SELECT try_cast(replace(s, 'a', '1d') AS DOUBLE) FROM t ORDER BY id",
+           spark(F.expr("try_cast(replace(s, 'a', '1d') AS DOUBLE)")))
     yield ("float32-literal", "t.where(col.h == 0.1)",
            lambda: [row.id for row in t.where(col.h == 0.1).collect()],
            "SELECT id FROM t WHERE h = 0.1::DOUBLE", lambda: [r[0] for r in df.where(F.col("h") == 0.1).select("id").collect()])
