@@ -36,6 +36,18 @@ use uuid::Uuid;
 const WORTH_BYTES: u64 = 48 << 20;
 /// The least and the most bytes of the files that one job reads. A larger file is alone.
 const PIECE_BYTES: (u64, u64) = (16 << 20, 256 << 20);
+/// Set by a test, so that a small table is worth sending, in pieces of this many bytes.
+#[cfg(feature = "test-hooks")]
+fn test_piece_bytes() -> Option<u64> {
+    std::env::var("NABEDRA_TEST_OLAP_PIECE_BYTES")
+        .ok()?
+        .parse()
+        .ok()
+}
+#[cfg(not(feature = "test-hooks"))]
+fn test_piece_bytes() -> Option<u64> {
+    None
+}
 /// How much of the rows of a file others send, at most.
 const STRICT: f64 = 0.5;
 /// Rows of a query that looks at rows one by one. A longer result starts sooner when it is read here.
@@ -59,8 +71,8 @@ impl Leaf {
         let bytes = |files: &[(usize, IndexedShard)]| -> u64 {
             files.iter().map(|(_, shard)| shard.file.byte_size).sum()
         };
-        let wanted =
-            (bytes(&self.files) / (2 * workers as u64)).clamp(PIECE_BYTES.0, PIECE_BYTES.1);
+        let (least, most_bytes) = test_piece_bytes().map_or(PIECE_BYTES, |bytes| (bytes, bytes));
+        let wanted = (bytes(&self.files) / (2 * workers as u64)).clamp(least, most_bytes);
         let mut pieces = Vec::new();
         let (mut start, mut size) = (0, 0);
         for (at, (_, shard)) in self.files.iter().enumerate() {
@@ -291,7 +303,8 @@ impl Query {
             .iter()
             .map(|number| files.shards[*number].file.byte_size)
             .sum();
-        if numbers.len() < 2 || bytes < WORTH_BYTES {
+        let worth = test_piece_bytes().map_or(WORTH_BYTES, |_| 0);
+        if numbers.len() < 2 || bytes < worth {
             return None;
         }
         let work = serde_json::to_string(tree).ok()?;
