@@ -979,13 +979,16 @@ pub(crate) fn queue_capture(record: &RequestRecord) -> Result<Option<QueueCaptur
         .transpose()
 }
 
-/// Whether the request holds this pin of a table.
+/// Whether the request may read by this pin of a table. A read has its pins since it was accepted. A
+/// save takes them when it runs, so only the pin itself can say what it is for.
 pub(super) fn request_has_pin(record: &RequestRecord, table: Uuid, pin: Uuid) -> Result<bool> {
     Ok(match queue_capture(record)? {
         Some(QueueCapture::Reader { tables }) => tables
             .iter()
             .any(|held| (held.table, held.pin) == (table, pin)),
-        _ => false,
+        _ => crate::protocol::parse_request(&record.body)?
+            .operation
+            .is_mutation(),
     })
 }
 
