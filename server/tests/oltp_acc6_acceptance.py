@@ -116,9 +116,9 @@ def o02(binary, test_executable):
 
 
 @contextmanager
-def transactions(binary, test_executable, scenario, *, queue_bytes=None):
+def transactions(binary, test_executable, scenario, *, queue_bytes=None, result_bytes=None):
     with tempfile.TemporaryDirectory(prefix=f'nabedra-{scenario.lower()}-') as root:
-        cluster = Acc6Cluster(binary, root, test_executable, queue_bytes=queue_bytes,
+        cluster = Acc6Cluster(binary, root, test_executable, queue_bytes=queue_bytes, result_bytes=result_bytes,
                               maintenance=scenario == 'O05')
         fixture = Transactions(cluster, DIRECT)
         try:
@@ -322,7 +322,7 @@ def query_cases(fixture, table, rows, *, shards, indexed):
 
 
 def o04(binary, test_executable):
-    with transactions(binary, test_executable, 'O04', queue_bytes=64 * MIB) as fixture:
+    with transactions(binary, test_executable, 'O04', queue_bytes=64 * MIB, result_bytes=64 * MIB) as fixture:
         table = create_table(fixture.db, 'o04_rows', {'id': int, 'category': int, 'value': int, 'label': str}, key='id')
         rng = random.Random(406)
         rows = [{'id': key, 'category': key % 3, 'value': key % 4, 'label': rng.choice('xyzz')}
@@ -371,12 +371,13 @@ class Acc6Cluster(Rf3Cluster):
     """Use the standard registered topology with optional unequal limits and copy probes."""
 
     def __init__(self, binary, root, test_executable, *, unequal=False, traced=(), mounts=False,
-                 queue_bytes=None, pending=None, maintenance=False):
+                 queue_bytes=None, result_bytes=None, pending=None, maintenance=False):
         super().__init__(binary, root, test_executable=test_executable,
                          direct=dict.fromkeys(WORKERS, DIRECT), api_direct=(DIRECT, DIRECT), mounts=mounts)
         self.unequal = unequal
         self.traced = traced
         self.queue_bytes = queue_bytes
+        self.result_bytes = result_bytes
         self.pending = pending
         self.maintenance = maintenance
 
@@ -387,6 +388,9 @@ class Acc6Cluster(Rf3Cluster):
             self.config[name]['execution']['max_workers_per_request'] = 2
         if self.queue_bytes is not None:
             self.config[name]['execution']['max_queue_bytes_per_replica'] = self.queue_bytes
+        # Every part of a result is an answer that stays for its receipt.
+        if self.result_bytes is not None:
+            self.config[name]['execution']['max_retained_result_bytes_per_worker'] = self.result_bytes
         if self.pending is not None:
             self.config[name]['execution']['max_pending_requests'] = self.pending
         if self.traced:

@@ -19,6 +19,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'orm/python/src'))
 from nabedra import Database, NabedraError
+from nabedra.errors import ValidationError
 from oltp_tables import open_table
 
 
@@ -91,7 +92,9 @@ def main():
                 # documented type); compare the count itself.
                 outcome = {'ok': {'$count': str(value)} if operation == 'insert_many' else canonical(value)}
             except NabedraError as error:
-                outcome = {'error': type(error).__name__, 'code': error.code, 'outcome': error.outcome}
+                # A value that the ORM refuses by itself: TypeScript names it with the subclass.
+                kind = ValidationError if isinstance(error, ValidationError) else type(error)
+                outcome = {'error': kind.__name__, 'code': error.code, 'outcome': error.outcome}
             results.append(dict(section=section['name'], operation=operation, **outcome))
         print(json.dumps({'checkpoint': section['name']}), flush=True)
     print(json.dumps({'results': results}), flush=True)

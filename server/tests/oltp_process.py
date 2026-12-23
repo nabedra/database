@@ -260,7 +260,7 @@ def ordered_columns(url):
     status, value = call(url, "table.create", ORDERED)
     assert status == 200 and {name: value["data"][name] for name in ORDERED} == ORDERED, value
     table = value["data"]["id"]
-    for column in (["price", "decimal(9,2)"], ["note", "text?"], ["tags", "list(text)"]):
+    for column in (["price", "decimal(9,2)"], ["tags", "list(text)"]):
         refused = {**ORDERED, "name": "refused", "columns": ORDERED["columns"] + [column]}
         status, value = call(url, "table.create", refused)
         assert status == 400 and f'"{column[0]}"' in value["error"]["message"], value

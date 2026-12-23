@@ -38,11 +38,14 @@ assertion = "state"
 probe = true
 failure_contains = ["the old descriptor must not commit under the new epoch"]
 
-# The patch author's own runs.
+# The runs of the refreshed patch, by the agent that refreshed it (workflow `tests` runs in mode on, not attested
+# checks), on scratch/oltp-plan-rd1-clean and scratch/oltp-plan-rd1-patched, which are 6ba36c18 plus the probe, and
+# plus revert.patch. Before the refresh, the patch author's runs were clean 45438486602 (c33845aa, 5 of 5 passed) and
+# patched 45438467565 (7974f991, 3 of 3 failed with the same text), over main c8426fe1.
 [regression.evidence]
 digest = "3ac3f93325ea6bdcddafa6757d41687d0a9d9d67158acad340a6f83dde3e9fce"
-clean = { run = "https://github.com/zPy52/nabedra-database/actions/runs/45438486602", sha = "c33845aaa3e95f987af6151e8b7ba454f2cd72a1", result = "passed", note = "request p11-bugs-clean-rd1-c33845a-173325, probe_rd1_a_fence_during_the_latch_wait_is_not_bypassed, 5 of 5 attempts, on mode, over main c8426fe1" }
-patched = { run = "https://github.com/zPy52/nabedra-database/actions/runs/45438467565", sha = "7974f991d107a66a2390ef0e789ec6a4dc5c9c8d", result = "failed", note = "request p11-bugs-rd1b-7974f99-173320, probe_rd1_a_fence_during_the_latch_wait_is_not_bypassed, 3 of 3 attempts, on mode, over main c8426fe1", output = """
+clean = { run = "https://github.com/nabedra/database/actions/runs/51211601257", sha = "0871017f185d2dc109428150c0c10bc9d22afe39", result = "passed", note = "request oltp-plan-rd1-clean-0871017-004618, probe_rd1_a_fence_during_the_latch_wait_is_not_bypassed, 3 of 3 attempts, on mode, over main 3fae7a1a" }
+patched = { run = "https://github.com/nabedra/database/actions/runs/51211608835", sha = "0cf512acf2ccf759a0ea3e33ebb06a4199bd1f9d", result = "failed", note = "request oltp-plan-rd1-patched-0cf512a-004621, probe_rd1_a_fence_during_the_latch_wait_is_not_bypassed, 3 of 3 attempts failed, on mode, over main 3fae7a1a", output = """
 assertion `left == right` failed: the old descriptor must not commit under the new epoch
   left: Done(DirectData(RawValue(true)))
  right: Fallback { reason: Schema }

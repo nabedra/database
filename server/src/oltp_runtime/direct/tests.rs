@@ -213,12 +213,13 @@ fn descriptor(table: Uuid) -> TableDescriptor {
     TableDescriptor {
         id: table,
         name: "items".into(),
-        schema: Schema::from([
+        schema: Schema::declared(vec![
             ("id".to_string(), ColumnType::Int64),
             ("value".to_string(), ColumnType::Int64),
             ("tag".to_string(), ColumnType::Utf8),
             ("score".to_string(), ColumnType::Float64),
-        ]),
+        ])
+        .unwrap(),
         key: "id".into(),
         format: TableFormat::Parquet,
         nullable_columns: Default::default(),
@@ -681,7 +682,7 @@ async fn direct_admission_rejects_null_updates() {
     assert_eq!(error.outcome, Outcome::NotApplied);
     assert_eq!(
         error.message.as_str(),
-        "null row values are only supported by the OLAP engine"
+        "column \"value\": its type int can't be empty"
     );
 }
 

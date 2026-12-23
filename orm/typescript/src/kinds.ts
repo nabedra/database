@@ -1,6 +1,7 @@
 /** The types a column can have: what the editor sees, how they are written on the wire, and their values. */
 import { ProtocolError } from "./errors.js"
 import { quoted, refuse } from "./mistakes.js"
+import { floatToken } from "./transport.js"
 
 export type SmallInt = "int32" | "int16" | "int8"
 export type Numeric = "int" | SmallInt | "float" | "float32" | "decimal"
@@ -302,7 +303,8 @@ export function example(type: Type): string {
 
 /**
  * The value as the wire has it, or undefined when it isn't one of this type.
- * Integers stay bigint, so the JSON has every digit.
+ * Integers stay bigint, so the JSON has every digit. A float is written as one: -0 keeps its sign, and a
+ * large whole number isn't taken for an integer.
  */
 export function encodeValue(value: unknown, type: Type): unknown {
   const bits = integerBits.get(type.name)
@@ -315,7 +317,7 @@ export function encodeValue(value: unknown, type: Type): unknown {
     case "text": return typeof value === "string" && value.isWellFormed() ? value : undefined
     case "bool": return typeof value === "boolean" ? value : undefined
     case "float": case "float32":
-      return typeof value === "bigint" ? Number(value) : typeof value !== "number" ? undefined : Number.isFinite(value) ? value : String(value)
+      return typeof value === "bigint" ? floatToken(Number(value)) : typeof value !== "number" ? undefined : Number.isFinite(value) ? floatToken(value) : String(value)
     case "decimal": {
       const text = decimalDigits(value)
       return text === null || (type.digits !== undefined && !fits(text, type.digits, type.scale!)) ? undefined : text
