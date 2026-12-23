@@ -90,7 +90,7 @@ fn ms(n: u64) -> Duration {
 }
 fn id(machine: usize) -> Uuid {
     Uuid::from_u128(
-        ((machine as u128 + 1) * 0x5851_F42D_4C95_7F2D_1405_7B7E_F767_814F) % (1 << 127),
+        (machine as u128 + 1).wrapping_mul(0x5851_F42D_4C95_7F2D_1405_7B7E_F767_814F) >> 1,
     )
 }
 fn cluster_id() -> Uuid {
