@@ -100,6 +100,8 @@ def exercise(url, token, database, *, ca_file=None, unauthorized_database=None, 
         assert noted.get('alice').note is None and noted.where(Noted.note.is_null()).count() == users.count()
         assert noted.update('alice', {'note': 'first'}) is True
         assert noted.get('alice').note == 'first' and noted.where(Noted.note == 'first').count() == 1
+        # A handle knows the columns the table had when it was opened. This one sees one more than its model has.
+        users = db.table(User)
         observations['ordered_rows'] = [vars(row) for row in users.order_by(User.id).collect()]
         for size in scales:
             class Batch(Model, table=f'{prefix}_{size}', key='id'):
