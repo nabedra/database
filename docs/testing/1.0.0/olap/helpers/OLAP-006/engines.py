@@ -433,7 +433,7 @@ class Spark:
         # It logs a whole stack for each query that is meant to fail.
         logging.getLogger("SQLQueryContextLogger").disabled = True
         builder = (SparkSession.builder.master("local[2]").appName("t06")
-                   .config("spark.driver.memory", "3g")
+                   .config("spark.driver.memory", "5g")
                    .config("spark.ui.enabled", "false")
                    .config("spark.ui.showConsoleProgress", "false")
                    .config("spark.sql.session.timeZone", "UTC")

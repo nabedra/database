@@ -28,6 +28,7 @@ from shrink import Shrinker
 QUERIES = 50_000
 SHARDS = 1
 LARGE = 200_000           # rows from which a set gets a cluster of its own
+SHRINK_ROWS = 20_000      # rows up to which a job cuts its failures down itself
 AHEAD = 4                 # queries that an engine may be ahead of the judge
 ASKED = 6                 # answers to each query
 UNSHRUNK = 3_000          # failures like one that was shrunk, each kept with its query
@@ -344,6 +345,7 @@ class Run:
             if verdict.startswith("wrong"):
                 # The other three answers may be right where the cold one isn't.
                 wrong.append((query, verdict, detail))
+                print(f"  failed: set {number} query {query.number} {verdict}", flush=True)
             elif differs:
                 for name, (kind, _) in differs.items():
                     other, said = judge.references(query, got[name], got["duck"], got["spark"])
@@ -390,7 +392,7 @@ class Run:
                                           "like": like["id"], "ops": sorted(ops), "orm": query.orm,
                                           "detail": repr(detail)[:400]})
                 continue
-            if self.shrunk >= self.args.shrink:
+            if self.shrunk >= self.args.shrink or (dataset.size > SHRINK_ROWS and self.args.mode != "replay"):
                 if len(self.unshrunk) < UNSHRUNK:
                     self.unshrunk.append({"dataset": number, "query": query.number, "verdict": verdict,
                                           "ops": sorted(ops), "orm": query.orm, "detail": repr(detail)[:400]})
@@ -455,7 +457,7 @@ def main():
     parser.add_argument("--request", default="")
     parser.add_argument("--datasets", default="")
     parser.add_argument("--per-set", type=int, default=QUERIES // data.SETS)
-    parser.add_argument("--shrink", type=int, default=25)
+    parser.add_argument("--shrink", type=int, default=10)
     parser.add_argument("--dataset", type=int)
     parser.add_argument("--query", type=int)
     args = parser.parse_args()
