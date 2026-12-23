@@ -187,11 +187,11 @@ fn preparation_metadata_and_mutation_contracts() {
         let mut bad_part = part;
         bad_part["byte_size"] = json!(MAX_ENCODED_PARTITION_BYTES + 1);
         assert!(parse_part_meta(&serde_json::to_vec(&bad_part).unwrap(), &j.table).is_err());
-        for pointer in [
-            "/task/payload/mutation/payload/table_id",
-            "/task/payload/target_bytes",
-            "/task/payload/range",
-        ] {
+        let table = match kind {
+            "insert_many" => "/task/payload/mutation/payload/insert/table_id",
+            _ => "/task/payload/mutation/payload/table_id",
+        };
+        for pointer in [table, "/task/payload/target_bytes", "/task/payload/range"] {
             let mut bad = jv.clone();
             *bad.pointer_mut(pointer).unwrap() = match pointer {
                 p if p.ends_with("table_id") => json!("00000000-0000-0000-0000-000000000009"),

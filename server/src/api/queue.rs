@@ -828,11 +828,11 @@ mod tests {
 
         let plan = |steps| json!({"version": 2, "from": {"table": table_id}, "steps": steps});
         let projection = plan(json!([
-            {"do": "select", "columns": [["id", ["col", 1]]]},
+            {"do": "select", "columns": [["id", ["col", 0]]]},
             {"do": "sort", "by": [["asc", ["col", 0]]]}
         ]));
         let grouped = plan(json!([
-            {"do": "select", "columns": [["country", ["col", 0]], ["events", ["count_rows"]]]}
+            {"do": "select", "columns": [["country", ["col", 1]], ["events", ["count_rows"]]]}
         ]));
         // All admissions complete on this runtime turn, before the queued
         // actors can start and release their initial receipt reservations.

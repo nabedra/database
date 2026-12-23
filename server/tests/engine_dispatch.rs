@@ -93,7 +93,6 @@ async fn parsed_workflow_dispatches_every_table_operation() {
     )
     .await;
     assert_eq!(evolved["columns"][2], json!(["extra", "bool?"]));
-    assert_eq!(evolved["column_ids"]["id"], table["column_ids"]["id"]);
     let evolved = data(
         &engine,
         "table.drop_column",

@@ -43,6 +43,7 @@ async fn fixture() -> (Engine<Fake>, TableDescriptor, WorkerThreads) {
         nullable_columns: Default::default(),
     };
     let table = engine.create(payload).await.unwrap();
+    let table = sharded::stored(&engine, &table).await;
     (engine, table, workers)
 }
 async fn utf8_fence_fixture(

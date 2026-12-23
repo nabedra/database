@@ -269,12 +269,11 @@ async fn api_reopens_persisted_partitions_and_preserves_query_and_batch_atomicit
         true,
     )
     .unwrap();
-    // The columns are id, label and rank.
     let plan = json!({"version":2,"from":{"table":table_id},"steps":[
-        {"do":"where","all":[["ge",["col",2],["int","1"]]]},
-        {"do":"sort","by":[["desc",["col",2]],["asc",["col",0]]]},
+        {"do":"where","all":[["ge",["col",1],["int","1"]]]},
+        {"do":"sort","by":[["desc",["col",1]],["asc",["col",0]]]},
         {"do":"limit","rows":3},
-        {"do":"select","columns":[["label",["col",1]]]}
+        {"do":"select","columns":[["label",["col",2]]]}
     ]});
     let (status, result) = request(&app, "query.collect", json!({"plan":plan})).await;
     assert_eq!(status, 200);

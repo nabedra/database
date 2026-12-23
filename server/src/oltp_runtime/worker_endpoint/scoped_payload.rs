@@ -1305,7 +1305,7 @@ impl QueueEndpoint {
         let current = self
             .scoped_payload_placement(session, scope, record.payload_header())
             .await?;
-        scoped_store::validate_terminal_repair(&record, &current).map_err(QueueError::protocol)?;
+        scoped_store::validate_terminal_repair(record, &current).map_err(QueueError::protocol)?;
         let (_, _, section_lengths) = record.terminal_claim().map_err(QueueError::protocol)?;
         Ok(ReceivePlan {
             class: TrafficClass::QueueData,

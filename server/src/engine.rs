@@ -159,7 +159,7 @@ impl<B: ObjectStore> Engine<B> {
     }
 
     /// Keeps the files that queries read, in the memory that the partition cache leaves.
-    #[cfg(any(test, feature = "s3"))]
+    #[cfg(feature = "s3")]
     fn install_kept_files(
         &mut self,
         execution: &crate::config::ExecutionConfig,

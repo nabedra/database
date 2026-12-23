@@ -17,6 +17,16 @@ pub async fn initialize<B: ObjectStore + 'static>(engine: &Engine<B>) -> Catalog
 }
 
 #[allow(dead_code)]
+/// The table as it is stored, with the ids of its columns. Clients don't get those.
+pub async fn stored<B: ObjectStore>(
+    engine: &Engine<B>,
+    table: &TableDescriptor,
+) -> TableDescriptor {
+    let head = engine.storage().load_table_head(table.id).await.unwrap();
+    head.snapshot().descriptor.clone()
+}
+
+#[allow(dead_code)]
 pub async fn shards<B: ObjectStore>(
     store: &Storage<B>,
     table: &TableDescriptor,

@@ -127,15 +127,14 @@ async fn aggregate_wire_example_filters_groups_and_orders_over_http() {
     assert_eq!(status, StatusCode::OK, "{inserted}");
     assert_eq!(inserted["data"], 5);
 
-    // The columns of the table are in the order of their names: amount, country, id and status.
     let mut plan = json!({"version": 2, "from": {"table": table_id}, "steps": [
-        {"do": "where", "all": [["gt", ["col", 0], ["float", 0.0]]]},
+        {"do": "where", "all": [["gt", ["col", 3], ["float", 0.0]]]},
         {"do": "select", "columns": [
             ["country", ["col", 1]],
-            ["status", ["col", 3]],
-            ["revenue", ["sum", ["col", 0]]],
+            ["status", ["col", 2]],
+            ["revenue", ["sum", ["col", 3]]],
             ["orders", ["count_rows"]],
-            ["avg_amount", ["avg", ["col", 0]]]
+            ["avg_amount", ["avg", ["col", 3]]]
         ]},
         {"do": "sort", "by": [["desc", ["col", 2]], ["asc", ["col", 0]]]},
         {"do": "limit", "rows": 20}

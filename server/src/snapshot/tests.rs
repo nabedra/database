@@ -177,7 +177,7 @@ fn stable_id_binding_handles_add_drop_and_readd_in_rows_batches_and_streams() {
         (2, file.payload_bytes)
     );
     let batch = batches.next().unwrap().unwrap();
-    assert_eq!(batch.schema().field(0).name(), "a_first");
+    assert_eq!(batch.schema().field(1).name(), "a_first");
     assert_eq!(batch.column(2).null_count(), 2);
 }
 
@@ -324,15 +324,15 @@ fn ordinary_reads_of_a_populated_shard_survive_a_nullable_add() {
             let mut seen = 0;
             let stats =
                 scan_partition_batches(&after, bytes.clone(), &file, projection.clone(), |batch| {
-                    if projection.contains(&0) {
-                        assert_eq!(batch.schema_ref().field(0).name(), "added");
-                        assert_eq!(batch.column(0).null_count(), batch.num_rows());
-                    }
                     if projection.contains(&1) {
                         let index = usize::from(projection.contains(&0));
-                        assert_eq!(batch.schema_ref().field(index).name(), "id");
+                        assert_eq!(batch.schema_ref().field(index).name(), "added");
+                        assert_eq!(batch.column(index).null_count(), batch.num_rows());
+                    }
+                    if projection.contains(&0) {
+                        assert_eq!(batch.schema_ref().field(0).name(), "id");
                         let keys = batch
-                            .column(index)
+                            .column(0)
                             .as_any()
                             .downcast_ref::<arrow_array::Int64Array>()
                             .unwrap();

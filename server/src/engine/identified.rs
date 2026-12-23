@@ -702,14 +702,15 @@ mod tests {
             "table.drop_column",
             json!({"table_id":table_id, "column":"value"}),
         );
-        let old_id = descriptor["column_ids"]["value"].as_u64().unwrap();
+        let old_id = admitted_head.snapshot().descriptor.column_ids["value"];
         execute(&engine, fence, &drop_column, None).await;
         let add_column = request(
             "table.add_column",
             json!({"table_id":table_id, "column": ["value", "text?"]}),
         );
-        let evolved = execute(&engine, fence, &add_column, None).await;
-        assert!(evolved["column_ids"]["value"].as_u64().unwrap() > old_id);
+        execute(&engine, fence, &add_column, None).await;
+        let evolved = storage.load_table_head(table_id).await.unwrap();
+        assert!(evolved.snapshot().descriptor.column_ids["value"] > old_id);
         let new_pin = engine
             .pin_operation(&get_op, fence, nabedra_rt::ids::uuid_v4())
             .await
