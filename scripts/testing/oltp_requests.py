@@ -104,11 +104,12 @@ def main():
         with closing(Http(server.url, server.token, 60)) as client:
             forms = Forms(client, args.rows)
             forms.create()
-            for start in range(0, args.rows, 5_000):
-                name, payload, count = forms.insert([forms.row(key) for key in range(start, min(start + 5_000, args.rows))])
-                assert forms.data(name, payload) == count
+            # On the empty table: building an index of this many rows takes longer than the rest of the round.
             table = argparse.Namespace(id=forms.table)
             create_index(server.url, token, table, 'by_category', 'category', ['label'])
+            for start in range(0, args.rows, 1_000):
+                name, payload, count = forms.insert([forms.row(key) for key in range(start, min(start + 1_000, args.rows))])
+                assert forms.data(name, payload) == count
             name, payload, _ = forms.where('category', 1, [])
             assert 'by_category' in forms.data('query.explain', payload)
             warmup = args.requests // 10
