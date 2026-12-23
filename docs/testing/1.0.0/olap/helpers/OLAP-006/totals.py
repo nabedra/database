@@ -79,6 +79,10 @@ def make(fn, g, rows, window=False):
             # PySpark has no distinct count over a window, so its set of the values is measured.
             if len(x) == 1:
                 return f"CAST(size(collect_set({x[0]}){o}) AS BIGINT)"
+            # array_distinct compares every record with every other, once for every row. Over a whole group
+            # that does not end for some thousand rows, and collect_set, which hashes, gives the same count.
+            if "ORDER BY" not in o:
+                return f"CAST(size(collect_set({whole(x, 'struct')}){o}) AS BIGINT)"
             return f"CAST(size(array_distinct(collect_list({whole(x, 'struct')}){o})) AS BIGINT)"
 
         return Total(fn, I64, parts, orm, duck, spark, bound=rows, flags=("approx",) if error else (), error=error)
