@@ -1,0 +1,13 @@
+id = "olap-040"
+module = "olap"
+kinds = ["R"]
+guarantees = ["OLAP-G11"]
+tiers = ["T2"]
+# Record OLAP-040 of 1.0, "I add a machine with one command". It types what `invite` prints in clean
+# containers, with a local S3 bucket, and waits 15 minutes for a token to expire.
+command = ["bash", "docs/testing/1.0.0/olap/helpers/OLAP-040/run.sh"]
+cwd = "."
+timeout_s = 5400
+needs = ["docker"]
+result_parser = "unittest"
+env = { CARGO_PROFILE_RELEASE_LTO = "off", CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "16" }
