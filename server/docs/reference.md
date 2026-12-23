@@ -104,7 +104,7 @@ The native OLAP server started with `nabedra-db serve` automatically reuses
 validated, decoded partitions across eligible reads of committed snapshots.
 It uses the worker's own S3 client and starts with an empty cache on each
 process start. Reads using request-scoped storage credentials, direct Parquet
-counts, legacy snapshots, streaming and rewrites use their existing paths.
+counts, legacy snapshots and rewrites use their existing paths.
 
 The cache reserves working memory for the life of the process. Its cap is the
 smallest of **16 MiB**, **one eighth of the configured worker memory limit**, and
@@ -113,6 +113,11 @@ read slots**. The cap covers retained buffers and bookkeeping. Every read
 still needs its ordinary task allowance. If the remaining memory cannot
 support the cache, ordinary reads continue without caching. See the
 [standalone warm-read benchmark](../../docs/benchmarks/olap-warm-reads.md).
+
+Queries and their streams read whole files, and the server keeps the last ones as they are in the bucket,
+so asking the same again reads nothing. A look-up by key finds them too. They take up to **64 MiB**, **one
+eighth of the memory limit**, or what the partition cache leaves of that working memory, whichever is least.
+Workers of a cluster don't keep files.
 
 ## Build and start
 

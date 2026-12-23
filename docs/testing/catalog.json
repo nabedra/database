@@ -2228,7 +2228,7 @@
 {"file":"server/src/engine/partition_cache/tests.rs","hash":"18300a8f776f1340","id":"server/src/engine/partition_cache/tests.rs::f03_dropped_receiver_fences_late_fill_and_executor_owns_charge","lang":"rust"},
 {"file":"server/src/engine/partition_cache/tests.rs","hash":"e9ac483920db5bff","id":"server/src/engine/partition_cache/tests.rs::nullable_arrays_survive_an_independent_cache_copy","lang":"rust"},
 {"file":"server/src/engine/partition_cache/tests.rs","hash":"7617823a9a1c8ff9","id":"server/src/engine/partition_cache/tests.rs::u01_exact_identity_and_sparse_key_index","lang":"rust"},
-{"file":"server/src/engine/partition_cache/tests.rs","hash":"a6a5c22cca22fc03","id":"server/src/engine/partition_cache/tests.rs::u01_u02_captured_get_bypasses_object_read_and_isolates_replacement","lang":"rust"},
+{"file":"server/src/engine/partition_cache/tests.rs","hash":"ddd2376db858f0bc","id":"server/src/engine/partition_cache/tests.rs::u01_u02_captured_get_bypasses_object_read_and_isolates_replacement","lang":"rust"},
 {"file":"server/src/engine/partition_cache/tests.rs","hash":"19463cbb03a3f398","id":"server/src/engine/partition_cache/tests.rs::u01_utf8_index_handles_batch_boundaries","lang":"rust"},
 {"file":"server/src/network.rs","hash":"26c86243a3f79259","id":"server/src/network.rs::o01_perf2c_api_listener_keeps_alive_after_success_only","lang":"rust"},
 {"file":"server/src/network.rs","hash":"9b5c0ba2269d41df","id":"server/src/network.rs::o01_perf2c_other_listeners_close_after_each_response","lang":"rust"},
