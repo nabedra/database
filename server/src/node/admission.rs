@@ -1858,7 +1858,6 @@ impl LocalAdmission {
     }
 }
 impl LocalSnapshot {
-    #[allow(dead_code)] // R04c supplies these derived counts to heartbeat samples.
     pub(super) fn occupancy(&self) -> (usize, usize, usize, usize) {
         (
             self.operations.running,
@@ -2505,7 +2504,6 @@ impl LocalAdmission {
 pub(super) struct BarrierPreparation {
     boot: Arc<ReceiverIdentity>,
     observation: OwnershipObservation,
-    binding: crate::cluster::heartbeat::HeartbeatBinding,
     drain: Uuid,
 }
 impl BarrierPreparation {
@@ -2520,22 +2518,9 @@ impl BarrierPreparation {
         if node.state != NodeState::Draining || node.registration != Registration::Verified {
             return Err(Refusal::Ineligible);
         }
-        let session = node.session.as_ref().ok_or(Refusal::Invalid)?;
-        let binding = crate::cluster::heartbeat::HeartbeatBinding {
-            resources: node.resources,
-            cluster_id: root.cluster_id,
-            node_id: node.node_id,
-            incarnation: node.incarnation.ok_or(Refusal::Invalid)?,
-            session_id: session.id,
-            verifier: session.verifier.clone(),
-            operation_slots: node.operation_slots,
-            partition_slots: node.partition_slots,
-            queue_size: node.queue_size,
-        };
         Ok(Self {
             boot,
             observation,
-            binding,
             drain: node.drain.as_ref().ok_or(Refusal::Invalid)?.id,
         })
     }
@@ -2549,7 +2534,6 @@ pub(super) struct BarrierSample {
     observer: super::payload_owner::ControlKey,
     authority: Arc<std::sync::OnceLock<RetainedRequestAuthority>>,
     generation: u64,
-    heartbeat: crate::cluster::heartbeat::HeartbeatSample,
 }
 impl std::fmt::Debug for BarrierSample {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -2557,18 +2541,8 @@ impl std::fmt::Debug for BarrierSample {
     }
 }
 impl BarrierSample {
-    pub(super) fn proof_observer_matches(&self, key: &super::payload_owner::ControlKey) -> bool {
-        self.observer == *key
-    }
-
-    pub(super) fn binding(&self) -> &crate::cluster::heartbeat::HeartbeatBinding {
-        &self.prepared.binding
-    }
     pub(super) fn request_binding(&self) -> &super::auth::RequestBinding {
         &self.authority.get().expect("checked authority").binding
-    }
-    pub(super) fn heartbeat(&self) -> &crate::cluster::heartbeat::HeartbeatSample {
-        &self.heartbeat
     }
 }
 impl ReceiverState {
@@ -2580,29 +2554,17 @@ impl ReceiverState {
         observer: super::payload_owner::ControlKey,
     ) -> Result<BarrierSample, Refusal> {
         let local = self.local().ok_or(Refusal::Invalid)?;
-        let generation = 0;
         let authority = self
             .payload
             .control_authority(&observer)
             .ok_or(Refusal::Stale)?;
-        let snapshot = local.snapshot();
         let mut sample = BarrierSample {
             prepared,
             process,
             init: local.init,
             observer,
             authority,
-            generation,
-            heartbeat: crate::cluster::heartbeat::HeartbeatSample {
-                available_threads: None,
-                available_memory_bytes: None,
-                running_operations: snapshot.operations.running as u64,
-                running_partitions: snapshot.partitions.running as u64,
-                queued_operations: snapshot.operations.queued as u64,
-                queued_partitions: snapshot.partitions.queued as u64,
-                drain_id: snapshot.drain_id(),
-                accepting: false,
-            },
+            generation: 0,
         };
         if !self.barrier_facts_match(&sample) {
             return Err(Refusal::Stale);
@@ -2690,12 +2652,12 @@ impl ReceiverState {
     }
 }
 
-/// A local, one-use result retaining the original authenticated request and cycle.
-/// It supplies no controller or process termination authority.
+/// What this process says about its own drain: the original authenticated request, and whether any
+/// work was left at that moment. The barrier never opens again for this incarnation, so `idle` stays
+/// true once it is.
 pub(super) struct DrainObservation {
-    proof: super::drain_observation::ReapedProof,
+    sample: BarrierSample,
     idle: bool,
-    sequence: u64,
 }
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum DrainRefusal {
@@ -2710,64 +2672,43 @@ impl std::fmt::Debug for DrainObservation {
 impl DrainObservation {
     pub(super) fn finish(
         receiver: &std::sync::Mutex<ReceiverState>,
-        proof: super::drain_observation::ReapedProof,
+        sample: BarrierSample,
     ) -> Result<Self, DrainRefusal> {
-        // Keep proof destruction outside ReceiverState, including every refusal.
-        let checked = {
-            let state = receiver.lock().unwrap();
-            state.check_drain_completion(&proof)
-        };
-        let (idle, sequence) = checked?;
+        let checked = receiver.lock().unwrap().check_drain_completion(&sample);
         Ok(Self {
-            proof,
-            idle,
-            sequence,
+            idle: checked?,
+            sample,
         })
     }
     pub(super) fn request_binding(&self) -> &super::auth::RequestBinding {
-        self.proof.sample().request_binding()
+        self.sample.request_binding()
     }
     pub(super) fn drain_id(&self) -> Uuid {
-        self.proof.sample().prepared.drain
+        self.sample.prepared.drain
     }
     pub(super) fn idle(&self) -> bool {
         self.idle
     }
-    pub(super) fn sequence(&self) -> u64 {
-        self.sequence
-    }
 }
 impl ReceiverState {
-    fn check_drain_completion(
-        &self,
-        proof: &super::drain_observation::ReapedProof,
-    ) -> Result<(bool, u64), DrainRefusal> {
-        let sample = proof.sample();
-        let ack = proof.acknowledgement().ok_or(DrainRefusal::Unavailable)?;
-        if ack.sequence() == 0
-            || ack.binding() != sample.binding()
-            || ack.sample() != sample.heartbeat()
-        {
-            return Err(DrainRefusal::Invalid);
-        }
+    fn check_drain_completion(&self, sample: &BarrierSample) -> Result<bool, DrainRefusal> {
         if !self.barrier_facts_match(sample) {
             return Err(DrainRefusal::Invalid);
         }
         let local = self.local().ok_or(DrainRefusal::Invalid)?;
         let generation = local.evidence.settled().ok_or(DrainRefusal::Unavailable)?;
-        let owners =
-            self.payload
-                .drain_work_for_reaped(sample.process, &sample.observer, local, proof);
+        let owners = self
+            .payload
+            .drain_work_answering(sample.process, &sample.observer, local);
         if owners == super::payload_owner::DrainWork::InvalidOwner {
             return Err(DrainRefusal::Invalid);
         }
         if local.evidence.settled() != Some(generation) {
             return Err(DrainRefusal::Unavailable);
         }
-        Ok((
+        Ok(
             generation == sample.generation
                 && owners == super::payload_owner::DrainWork::ExemptOnly,
-            ack.sequence(),
-        ))
+        )
     }
 }

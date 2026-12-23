@@ -27,7 +27,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, UNIX_EPOCH},
 };
 use uuid::Uuid;
@@ -202,6 +205,8 @@ pub(crate) enum Command {
         context: Option<crate::storage::context::RequestContext>,
     },
     Stats,
+    /// What this worker has to do and what it has free.
+    Occupancy,
     Seal,
     Lookup {
         run_id: Uuid,
@@ -265,6 +270,7 @@ impl Command {
             Self::Snapshot { .. } => "snapshot",
             Self::Bootstrap { .. } => "bootstrap",
             Self::Stats => "stats",
+            Self::Occupancy => "occupancy",
             Self::Seal => "seal",
             Self::FencedJoin { .. } => "fenced_join",
             Self::Unseal { .. } => "unseal",
@@ -373,6 +379,17 @@ fn validate_command_class(command: &Command, expected: &str, class: &str) -> Res
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Occupancy {
+    pub(crate) running_operations: u64,
+    pub(crate) queued_operations: u64,
+    pub(crate) running_partitions: u64,
+    pub(crate) queued_partitions: u64,
+    pub(crate) available_threads: u64,
+    pub(crate) available_memory_bytes: u64,
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Reply {
     Record {
@@ -392,6 +409,9 @@ pub(crate) enum Reply {
         oldest_wait_ms: u64,
         queue_bytes: u64,
         result_bytes: u64,
+    },
+    Occupancy {
+        occupancy: Occupancy,
     },
     Joined {
         token: Uuid,
@@ -502,6 +522,12 @@ pub(super) struct QueueRuntime {
     bootstrap: Arc<tokio::sync::Semaphore>,
     progress: Arc<tokio::sync::Semaphore>,
     outgoing: Mutex<BTreeMap<Uuid, Arc<tokio::sync::Semaphore>>>,
+    /// This worker runs the accepted requests, as far as it knows.
+    owner: AtomicBool,
+    /// When a request arrived last.
+    stirred: Mutex<tokio::time::Instant>,
+    /// The control root counts on this worker, and this worker is in its term.
+    settled: AtomicBool,
 }
 
 enum SealRelease {
@@ -547,6 +573,9 @@ impl QueueRuntime {
             bootstrap: Arc::new(tokio::sync::Semaphore::new(4)),
             progress: Arc::new(tokio::sync::Semaphore::new(8)),
             outgoing: Mutex::new(BTreeMap::new()),
+            owner: AtomicBool::new(false),
+            stirred: Mutex::new(nabedra_rt::time::now()),
+            settled: AtomicBool::new(false),
         }
     }
     #[cfg(test)]
@@ -921,6 +950,8 @@ pub(crate) enum QueueCapture {
     Reader {
         table: Uuid,
         pin: Uuid,
+        /// When the pin ends if nobody extends it, in Unix milliseconds.
+        ends_at: u64,
         index: crate::storage::RangeIndexHead,
     },
     Mutation {
@@ -964,7 +995,10 @@ pub(super) async fn request_reader_pin(
     record: &RequestRecord,
     storage: &Storage<RuntimeStore>,
 ) -> Result<Option<ReaderPin>> {
-    let Some(QueueCapture::Reader { table, pin, index }) = queue_capture(record)? else {
+    let Some(QueueCapture::Reader {
+        table, pin, index, ..
+    }) = queue_capture(record)?
+    else {
         return Ok(None);
     };
     let operation = crate::protocol::parse_request(&record.body)?.operation;
@@ -1116,6 +1150,7 @@ pub(crate) async fn capture_request<B: ObjectStore>(
         return Ok(QueueCapture::Reader {
             table,
             pin,
+            ends_at: active.expires_at().ok_or_else(unavailable)?,
             index: active.snapshot().index.clone(),
         });
     }
@@ -1173,7 +1208,7 @@ pub(crate) async fn release_capture<B: ObjectStore>(
     }
 }
 /// A replay at a later term cannot drain a read begun under the pin's
-/// original fence. Leave that durable pin available to old physical I/O.
+/// original fence. That pin stays for old physical I/O until it ends.
 pub(crate) async fn release_settled_capture<B: ObjectStore>(
     storage: &Storage<B>,
     capture: Option<QueueCapture>,
@@ -2445,6 +2480,9 @@ impl Worker {
                     result_bytes: result_bytes as u64,
                 })
             }
+            Command::Occupancy => Ok(Reply::Occupancy {
+                occupancy: self.occupancy()?,
+            }),
             Command::Seal => {
                 if sender.is_some()
                     || Some(scheduler(root)?.node_id) != self.signer.sender().node_id()
@@ -2717,6 +2755,11 @@ impl Worker {
                     .as_ref()
                     .map(|grant| grant.storage())
                     .unwrap_or_else(|| self.storage.clone());
+                if self.queue.fence()?.scheduler_term != root.scheduler.scheduler_term {
+                    // The cluster changed while this worker had nothing to do.
+                    let _serial = self.queue.lock_changes().await;
+                    self.refresh_queue(root).await?;
+                }
                 let fence = self.queue.fence()?;
                 let ready = data
                     .load_table_namespace()
@@ -3279,7 +3322,6 @@ impl Worker {
                         Some(root.cluster_id),
                         namespace.fence(),
                         &mut cursor,
-                        false,
                     )
                     .await?;
                 }
@@ -3308,6 +3350,118 @@ impl Worker {
         }
     }
 
+    /// Follows the control root for a while. What makes a worker look is a request, whoever sends
+    /// it, so a cluster without requests does not ask the bucket.
+    pub(super) fn stir(&self) {
+        *self.queue.stirred.lock().unwrap() = nabedra_rt::time::now();
+        self.queue.changed.notify_waiters();
+    }
+
+    /// Whether this worker can wait for the next request before it reads the control root again.
+    fn rests(&self, looked: tokio::time::Instant) -> bool {
+        let stirred = *self.queue.stirred.lock().unwrap();
+        self.queue.settled.load(Ordering::Acquire)
+            && nabedra_rt::time::elapsed(stirred) >= STIRRED
+            && nabedra_rt::time::elapsed(looked) < crate::cluster::leading::LOOK_ANYWAY
+            && self.queue.streams.is_idle()
+            && self.queue.seals.lock().unwrap().is_empty()
+            && self.queue.active.lock().unwrap().is_empty()
+            && self.queue.queue.lock().unwrap().as_ref().is_some_and(|q| {
+                q.pending() == 0
+                    && q.records()
+                        .all(|record| record.state.terminal() && q.ready(record.identity()))
+            })
+    }
+
+    /// Whether the root counts on this worker, and its queue is in the term of the root.
+    fn is_settled(&self, root: &Control) -> bool {
+        let own = self.signer.sender().node_id();
+        own.is_some_and(|own| members(root).contains(&own))
+            && scheduler(root).is_ok()
+            && self
+                .queue
+                .fence()
+                .is_ok_and(|fence| fence.scheduler_term == root.scheduler.scheduler_term)
+    }
+
+    /// Waits until this worker is in the term of the root, if the cluster changed while it had
+    /// nothing to do.
+    pub(super) async fn caught_up(&self, root: &Control) {
+        let end = nabedra_rt::time::now() + Duration::from_secs(3);
+        while !self.is_settled(root) && nabedra_rt::time::now() < end {
+            nabedra_rt::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Extends the pins of the reads that this worker accepted and has not finished, those that
+    /// wait included. Without unfinished reads it asks the bucket for nothing.
+    async fn extend_pins(self: Arc<Self>, mut stop: tokio::sync::watch::Receiver<bool>) {
+        use crate::storage::{EXTEND_BELOW_MS, HeldPin, StorageError};
+        use futures_util::StreamExt;
+        let mut ends = BTreeMap::new();
+        loop {
+            tokio::select! {
+                _ = stop.changed() => return,
+                _ = nabedra_rt::time::sleep(Duration::from_secs(5)) => {}
+            }
+            if !self.queue.owner.load(Ordering::Acquire) {
+                ends.clear();
+                continue;
+            }
+            let unfinished: Vec<_> = {
+                let queue = self.queue.queue.lock().unwrap();
+                queue
+                    .iter()
+                    .flat_map(|q| q.records())
+                    .filter(|record| record.accepted && !record.state.terminal())
+                    .filter_map(|record| match queue_capture(record) {
+                        Ok(Some(QueueCapture::Reader {
+                            table,
+                            pin,
+                            ends_at,
+                            ..
+                        })) => Some((
+                            HeldPin {
+                                table,
+                                pin,
+                                end: ends.get(&pin).copied().unwrap_or(ends_at),
+                            },
+                            record.identity(),
+                        )),
+                        _ => None,
+                    })
+                    .collect()
+            };
+            ends = unfinished
+                .iter()
+                .map(|(held, _)| (held.pin, held.end))
+                .collect();
+            let late = now_ms().saturating_add(EXTEND_BELOW_MS);
+            let extended: Vec<_> = futures_util::stream::iter(
+                unfinished
+                    .into_iter()
+                    .filter(|(held, _)| held.end < late)
+                    .map(|(held, id)| {
+                        let worker = &self;
+                        async move {
+                            let record = worker.queue.record(id).ok()?;
+                            let data = worker.queue_data_for_record(&record).await.ok()?;
+                            match data.storage().extend_reader_pin(held.table, held.pin).await {
+                                Ok(end) => Some((held.pin, end)),
+                                // Nothing brings it back. Its query fails at its next read.
+                                Err(StorageError::PinEnded) => Some((held.pin, u64::MAX)),
+                                Err(_) => None,
+                            }
+                        }
+                    }),
+            )
+            .buffer_unordered(16)
+            .collect()
+            .await;
+            ends.extend(extended.into_iter().flatten());
+        }
+    }
+
     pub(super) async fn queue_pump(
         self: Arc<Self>,
         mut stop: tokio::sync::watch::Receiver<bool>,
@@ -3324,9 +3478,11 @@ impl Worker {
             })
         });
         let stream_reaper = super::stream::start_pin_reaper(&self, stop.clone());
+        let pins = nabedra_rt::task::spawn(self.clone().extend_pins(stop.clone()));
         #[cfg(any(test, feature = "olap-join-preview"))]
         let join_reaper = super::stream::join_retry::start(&self, stop.clone());
         let mut tasks = tokio::task::JoinSet::new();
+        let mut looked = nabedra_rt::time::now();
         loop {
             if *stop.borrow() {
                 break;
@@ -3338,13 +3494,22 @@ impl Worker {
                 self.queue.streams.evict_speculation();
             }
             let _ = self.queue.reap_timed_seals();
-            if let Ok(root) = self.root().await
+            if self.rests(looked) {
+                tokio::select! {_=stop.changed()=>{},_=self.queue.changed.notified()=>{},_=nabedra_rt::time::sleep(Duration::from_millis(100))=>{}}
+                continue;
+            }
+            looked = nabedra_rt::time::now();
+            let root = self.root().await;
+            let settled = root.as_ref().is_ok_and(|root| self.is_settled(root));
+            self.queue.settled.store(settled, Ordering::Release);
+            if let Ok(root) = root
                 && self.resolve_fenced_join(&root).await.is_ok()
                 && self.queue.fenced_join().is_none()
                 && self.owns_queue_scheduler(&root)
                 && self.refresh_queue(&root).await.is_ok()
             {
                 self.queue.streams.scheduler_owner(true);
+                self.queue.owner.store(true, Ordering::Release);
                 let records = {
                     let q = self.queue.queue.lock().unwrap();
                     let active = self.queue.active.lock().unwrap();
@@ -3460,11 +3625,13 @@ impl Worker {
                 }
             } else if self.queue.fenced_join().is_none() {
                 self.queue.streams.scheduler_owner(false);
+                self.queue.owner.store(false, Ordering::Release);
             }
             tokio::select! {_=stop.changed()=>{},_=self.queue.changed.notified()=>{},_=tasks.join_next(),if !tasks.is_empty()=>{},_=nabedra_rt::time::sleep(Duration::from_millis(100))=>{}}
         }
         while tasks.join_next().await.is_some() {}
         let _ = stream_reaper.await;
+        let _ = pins.await;
         #[cfg(any(test, feature = "olap-join-preview"))]
         let _ = join_reaper.await;
         if let Some(sweeper) = sweeper {
@@ -3708,6 +3875,7 @@ pub(super) async fn handler(
     request: Request<Body>,
 ) -> Response<Body> {
     let mut submit_started = false;
+    worker.stir();
     let result = async {
         let headers = request.headers().clone();
         let root = worker.root().await?;
@@ -3816,6 +3984,9 @@ pub(super) async fn handler(
             .unwrap()
     })
 }
+
+/// How long a worker follows the control root after a request.
+const STIRRED: Duration = Duration::from_secs(10);
 
 /// A control root with Ready, Verified workers `Uuid::from_u128(10 + i)`,
 /// coordinator 10, cluster 1, revision 1 and scheduler term 1.

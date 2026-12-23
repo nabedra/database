@@ -194,7 +194,14 @@ impl<B: ObjectStore> Engine<B> {
         let pin = self
             .pin_operation(&operation, fence, nabedra_rt::ids::uuid_v4())
             .await?;
-        let result = self.execute_read(operation, pin.as_ref()).await;
+        let result = self
+            .storage()
+            .while_pinned(
+                pin.as_ref().and_then(crate::storage::ReaderPin::held),
+                self.execute_read(operation, pin.as_ref()),
+            )
+            .await
+            .unwrap_or_else(|_| Err(crate::storage::pin_ended()));
         self.release_operation_pin(pin.as_ref()).await?;
         result
     }

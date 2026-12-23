@@ -499,5 +499,4 @@ mod tests {
         assert!(!rows[1].contains_key("text"));
         assert!(guard(Cursor::new(br#"[{"id":null}]"#), &table, 1, 1024).is_err());
     }
-
 }

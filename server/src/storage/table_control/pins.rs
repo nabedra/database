@@ -3,6 +3,8 @@
 use super::*;
 use crate::storage::listing::{data_prefix, validate_limit, validate_version_page};
 
+mod lease;
+pub(crate) use lease::{EXTEND_BELOW_MS, HeldPin, PinLease, READER_PIN_MS};
 mod renewable;
 pub(crate) use renewable::{ProtectionEpoch, StreamProtectionOwner};
 
@@ -19,8 +21,10 @@ pub struct ReaderPin {
     pin_id: Uuid,
     fence: CatalogFence,
     snapshot: TableSnapshot,
+    /// When the pin ends, unless its activity names a later time. A pin that a stream renews has
+    /// its deadline only there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    hard_expires_at: Option<u64>,
+    expires_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     renewable_version: Option<u32>,
 }
@@ -35,8 +39,8 @@ impl ReaderPin {
     pub fn snapshot(&self) -> &TableSnapshot {
         &self.snapshot
     }
-    pub(crate) fn hard_expires_at(&self) -> Option<u64> {
-        self.hard_expires_at
+    pub(crate) fn expires_at(&self) -> Option<u64> {
+        self.expires_at
     }
 
     pub(crate) fn renewable(&self) -> bool {
@@ -44,9 +48,7 @@ impl ReaderPin {
     }
 
     pub(crate) fn past_stream_sweep_cutoff(&self, now: u64) -> bool {
-        self.hard_expires_at
-            .and_then(|expiry| expiry.checked_add(STREAM_SWEEP_GRACE_MS))
-            .is_some_and(|cutoff| now >= cutoff)
+        self.expires_at.is_some_and(|end| past_end(end, now))
     }
 
     fn validate(&self, table: Uuid, pin: Uuid) -> Result<(), StorageError> {
@@ -56,14 +58,20 @@ impl ReaderPin {
         if self.pin_id != pin || self.pin_id.is_nil() || self.snapshot.descriptor.id != table {
             return Err(StorageError::InvalidCatalog);
         }
-        if self.renewable_version.is_some()
-            && (self.renewable_version != Some(1) || self.hard_expires_at.is_some())
+        if self.expires_at.is_some() == self.renewable_version.is_some()
+            || self.renewable_version.is_some_and(|version| version != 1)
         {
             return Err(StorageError::UnsupportedCatalog);
         }
         self.fence.validate()?;
         self.snapshot.validate()
     }
+}
+
+/// Whether no reader can still count on a pin that ended at `end`, whatever its clock says.
+fn past_end(end: u64, now: u64) -> bool {
+    end.checked_add(STREAM_SWEEP_GRACE_MS)
+        .is_some_and(|cutoff| now >= cutoff)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +93,9 @@ struct StreamPinActivity {
     readers: BTreeSet<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     protection: Option<ProtectionEpoch>,
+    /// The end of a query's pin after its extensions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    until: Option<u64>,
 }
 
 impl<B: ObjectStore> Storage<B> {
@@ -234,7 +245,10 @@ impl<B: ObjectStore> Storage<B> {
         expected: CatalogFence,
         pin_id: Uuid,
     ) -> Result<ReaderPin, StorageError> {
-        self.admit_reader_pin(table, expected, pin_id, None, None)
+        let end = crate::node::queue_runtime::now_ms()
+            .checked_add(READER_PIN_MS)
+            .ok_or(StorageError::LimitExceeded)?;
+        self.admit_reader_pin(table, expected, pin_id, Some(end), None)
             .await
     }
 
@@ -243,9 +257,9 @@ impl<B: ObjectStore> Storage<B> {
         table: Uuid,
         expected: CatalogFence,
         pin_id: Uuid,
-        hard_expires_at: u64,
+        expires_at: u64,
     ) -> Result<ReaderPin, StorageError> {
-        self.admit_reader_pin(table, expected, pin_id, Some(hard_expires_at), None)
+        self.admit_reader_pin(table, expected, pin_id, Some(expires_at), None)
             .await
     }
 
@@ -254,7 +268,7 @@ impl<B: ObjectStore> Storage<B> {
         table: Uuid,
         expected: CatalogFence,
         pin_id: Uuid,
-        hard_expires_at: Option<u64>,
+        expires_at: Option<u64>,
         renewable_version: Option<u32>,
     ) -> Result<ReaderPin, StorageError> {
         if pin_id.is_nil() {
@@ -273,9 +287,7 @@ impl<B: ObjectStore> Storage<B> {
             }
             if base.head.pins.contains(&pin_id) {
                 let pin = self.read_pin_record(table, pin_id).await?;
-                if pin.hard_expires_at.is_some() != hard_expires_at.is_some()
-                    || pin.renewable_version != renewable_version
-                {
+                if pin.renewable_version != renewable_version {
                     return Err(StorageError::Conflict);
                 }
                 return Ok(pin);
@@ -294,13 +306,12 @@ impl<B: ObjectStore> Storage<B> {
                 pin_id,
                 fence: expected,
                 snapshot: base.snapshot().clone(),
-                hard_expires_at,
+                expires_at,
                 renewable_version,
             };
             self.write_immutable(&key, bounded(&pin, MAX_CATALOG_BYTES)?, MAX_CATALOG_BYTES)
                 .await?;
-            if hard_expires_at.is_some_and(|expiry| crate::node::queue_runtime::now_ms() >= expiry)
-            {
+            if expires_at.is_some_and(|end| crate::node::queue_runtime::now_ms() >= end) {
                 return Err(StorageError::Conflict);
             }
             let mut head = base.head;
@@ -353,8 +364,7 @@ impl<B: ObjectStore> Storage<B> {
         Ok(record)
     }
 
-    /// Call after all reads/handoffs using the pin have drained. A timeout alone
-    /// is insufficient because a worker may still hold or be using the pin.
+    /// Call after all reads/handoffs using the pin have drained, or past its end.
     pub async fn release_reader_pin(&self, table: Uuid, pin_id: Uuid) -> Result<(), StorageError> {
         if table.is_nil() || pin_id.is_nil() {
             return Err(StorageError::InvalidPath);
@@ -417,9 +427,9 @@ impl<B: ObjectStore> Storage<B> {
         }
     }
 
-    /// Reclaim an expired stream even when the owner exited before replicating
-    /// its handle. The head's release marker prevents renewed admission on live
-    /// tables, and terminal activity rejects delayed read registrations.
+    /// Reclaim a pin past its end, also when its owner is gone. Only the time counts: an owner that
+    /// looks dead may be frozen in the middle of a read. The head's release marker prevents renewed
+    /// admission on live tables, and terminal activity rejects delayed extensions and registrations.
     pub(super) async fn expire_stream_pin_at(
         &self,
         table: Uuid,
@@ -435,14 +445,18 @@ impl<B: ObjectStore> Storage<B> {
         if !pin.past_stream_sweep_cutoff(now) {
             return Ok(false);
         }
-        self.update_stream_pin(&ObjectKey::stream_pin_activity(table, pin_id), |state| {
-            if state.terminal {
-                return Ok(false);
-            }
-            state.terminal = true;
-            Ok(true)
-        })
-        .await?;
+        let state = self
+            .update_stream_pin(&ObjectKey::stream_pin_activity(table, pin_id), |state| {
+                if state.terminal || state.until.is_some_and(|until| !past_end(until, now)) {
+                    return Ok(false);
+                }
+                state.terminal = true;
+                Ok(true)
+            })
+            .await?;
+        if !state.terminal {
+            return Ok(false);
+        }
         self.release_reader_pin(table, pin_id).await?;
         Ok(true)
     }

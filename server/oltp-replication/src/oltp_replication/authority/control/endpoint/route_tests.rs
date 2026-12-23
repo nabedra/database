@@ -1,5 +1,5 @@
-use nabedra_resources::config::WorkerResources;
 use super::*;
+use nabedra_resources::config::WorkerResources;
 
 use crate::{
     oltp::pool::{OltpPool, SharedResourceConfig},
@@ -92,9 +92,10 @@ impl Endpoint for ObservedControl {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn o14_c07_m02_replica_routes_require_fresh_control_record_after_replacement() {
     nabedra_rt::time::timeout(Duration::from_secs(20), async {
-        let directory = Directory(
-            std::env::temp_dir().join(format!("nabedra-control-routes-{}", nabedra_rt::ids::uuid_v4())),
-        );
+        let directory = Directory(std::env::temp_dir().join(format!(
+            "nabedra-control-routes-{}",
+            nabedra_rt::ids::uuid_v4()
+        )));
         let limits = WorkerResources::default();
         let LocalWorker {
             manager,
@@ -155,7 +156,11 @@ async fn o14_c07_m02_replica_routes_require_fresh_control_record_after_replaceme
             },
         );
         let ControlReply::Initialized { ready } = control
-            .initialize_local(&operator, nabedra_rt::ids::uuid_v4(), nabedra_rt::ids::uuid_v4())
+            .initialize_local(
+                &operator,
+                nabedra_rt::ids::uuid_v4(),
+                nabedra_rt::ids::uuid_v4(),
+            )
             .await
             .unwrap()
             .reply
@@ -165,7 +170,13 @@ async fn o14_c07_m02_replica_routes_require_fresh_control_record_after_replaceme
         let authority = ready.view.authority();
         assert!(matches!(
             control
-                .enroll_local(&operator, nabedra_rt::ids::uuid_v4(), None, enrollment.clone(), None)
+                .enroll_local(
+                    &operator,
+                    nabedra_rt::ids::uuid_v4(),
+                    None,
+                    enrollment.clone(),
+                    None
+                )
                 .await
                 .unwrap()
                 .reply,
@@ -242,7 +253,12 @@ async fn o14_c07_m02_replica_routes_require_fresh_control_record_after_replaceme
         let initial = nabedra_rt::ids::uuid_v4();
         assert!(matches!(
             control
-                .begin_group_local(&operator, nabedra_rt::ids::uuid_v4(), initial, group.clone())
+                .begin_group_local(
+                    &operator,
+                    nabedra_rt::ids::uuid_v4(),
+                    initial,
+                    group.clone()
+                )
                 .await
                 .unwrap()
                 .reply,

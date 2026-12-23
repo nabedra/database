@@ -641,7 +641,7 @@ async fn capture<D: Driver>(
             _ => wire::unavailable(),
         })?;
     let pin_id = pin.pin_id();
-    let expires_at = pin.hard_expires_at().ok_or_else(wire::unavailable)?;
+    let expires_at = pin.expires_at().ok_or_else(wire::unavailable)?;
     let scan = match PinnedScan::from_reader_pin(pin, query) {
         Ok(scan) => scan,
         Err(error) => {
@@ -1124,7 +1124,7 @@ fn awaiting_stream_sweep_cutoff(entry: &Entry, now: u64) -> bool {
         .as_ref()
         .and_then(|scan| scan.durable_pin())
         .is_some_and(|pin| {
-            pin.hard_expires_at().is_some_and(|expiry| now >= expiry)
+            pin.expires_at().is_some_and(|expiry| now >= expiry)
                 && !pin.past_stream_sweep_cutoff(now)
         })
 }

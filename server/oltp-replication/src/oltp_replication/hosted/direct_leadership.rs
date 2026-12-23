@@ -75,11 +75,13 @@ async fn follow(
                 clock.lead(current.current_term);
                 #[cfg(feature = "sim")]
                 if !leading {
-                    nabedra_oltp_types::sim_probe::emit(|| nabedra_oltp_types::sim_probe::Probe::LeaderSeen {
-                        group: clock.group(),
-                        replica: node,
-                        term: current.current_term,
-                        leader: node,
+                    nabedra_oltp_types::sim_probe::emit(|| {
+                        nabedra_oltp_types::sim_probe::Probe::LeaderSeen {
+                            group: clock.group(),
+                            replica: node,
+                            term: current.current_term,
+                            leader: node,
+                        }
                     });
                 }
             } else if leading {

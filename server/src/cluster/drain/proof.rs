@@ -1,14 +1,17 @@
-//! Closed drain composition. All encoding/hashing is outside short guard locks.
+//! From the answer of a member that drains to the permission to stop it. All encoding and hashing is
+//! outside short guard locks.
+//!
+//! What proves that the member has finished is its own signed answer: this incarnation has closed its
+//! admission for this drain and nothing is left. The admission of an incarnation never opens again,
+//! so the answer cannot become false, and its age does not matter. Every step still needs the
+//! control root that the answer was given for and a live lease.
 use super::*;
 use crate::cluster::{
     controller::{OwnershipGuard, OwnershipSample},
-    heartbeat::{DrainHeartbeat, Observations},
     member::{Action, IntentState, Ownership, Registration},
     store::OwnershipOutcome,
 };
 use crate::node::auth::{self, PendingReplyChecks, ReplyHandoff, RequestContext, Role, Route};
-use nabedra_rt::time;
-use std::time::Duration;
 
 // Each entry point is pending C06c/runtime integration, not a public facade.
 #[allow(dead_code)]
@@ -23,8 +26,6 @@ pub(crate) struct DrainRound {
 #[allow(dead_code)]
 pub(crate) struct PositiveDrain {
     round: DrainRound,
-    heartbeat: DrainHeartbeat,
-    ack: u64,
     reply: auth::ReplyContextBinding,
 }
 #[allow(dead_code)]
@@ -115,64 +116,28 @@ pub(crate) fn check_drain_reply(
     owner: Owner,
     bound: DrainRoundReply,
     live_api: &auth::Sender,
-    heartbeat: DrainHeartbeat,
-    observations: &mut Observations,
     guard: &mut OwnershipGuard,
     sample: OwnershipSample,
 ) -> Result<DrainCheck, StorageError> {
     let DrainRoundReply { round, reply } = bound;
-    let checked = (|| {
-        round.check(root, owner, guard, sample)?;
-        let drain = round.node.drain.as_ref().ok_or(StorageError::Conflict)?;
-        let matching = reply.context().auth().sender() == live_api
-            && reply.observation() == &OwnershipObservation::new(root)?
-            && reply.status() == 200
-            && reply.error().is_none()
-            && !reply.is_unattributed_rejection()
-            && matches!(reply.pending(), PendingReplyChecks::Drain {drain_id} if *drain_id == drain.id)
-            && heartbeat.observation() == reply.observation()
-            && heartbeat.controller_boot() == owner.process_id
-            && heartbeat.member() == &round.node
-            && heartbeat.binding().cluster_id == root.cluster_id
-            && heartbeat.sampled_at() >= round.started.monotonic();
-        if !matching || !observations.matches_drain(&heartbeat, sample.monotonic())? {
-            return Ok(None);
-        }
-        let Some(r) = reply.drain() else {
-            return Ok(None);
-        };
-        let h = heartbeat.heartbeat();
-        if !r.barrier()
-            || !r.idle()
-            || r.drain_id() != drain.id
-            || r.heartbeat_sequence() == 0
-            || h.sequence < r.heartbeat_sequence()
-            || h.drain_id != Some(drain.id)
-            || h.accepting
-            || h.running_operations != 0
-            || h.running_partitions != 0
-            || h.queued_operations != 0
-            || h.queued_partitions != 0
-        {
-            return Ok(None);
-        }
-        Ok(Some(r.heartbeat_sequence()))
-    })();
-    let ack = match checked {
-        Ok(Some(ack)) => ack,
-        refused => {
-            // A superseded round can still contradict a continued local proof.
-            // Invalidate before returning any refusal, including early errors.
-            observations.read_failed(heartbeat.binding(), sample.monotonic())?;
-            return refused.map(|_| DrainCheck::Pending);
-        }
-    };
+    round.check(root, owner, guard, sample)?;
+    let drain = round.node.drain.as_ref().ok_or(StorageError::Conflict)?;
+    let finished = reply.context().auth().sender() == live_api
+        && reply.observation() == &OwnershipObservation::new(root)?
+        && reply.status() == 200
+        && reply.error().is_none()
+        && !reply.is_unattributed_rejection()
+        && matches!(reply.pending(), PendingReplyChecks::Drain { drain_id } if *drain_id == drain.id)
+        && reply
+            .drain()
+            .is_some_and(|r| r.barrier() && r.idle() && r.drain_id() == drain.id);
+    if !finished {
+        return Ok(DrainCheck::Pending);
+    }
     // Handoff owns original auth/content associations through this consumption.
     let (binding, _bytes, _body, _observation, _pending) = reply.into_parts();
     Ok(DrainCheck::Positive(PositiveDrain {
         round,
-        heartbeat,
-        ack,
         reply: binding,
     }))
 }
@@ -234,18 +199,16 @@ pub(crate) struct PendingStopClaim {
     expected: Control,
 }
 
-#[allow(dead_code)] // Runtime consumes fresh observations before proposing metadata.
+#[allow(dead_code)] // Runtime confirms before proposing metadata.
 pub(crate) fn confirm_idle(
     root: &Control,
     owner: Owner,
     proof: PositiveDrain,
     proposal: Uuid,
-    observations: &mut Observations,
     guard: &mut OwnershipGuard,
     sample: OwnershipSample,
 ) -> Result<IdlePlan, StorageError> {
     proof.round.check(root, owner, guard, sample)?;
-    require(observations.matches_drain(&proof.heartbeat, sample.monotonic())?)?;
     let (observation, index) = base(root, owner, proof.round.node.node_id)?;
     require(root.nodes[index] == proof.round.node)?;
     let drain = root.nodes[index]
@@ -253,7 +216,7 @@ pub(crate) fn confirm_idle(
         .as_ref()
         .ok_or(StorageError::Conflict)?;
     // Exact convergence precedes revision and proposal checks, including MAX.
-    if drain.confirmed_idle && drain.ack_seq == Some(proof.ack) {
+    if drain.confirmed_idle {
         return Ok(IdlePlan::Existing(ConfirmedDrain::new(
             proof,
             root.clone(),
@@ -265,7 +228,6 @@ pub(crate) fn confirm_idle(
         .drain
         .as_mut()
         .ok_or(StorageError::Conflict)?;
-    d.ack_seq = Some(proof.ack);
     d.confirmed_idle = true;
     let DrainPlan::Change(candidate) = change(root, owner, observation, proposal, result)? else {
         return Err(StorageError::Conflict);
@@ -292,12 +254,6 @@ impl ConfirmedDrain {
         self.proof.round.generation
     }
     fn new(proof: PositiveDrain, root: Control, stop: Option<Uuid>) -> Result<Self, StorageError> {
-        let deadline = proof
-            .heartbeat
-            .sampled_at()
-            .checked_add(Duration::from_millis(root.timing.expiry_ms))
-            .ok_or(StorageError::LimitExceeded)?;
-        require(time::now() < deadline)?;
         let observation = OwnershipObservation::new(&root)?;
         Ok(Self {
             proof,
@@ -320,29 +276,18 @@ impl ConfirmedDrain {
         let (_, i) = base(root, owner, self.proof.round.node.node_id)?;
         let mut expected = self.proof.round.node.clone();
         let d = expected.drain.as_mut().ok_or(StorageError::Conflict)?;
-        d.ack_seq = Some(self.proof.ack);
         d.confirmed_idle = true;
-        require(root.nodes[i] == expected)?;
-        let end = self
-            .proof
-            .heartbeat
-            .sampled_at()
-            .checked_add(Duration::from_millis(root.timing.expiry_ms))
-            .ok_or(StorageError::LimitExceeded)?;
-        require(time::now() < end)
+        require(root.nodes[i] == expected)
     }
-    /// Call at every local use boundary. Failure consumes the proof so a later
-    /// zero cannot restore it. Observations retains its own failure high-water.
+    /// Call at every local use boundary. Failure consumes the proof.
     pub(crate) fn check_live(
         self,
         root: &Control,
         owner: Owner,
-        observations: &mut Observations,
         guard: &mut OwnershipGuard,
         sample: OwnershipSample,
     ) -> Result<Self, StorageError> {
         self.check_for_stop(root, owner, guard.authorization_generation())?;
-        require(observations.matches_drain(&self.proof.heartbeat, sample.monotonic())?)?;
         require(
             guard.authorize(self.proof.round.generation, &self.observation, Ok(sample))? == owner,
         )?;

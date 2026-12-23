@@ -391,18 +391,23 @@ where
             }
         };
         Ok::<_, JoinError>(encoded)
-    }
-    .await;
-
-    let execute = match (execute, scratch) {
-        (Err(JoinError::NeedsSpill), Some(scratch)) => {
-            spill::collect(store, pool, &pins, request, limit, scratch, || {
-                authorize(owner)
-            })
-            .await
-        }
-        (result, _) => result,
     };
+    let execute = async {
+        match (execute.await, scratch) {
+            (Err(JoinError::NeedsSpill), Some(scratch)) => {
+                spill::collect(store, pool, &pins, request, limit, scratch, || {
+                    authorize(owner)
+                })
+                .await
+            }
+            (result, _) => result,
+        }
+    };
+    let held = [pins.left().held(), pins.right().held()];
+    let execute = store
+        .while_pinned(held.into_iter().flatten(), execute)
+        .await
+        .unwrap_or_else(|_| Err(JoinError::Operation(crate::storage::pin_ended())));
     // Storage and blocking decoder work have completed. Both releases settle
     // before any result is made visible, even when execution failed.
     store

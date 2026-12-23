@@ -12,6 +12,18 @@ pub enum StorageError {
     LimitExceeded,
     InvalidCatalog,
     UnsupportedCatalog,
+    /// The query read for longer than its pin was extended.
+    PinEnded,
+}
+const PIN_ENDED: &str =
+    "the query stopped because the files that it reads are no longer protected; run it again";
+/// For the caller of a query that could not extend its pin.
+pub(crate) fn pin_ended() -> crate::protocol::ProtocolError {
+    crate::protocol::ProtocolError::new(
+        crate::protocol::ErrorCode::StorageUnavailable,
+        PIN_ENDED,
+        crate::protocol::Outcome::NotApplied,
+    )
 }
 impl std::fmt::Display for StorageError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -25,6 +37,7 @@ impl std::fmt::Display for StorageError {
             Self::LimitExceeded => "Storage object exceeds byte limit",
             Self::InvalidCatalog => "Invalid catalog",
             Self::UnsupportedCatalog => "Unsupported catalog version",
+            Self::PinEnded => PIN_ENDED,
         })
     }
 }
@@ -135,5 +148,4 @@ mod retry_tests {
         // Denials, absence and other definite answers are not retried.
         assert_eq!(burst(100, false).await, (Err(()), 1));
     }
-
 }

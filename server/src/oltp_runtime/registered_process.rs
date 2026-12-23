@@ -43,9 +43,10 @@ pub async fn run(path: PathBuf) -> Result<(), &'static str> {
     if config.version != 1 {
         return Err("registered worker version unsupported");
     }
-    if config.automatic_split.is_some_and(|policy| {
-        config.node.mount.is_none() || policy.validate().is_err()
-    }) {
+    if config
+        .automatic_split
+        .is_some_and(|policy| config.node.mount.is_none() || policy.validate().is_err())
+    {
         return Err("automatic shard splitting requires a mounted pool and a valid policy");
     }
     let native = native_resources(&config).map_err(report_startup_error)?;
@@ -74,8 +75,10 @@ pub async fn run(path: PathBuf) -> Result<(), &'static str> {
     )
     .await
     .map_err(report_startup_error)?;
-    let automatic_split = config.automatic_split
-        .map(|policy| runtime.spawn_automatic_split(policy)).transpose()
+    let automatic_split = config
+        .automatic_split
+        .map(|policy| runtime.spawn_automatic_split(policy))
+        .transpose()
         .map_err(|_| "automatic shard split startup failed")?;
     #[cfg(test)]
     if let Some(directory) = std::env::var_os("NABEDRA_OLTP_TEST_ARCHIVE_SPLIT_INDEX") {
@@ -123,7 +126,9 @@ pub async fn run(path: PathBuf) -> Result<(), &'static str> {
     .await;
     runtime.stop_accepting();
     if let Some(actor) = automatic_split {
-        actor.await.map_err(|_| "automatic shard split actor failed")?;
+        actor
+            .await
+            .map_err(|_| "automatic shard split actor failed")?;
     }
     let drained = runtime.drain().await.map_err(|_| "worker drain failed");
     result.and(drained)

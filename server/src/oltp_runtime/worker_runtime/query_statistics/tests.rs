@@ -18,7 +18,8 @@ async fn request(
     operation: &str,
     payload: Value,
 ) -> (StatusCode, Value) {
-    let body = json!({"request_id":nabedra_rt::ids::uuid_v4(), "operation":operation, "payload":payload});
+    let body =
+        json!({"request_id":nabedra_rt::ids::uuid_v4(), "operation":operation, "payload":payload});
     let reply = app
         .clone()
         .oneshot(

@@ -118,13 +118,21 @@ async fn lease(
 
     // Step 3.
     for &voter in &voters {
-        for (from, to) in [(leader, voter), (voter, leader), (reads_at, voter), (voter, reads_at)] {
+        for (from, to) in [
+            (leader, voter),
+            (voter, leader),
+            (reads_at, voter),
+            (voter, reads_at),
+        ] {
             world.black_hole(Some(from), Some(to));
         }
     }
     // The writing gateway finds the old leader gone at once, as after a reset from its host,
     // so its write goes to a voter as soon as one leads; a held link would cost it seconds.
-    let refused = [(Some(writes_at), Some(leader)), (Some(leader), Some(writes_at))];
+    let refused = [
+        (Some(writes_at), Some(leader)),
+        (Some(leader), Some(writes_at)),
+    ];
     driver.cluster.net().set_dial_profile(move |from, to| {
         if refused.contains(&(from, to)) {
             Dial::Refuse
@@ -192,7 +200,11 @@ async fn lease(
             nabedra_rt::task::spawn(async move {
                 let mut reader = driver.actor(index as usize + 2);
                 let get = driver
-                    .request("table.get", KEY, json!({"table_id": driver.table, "key": KEY}))
+                    .request(
+                        "table.get",
+                        KEY,
+                        json!({"table_id": driver.table, "key": KEY}),
+                    )
                     .await;
                 caller.call(&mut reader, reads_at, &get).await
             }),
@@ -208,7 +220,12 @@ async fn lease(
         );
     }
     for &voter in &voters {
-        for (from, to) in [(leader, voter), (voter, leader), (reads_at, voter), (voter, reads_at)] {
+        for (from, to) in [
+            (leader, voter),
+            (voter, leader),
+            (reads_at, voter),
+            (voter, reads_at),
+        ] {
             world.heal(Some(from), Some(to));
         }
     }
@@ -235,7 +252,9 @@ fn judge(name: &str, leader_ppm: i64, voter_ppm: i64, window: Duration, stale: b
     let first = var("NABEDRA_SEED", 1);
     let mut wrong = Vec::new();
     for seed in first..first + var("NABEDRA_SEEDS", 1) {
-        let run = run_schedule(seed, move |driver| lease(driver, leader_ppm, voter_ppm, window));
+        let run = run_schedule(seed, move |driver| {
+            lease(driver, leader_ppm, voter_ppm, window)
+        });
         let kinds = shrink::kinds(&run.violations);
         // `NABEDRA_SIM_TRACE=full` keeps every frame and fault of the run, for a diagnosis.
         if let (Some(trace), Some(dir)) = (&run.full_trace, env::var_os("NABEDRA_SIM_ARTIFACTS")) {
@@ -268,7 +287,10 @@ fn judge(name: &str, leader_ppm: i64, voter_ppm: i64, window: Duration, stale: b
             wrong.push((seed, kinds));
         }
     }
-    assert!(wrong.is_empty(), "{name}: seeds with another verdict: {wrong:?}");
+    assert!(
+        wrong.is_empty(),
+        "{name}: seeds with another verdict: {wrong:?}"
+    );
 }
 
 #[test]

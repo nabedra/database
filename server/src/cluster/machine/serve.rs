@@ -13,6 +13,7 @@ use super::{
 };
 use crate::{
     cluster::{
+        leading::LOOK_ANYWAY,
         member::{NodeState, Registration},
         runtime::run_machine_api,
         state::Control,
@@ -41,8 +42,11 @@ use uuid::Uuid;
 pub(super) const TAKEN_OUT: &str = "This machine was taken out of the database, so the others \
      refuse it. To add it again, move its three files away and use the lines that nabedra database \
      invite prints on a machine of the database.";
-/// How often a machine looks whether the cluster still counts on its worker.
-const LOOK: Duration = Duration::from_secs(5);
+/// How long a machine waits before it looks whether the cluster still counts on its worker, after
+/// the others said something new about each other or about it.
+const LOOK: Duration = Duration::from_secs(1);
+/// A machine that did not run for this long looks as well.
+const FROZEN: Duration = Duration::from_secs(5);
 const AGAIN: Duration = Duration::from_secs(1);
 
 /// What the API and the worker of a machine use of it, in place of listeners, certificates and
@@ -273,6 +277,19 @@ enum End {
     /// The API and the worker have stopped as asked.
     Finished,
     Again(&'static str),
+}
+
+/// Returns after this process did not run for a while.
+async fn frozen() {
+    let step = Duration::from_secs(1);
+    loop {
+        let (began, wall) = (time::now(), time::wall_now());
+        time::sleep(step).await;
+        let slept = time::wall_now().duration_since(wall).unwrap_or_default();
+        if slept.max(time::elapsed(began)) >= FROZEN {
+            return;
+        }
+    }
 }
 
 impl Running {
@@ -608,19 +625,28 @@ impl Running {
     /// this machine was frozen.
     async fn lost(&self) -> &'static str {
         let me = self.host.directory.identity.id;
+        let mut news = self.host.directory.news();
         loop {
-            time::sleep(LOOK).await;
-            let running = *self.running();
-            let (Some(running), Ok(Some(root))) = (running, self.control().await) else {
-                continue;
-            };
-            let lost = root.nodes.iter().any(|node| {
-                node.node_id == me
-                    && node.incarnation == Some(running)
-                    && matches!(node.state, NodeState::Lost | NodeState::Stopped)
-            });
-            if lost {
-                return "the others had not heard from it for too long";
+            tokio::select! {
+                _ = news.changed() => {}
+                () = frozen() => {}
+                () = time::sleep(LOOK_ANYWAY) => {}
+            }
+            // Whoever writes it down needs a moment more than the news.
+            for _ in 0..3 {
+                time::sleep(LOOK).await;
+                let running = *self.running();
+                let (Some(running), Ok(Some(root))) = (running, self.control().await) else {
+                    continue;
+                };
+                let lost = root.nodes.iter().any(|node| {
+                    node.node_id == me
+                        && node.incarnation == Some(running)
+                        && matches!(node.state, NodeState::Lost | NodeState::Stopped)
+                });
+                if lost {
+                    return "the others had not heard from it for too long";
+                }
             }
         }
     }

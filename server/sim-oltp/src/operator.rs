@@ -441,5 +441,4 @@ mod tests {
         state.answered(3, 0, Round::Published(json!({"state": "published"})));
         assert_eq!(state.published.as_ref().map(|(at, ..)| *at), Some(3));
     }
-
 }

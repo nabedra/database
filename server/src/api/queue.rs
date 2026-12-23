@@ -22,6 +22,7 @@ pub(crate) struct LocalQueue {
     submissions: AsyncMutex<()>,
     proposed: CatalogFence,
     maintenance_stop: tokio::sync::watch::Sender<bool>,
+    clean_up: Arc<crate::cluster::olap::CleanUp>,
     changed: Notify,
     member: Uuid,
     fence: Mutex<Option<CatalogFence>>,
@@ -65,6 +66,7 @@ impl LocalQueue {
                 scheduler_term: 1,
             },
             maintenance_stop: tokio::sync::watch::channel(false).0,
+            clean_up: Arc::default(),
             changed: Notify::new(),
             member: nabedra_rt::ids::uuid_v4(),
             fence: Mutex::new(None),
@@ -102,15 +104,23 @@ impl LocalQueue {
             .map_err(|e| e.protocol())?;
         *self.state.lock().unwrap() = Some(queue);
         *self.fence.lock().unwrap() = Some(fence);
+        #[cfg(any(test, feature = "olap-join-preview"))]
         let cold_start = self.cold_start;
-        for mut cursor in crate::cluster::olap::MaintenanceCursor::lanes() {
+        // What a process that stopped left behind.
+        self.clean_up.owe();
+        let lanes = crate::cluster::olap::MaintenanceCursor::lanes();
+        for (lane, mut cursor) in lanes.into_iter().enumerate() {
             let engine = engine.clone();
+            let clean_up = self.clean_up.clone();
             let mut stop = self.maintenance_stop.subscribe();
             nabedra_rt::task::spawn(async move {
                 loop {
                     tokio::select! {
                         _ = stop.changed() => break,
                         _ = nabedra_rt::time::sleep(Duration::from_secs(2)) => {}
+                    }
+                    if !clean_up.is_owed() {
+                        continue;
                     }
                     let result = tokio::select! {
                         _ = stop.changed() => break,
@@ -119,11 +129,11 @@ impl LocalQueue {
                             None,
                             fence,
                             &mut cursor,
-                            cold_start,
                         ) => result,
                     };
                     match result {
-                        Ok(()) => {}
+                        Ok(None) => {}
+                        Ok(Some(began)) => clean_up.passed(lane, began),
                         Err(StorageError::Conflict) => break,
                         Err(error) => {
                             eprintln!("nabedra-db: OLAP maintenance will retry ({error})")
@@ -266,9 +276,13 @@ impl LocalQueue {
         let task = admitted.spawn(move || async move {
             let _actor = actor;
             let bytes = start_rx.await.map_err(|_| unavailable())?;
-            owner
+            let done = owner
                 .execute_record(engine, bytes, fence, id, mutation, capture)
-                .await
+                .await;
+            if mutation {
+                owner.clean_up.owe();
+            }
+            done
         });
         if let Err(error) = task {
             let _ = self
@@ -308,67 +322,90 @@ impl LocalQueue {
         mutation: bool,
         capture: Option<QueueCapture>,
     ) -> Result<(), ProtocolError> {
-        let _read_slot = if mutation {
-            None
-        } else {
-            Some(self.read_slots.acquire().await.map_err(|_| unavailable())?)
+        let held = match &capture {
+            Some(QueueCapture::Reader {
+                table,
+                pin,
+                ends_at,
+                ..
+            }) => Some(crate::storage::HeldPin {
+                table: *table,
+                pin: *pin,
+                end: *ends_at,
+            }),
+            _ => None,
         };
-        let _execution = engine
-            .worker_pool()
-            .scheduler()
-            .reserve_coordinator_memory(
-                engine.worker_pool().request_id(),
-                0,
-                STANDALONE_EXECUTION_WORKING_BYTES,
-                self.execution_headroom,
-            )
-            .await?;
-        let result = async {
-            let pinned = if let Some(QueueCapture::Reader { table, pin, .. }) = &capture {
-                Some(
-                    engine
-                        .storage()
-                        .load_reader_pin(*table, *pin)
-                        .await
-                        .map_err(|_| unavailable())?,
-                )
-            } else {
+        let execute = async {
+            let _read_slot = if mutation {
                 None
-            };
-            {
-                let mut state = self.state.lock().unwrap();
-                let q = state.as_mut().ok_or_else(unavailable)?;
-                let record = q.start(id, None).map_err(|error| error.protocol())?;
-                q.acknowledge_version(id, record.version, self.member)
-                    .map_err(|error| error.protocol())?;
-            }
-            let encoded = if mutation {
-                let schema = match &capture {
-                    Some(QueueCapture::Mutation { schema }) => Some(schema),
-                    _ => None,
-                };
-                self.settle_mutation(&engine, bytes, fence, id, schema)
-                    .await?
             } else {
-                retry_read(|| engine.execute_table_request(&bytes, fence, pinned.as_ref())).await?
+                Some(self.read_slots.acquire().await.map_err(|_| unavailable())?)
             };
-            if !mutation {
-                let current = engine
-                    .storage()
-                    .load_table_namespace()
-                    .await
-                    .map_err(|_| unavailable())?;
-                if current.is_frozen() || current.fence() != fence {
-                    return Err(ProtocolError::new(
-                        ErrorCode::OutcomeUnknown,
-                        "request run was fenced before result settlement",
-                        Outcome::Unknown,
-                    ));
+            let _execution = engine
+                .worker_pool()
+                .scheduler()
+                .reserve_coordinator_memory(
+                    engine.worker_pool().request_id(),
+                    0,
+                    STANDALONE_EXECUTION_WORKING_BYTES,
+                    self.execution_headroom,
+                )
+                .await?;
+            Ok::<_, ProtocolError>(
+                async {
+                    let pinned = if let Some(QueueCapture::Reader { table, pin, .. }) = &capture {
+                        Some(
+                            engine
+                                .storage()
+                                .load_reader_pin(*table, *pin)
+                                .await
+                                .map_err(|_| unavailable())?,
+                        )
+                    } else {
+                        None
+                    };
+                    {
+                        let mut state = self.state.lock().unwrap();
+                        let q = state.as_mut().ok_or_else(unavailable)?;
+                        let record = q.start(id, None).map_err(|error| error.protocol())?;
+                        q.acknowledge_version(id, record.version, self.member)
+                            .map_err(|error| error.protocol())?;
+                    }
+                    let encoded = if mutation {
+                        let schema = match &capture {
+                            Some(QueueCapture::Mutation { schema }) => Some(schema),
+                            _ => None,
+                        };
+                        self.settle_mutation(&engine, bytes, fence, id, schema)
+                            .await?
+                    } else {
+                        retry_read(|| engine.execute_table_request(&bytes, fence, pinned.as_ref()))
+                            .await?
+                    };
+                    if !mutation {
+                        let current = engine
+                            .storage()
+                            .load_table_namespace()
+                            .await
+                            .map_err(|_| unavailable())?;
+                        if current.is_frozen() || current.fence() != fence {
+                            return Err(ProtocolError::new(
+                                ErrorCode::OutcomeUnknown,
+                                "request run was fenced before result settlement",
+                                Outcome::Unknown,
+                            ));
+                        }
+                    }
+                    Ok(encoded)
                 }
-            }
-            Ok(encoded)
-        }
-        .await;
+                .await,
+            )
+        };
+        // A read that waits for its slot counts on its pin as well.
+        let result = match engine.storage().while_pinned(held, execute).await {
+            Ok(result) => result?,
+            Err(_) => Err(crate::storage::pin_ended()),
+        };
         let encoded = match result {
             Ok(encoded) => encoded,
             // An unknown mutation outcome is never settled as terminal

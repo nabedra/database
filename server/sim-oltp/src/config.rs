@@ -194,5 +194,4 @@ mod tests {
             assert!(timer_earliness(node, false) > Duration::ZERO, "node {node}");
         }
     }
-
 }

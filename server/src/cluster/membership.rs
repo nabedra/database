@@ -11,7 +11,6 @@ use crate::{
     storage::{CatalogFence, StorageError},
 };
 use std::fmt;
-use tokio::time::Instant;
 use uuid::Uuid;
 
 fn control_error(e: ControlError) -> StorageError {
@@ -229,36 +228,6 @@ pub(crate) struct ReadinessInput {
     pub(crate) verified_challenge: Uuid,
     pub(crate) initialized: bool,
 }
-/// Caller assertions produced and finally rechecked by C03d/runtime.
-#[allow(dead_code)] // C03d observation owner follows.
-pub(crate) struct ExpiryInput {
-    pub(crate) cluster_id: Uuid,
-    pub(crate) member: Node,
-    pub(crate) observation: OwnershipObservation,
-    pub(crate) generation: u64,
-    /// Same fresh boot UUID as Owner.process_id; not a runtime authority check.
-    pub(crate) controller_boot: Uuid,
-    pub(crate) grace_anchor: Instant,
-    pub(crate) last_sequence: Option<u64>,
-    pub(crate) last_advance: Option<Instant>,
-    pub(crate) sampled_at: Instant,
-    /// SWIM holds the member for dead, so it had less time to write a heartbeat.
-    pub(crate) advised: bool,
-}
-/// How long a member may go without a new heartbeat in the bucket. What SWIM says only shortens
-/// the wait: whoever still writes its heartbeat stays, also when no other machine reaches it.
-pub(crate) fn patience(
-    timing: &super::configuration::Timing,
-    advised: bool,
-) -> std::time::Duration {
-    std::time::Duration::from_millis(if advised {
-        timing
-            .expiry_ms
-            .min(timing.heartbeat_ms.saturating_mul(3) / 2)
-    } else {
-        timing.expiry_ms
-    })
-}
 /// Fence a possible readiness write without changing the current membership.
 pub(crate) fn fence_readiness(
     root: &Control,
@@ -349,47 +318,24 @@ pub(crate) fn unassigned_candidate(
     candidate(root, owner, observation, proposal, result)
 }
 
-#[allow(dead_code)] // C03d/runtime follows.
+/// Writes down that exactly this incarnation is no longer counted on. Nothing has to be proven for
+/// it: the next term refuses what a member that lives after all still sends, and it enrolls again.
 pub(crate) fn loss_candidate(
     root: &Control,
     owner: Owner,
-    input: &ExpiryInput,
+    member: &Node,
     proposal: Uuid,
 ) -> Result<MembershipCandidate, StorageError> {
     let observation = base(root, owner)?;
-    require(
-        input.cluster_id == root.cluster_id
-            && input.observation == observation
-            && input.generation > 0
-            && input.controller_boot == owner.process_id,
-    )?;
     let i = root
         .nodes
-        .binary_search_by_key(&input.member.node_id, |n| n.node_id)
+        .binary_search_by_key(&member.node_id, |n| n.node_id)
         .map_err(|_| StorageError::Conflict)?;
-    let n = &root.nodes[i];
     require(
-        n == &input.member
-            && matches!(n.state, NodeState::Starting | NodeState::Ready)
-            && n.registration != Registration::Unregistered,
+        root.nodes[i] == *member
+            && matches!(member.state, NodeState::Starting | NodeState::Ready)
+            && member.registration != Registration::Unregistered,
     )?;
-    let expiry = patience(&root.timing, input.advised);
-    let grace_end = input
-        .grace_anchor
-        .checked_add(expiry)
-        .ok_or(StorageError::LimitExceeded)?;
-    require(input.sampled_at >= grace_end)?;
-    match (input.last_sequence, input.last_advance) {
-        (Some(sequence), Some(anchor)) => {
-            require(sequence > 0)?;
-            let end = anchor
-                .checked_add(expiry)
-                .ok_or(StorageError::LimitExceeded)?;
-            require(input.sampled_at >= end)?;
-        }
-        (None, None) => {}
-        _ => return Err(StorageError::Conflict),
-    }
     let mut result = root.clone();
     result.nodes[i].state = NodeState::Lost;
     candidate(root, owner, observation, proposal, result)
@@ -447,11 +393,6 @@ impl fmt::Debug for RegistrationPlan {
 impl fmt::Debug for ReadinessInput {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("ReadinessInput")
-    }
-}
-impl fmt::Debug for ExpiryInput {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("ExpiryInput")
     }
 }
 

@@ -25,14 +25,14 @@ mod operator;
 pub(crate) mod recovery_tests;
 #[cfg(unix)]
 pub mod registered_process;
-#[cfg(feature = "sim")]
-pub mod sim;
 #[cfg(unix)]
 mod remote_api;
 pub mod replica;
 #[cfg(test)]
 mod replication_tests;
 mod scoped_worker;
+#[cfg(feature = "sim")]
+pub mod sim;
 mod transaction;
 pub mod worker_endpoint;
 pub(crate) mod worker_runtime;
@@ -148,11 +148,11 @@ impl ServeOptions {
 }
 
 fn read_config<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Result<T, ProtocolError> {
-    use std::io::Read;
-    #[cfg(not(feature = "sim"))]
-    use std::fs::{OpenOptions, metadata};
     #[cfg(feature = "sim")]
     use nabedra_rt::fs::os::{OpenOptions, metadata};
+    #[cfg(not(feature = "sim"))]
+    use std::fs::{OpenOptions, metadata};
+    use std::io::Read;
     if !metadata(path)
         .map_err(|_| invalid("configuration unreadable"))?
         .is_file()

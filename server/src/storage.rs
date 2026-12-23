@@ -45,6 +45,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use uuid::Uuid;
 
 mod common;
+pub(crate) use common::pin_ended;
 use common::safe_path;
 pub use common::{Namespace, StorageError};
 
@@ -84,9 +85,6 @@ impl ObjectKey {
     /// The machines of a database and the tokens that let new ones in.
     pub fn machines() -> Self {
         Self("cluster/machines.json".into())
-    }
-    pub fn heartbeat(incarnation: Uuid) -> Self {
-        Self(format!("cluster/heartbeats/{incarnation}.json"))
     }
     pub fn table_namespace() -> Self {
         Self::catalog()
@@ -170,7 +168,6 @@ impl ObjectKey {
             || self.0 == "cluster/control.json"
             || self.0 == "cluster/bootstrap.json"
             || self.0 == "cluster/machines.json"
-            || self.0.starts_with("cluster/heartbeats/")
             || self.0.starts_with("table-control/heads/")
             || self.0.starts_with("table-control/stream-pin-activity/")
             || self.0.starts_with(listing::NAMESPACE_PINS_PREFIX)
@@ -227,7 +224,6 @@ impl ObjectKey {
         for (prefix, constructor) in [
             ("decisions/", Self::decision as fn(Uuid) -> Self),
             ("control-decisions/", Self::control_decision),
-            ("cluster/heartbeats/", Self::heartbeat),
             ("table-control/heads/", Self::table_head),
             ("table-control/requests/", Self::table_request),
             ("table-control/creates/", Self::table_create),
@@ -469,6 +465,7 @@ pub struct Storage<B> {
     namespace: Namespace,
     index_cache: decision_index::PageCache,
     name_stage_witnesses: table_control::NameStageWitnesses,
+    lease: Option<std::sync::Arc<table_control::PinLease>>,
 }
 
 struct CheckedReads<'a, B, F> {
@@ -518,6 +515,7 @@ impl<B: ObjectStore> Storage<B> {
             namespace,
             index_cache: Default::default(),
             name_stage_witnesses: Default::default(),
+            lease: None,
         }
     }
     #[cfg(any(test, feature = "s3"))]
@@ -533,17 +531,29 @@ impl<B: ObjectStore> Storage<B> {
         F: Fn() -> Fut + Send + Sync + 'a,
         Fut: Future<Output = Result<(), StorageError>> + Send,
     {
-        Storage::new(
+        let mut checked = Storage::new(
             CheckedReads {
                 backend: &self.backend,
                 check,
             },
             self.namespace.clone(),
-        )
+        );
+        checked.lease = self.lease.clone();
+        checked
     }
 
     pub async fn read(&self, key: &ObjectKey, max_bytes: usize) -> Result<Object, StorageError> {
         ObjectKey::parse_relative(key.as_str())?;
+        self.check_lease(key).await?;
+        self.read_unchecked(key, max_bytes)
+            .await
+            .map_err(|error| self.lease_error(key, error))
+    }
+    async fn read_unchecked(
+        &self,
+        key: &ObjectKey,
+        max_bytes: usize,
+    ) -> Result<Object, StorageError> {
         let mut download = self
             .backend
             .get(&format!("{}{}", self.namespace.as_str(), key.0))

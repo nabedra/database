@@ -540,7 +540,8 @@ impl Cluster {
         operation: &str,
         payload: serde_json::Value,
     ) -> DirectResponse {
-        self.run(voter, nabedra_rt::ids::uuid_v4(), operation, payload).await
+        self.run(voter, nabedra_rt::ids::uuid_v4(), operation, payload)
+            .await
     }
     fn row_key(&self, id: i64) -> MvccKey {
         MvccKey::Row {
@@ -2744,7 +2745,8 @@ async fn o06_d05_rd1_a_leader_without_a_quorum_serves_no_read() {
     }
     assert!(
         !matches!(
-            nabedra_rt::time::timeout(Duration::from_secs(5), consensus.lease_read_position()).await,
+            nabedra_rt::time::timeout(Duration::from_secs(5), consensus.lease_read_position())
+                .await,
             Ok(Ok(_))
         ),
         "no lease position without a quorum"

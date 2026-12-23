@@ -11,12 +11,11 @@ use super::{
 };
 use crate::{
     cluster::{
-        heartbeat::{HeartbeatSample, HeartbeatWriteResult, HeartbeatWriter},
         machine::{door::Streams, serve::Seat, tls::Service},
         startup_material::composition::{self, BootstrapReady, StartupError, prepare_bootstrap},
     },
     executor::Executor,
-    protocol::{ErrorCode, ProtocolError},
+    protocol::ErrorCode,
     storage::{Namespace, RuntimeStore, Storage},
     worker_pool::WorkerPool,
 };
@@ -181,6 +180,22 @@ impl Worker {
     }
     pub(super) async fn root(&self) -> Result<crate::cluster::state::Control> {
         http::load_root(&self.storage, &self.control_cpu).await
+    }
+    pub(super) fn occupancy(&self) -> Result<super::queue_runtime::Occupancy> {
+        let (_, used_threads, used_bytes) = self.cpu.scheduler().usage()[0];
+        let resources = self.cpu.resources();
+        let state = self.receiver.lock().unwrap();
+        let local = state.snapshot_locked().local.ok_or_else(unavailable)?;
+        let (running_operations, queued_operations, running_partitions, queued_partitions) =
+            local.occupancy();
+        Ok(super::queue_runtime::Occupancy {
+            running_operations: running_operations as u64,
+            queued_operations: queued_operations as u64,
+            running_partitions: running_partitions as u64,
+            queued_partitions: queued_partitions as u64,
+            available_threads: resources.max_threads.saturating_sub(used_threads),
+            available_memory_bytes: resources.working_bytes().saturating_sub(used_bytes),
+        })
     }
     pub(super) fn api_urls(&self) -> Vec<String> {
         api_urls(self.seat.as_ref(), &self.ready)
@@ -460,7 +475,8 @@ impl Worker {
                         return Err(unavailable());
                     }
                 }
-                job.validate_table_capture(&data.storage(), &self.cpu, fence)
+                let reads = job
+                    .validate_table_capture(data.storage(), &self.cpu, fence)
                     .await?;
                 let pin = self.pin;
                 cpu(&self.control_cpu, move |_| {
@@ -479,7 +495,7 @@ impl Worker {
                     }
                 }
                 let Reply::Accepted(result) = lease
-                    .command(Command::ExecuteCaptured(data.storage()))
+                    .command(Command::ExecuteCaptured(reads))
                     .await
                     .inspect_err(|error| job.count_failure("worker_execute", error))
                     .map_err(job_command_error)?
@@ -538,21 +554,10 @@ impl Worker {
                             .unwrap()
                             .sample_barrier(prepared, self.initialization, accepted.owner.key())
                             .map_err(|_| unavailable())?;
-                        let ticket = self
+                        let observation = self
                             .owners
-                            .publish_proof(sample, self.storage.clone(), deadline)
+                            .finish_drain(sample)
                             .map_err(|_| unavailable())?;
-                        self.owners
-                            .wait_proof(&ticket)
-                            .await
-                            .map_err(|_| unavailable())?;
-                        let proof = self
-                            .owners
-                            .take_proof(&ticket, &accepted.owner.key())
-                            .ok_or_else(unavailable)?;
-                        drop(ticket);
-                        let observation =
-                            self.owners.finish_drain(proof).map_err(|_| unavailable())?;
                         let bytes = auth::DrainReply::from_observation(&observation)
                             .encode()
                             .map_err(|_| invalid())?;
@@ -960,47 +965,132 @@ async fn worker_process(
         super::queue_runtime::outgoing_capacity(&input.template)?,
     ));
     let scratch = std::env::temp_dir().join(format!("nabedra-worker-{incarnation}"));
-    let work=async {
-        let path=scratch.clone();cpu(&cpu_pool,move |_|std::fs::create_dir(&path).map_err(|_|unavailable())).await?;
-        let mut process=owners.start_boot(&boot,initialization,scratch.clone(),SpoolLimits::new(2*1024*1024*1024,220_000).map_err(|_|invalid())?).map_err(|_|unavailable())?;
-        let process_ready=process.process_ready().await.map_err(|_|unavailable())?;
-        let configured=super::initialization::InitializedWorker::validate(boot,initialization,ready.clone(),storage.clone(),&cpu_pool).await?;
-        receiver.lock().unwrap().complete_initialization(process_ready,configured).map_err(|_|invalid())?;
-        let tls=crate::runtime::retained_tls(ready.prepared.tls.as_ref())?;
-        let worker=Arc::new(Worker{#[cfg(test)] test_job_barrier:Mutex::new(None),#[cfg(test)] test_terminal_replication_barrier:Mutex::new(None),ready,storage,registry,cpu:partition_pool.clone(),control_cpu:cpu_pool.clone(),control_budget,progress_budget,coordination_slots,signer,client,api_client,seat:seat.clone(),initialization,owners:owners.clone(),receiver,pin,process:Arc::new(process),operations:Executor::new(coordination_slots,0)?,partitions:Executor::new(partition_slots,0)?,controls:Executor::new(8,0)?,sending:Executor::new(partition_slots,0)?,operation_transport:Arc::new(Semaphore::new(coordination_slots)),partition_transport:Arc::new(Semaphore::new(partition_slots)),control_transport:Arc::new(Semaphore::new(8)),accepting:AtomicBool::new(true),queue:super::queue_runtime::QueueRuntime::new(),remote_scheduler:super::coordinator::RemoteScheduler::new()});
+    let work = async {
+        let path = scratch.clone();
+        cpu(&cpu_pool, move |_| {
+            std::fs::create_dir(&path).map_err(|_| unavailable())
+        })
+        .await?;
+        let mut process = owners
+            .start_boot(
+                &boot,
+                initialization,
+                scratch.clone(),
+                SpoolLimits::new(2 * 1024 * 1024 * 1024, 220_000).map_err(|_| invalid())?,
+            )
+            .map_err(|_| unavailable())?;
+        let process_ready = process.process_ready().await.map_err(|_| unavailable())?;
+        let configured = super::initialization::InitializedWorker::validate(
+            boot,
+            initialization,
+            ready.clone(),
+            storage.clone(),
+            &cpu_pool,
+        )
+        .await?;
+        receiver
+            .lock()
+            .unwrap()
+            .complete_initialization(process_ready, configured)
+            .map_err(|_| invalid())?;
+        let tls = crate::runtime::retained_tls(ready.prepared.tls.as_ref())?;
+        let worker = Arc::new(Worker {
+            #[cfg(test)]
+            test_job_barrier: Mutex::new(None),
+            #[cfg(test)]
+            test_terminal_replication_barrier: Mutex::new(None),
+            ready,
+            storage,
+            registry,
+            cpu: partition_pool.clone(),
+            control_cpu: cpu_pool.clone(),
+            control_budget,
+            progress_budget,
+            coordination_slots,
+            signer,
+            client,
+            api_client,
+            seat: seat.clone(),
+            initialization,
+            owners: owners.clone(),
+            receiver,
+            pin,
+            process: Arc::new(process),
+            operations: Executor::new(coordination_slots, 0)?,
+            partitions: Executor::new(partition_slots, 0)?,
+            controls: Executor::new(8, 0)?,
+            sending: Executor::new(partition_slots, 0)?,
+            operation_transport: Arc::new(Semaphore::new(coordination_slots)),
+            partition_transport: Arc::new(Semaphore::new(partition_slots)),
+            control_transport: Arc::new(Semaphore::new(8)),
+            accepting: AtomicBool::new(true),
+            queue: super::queue_runtime::QueueRuntime::new(),
+            remote_scheduler: super::coordinator::RemoteScheduler::new(),
+        });
         startup.set_stage("initialize_queue");
         worker.initialize_queue().await.inspect_err(|error| {
             eprintln!("nabedra-db: worker queue initialization failed: {error}");
         })?;
-        let root=worker.root().await?;
-        let node=root.nodes.iter().find(|n|Some(n.node_id)==worker.signer.sender().node_id()).ok_or_else(unavailable)?;
-        let writer=worker.owners.heartbeat_writer();
-        *writer.lock().await=Some(HeartbeatWriter::new(crate::cluster::runtime::heartbeat_binding(&root,node)?).map_err(|_|invalid())?);
-        let (stop,mut stopped)=tokio::sync::watch::channel(false);
-        let queue_owner=worker.clone();let queue_task=nabedra_rt::task::spawn(queue_owner.queue_pump(stop.subscribe()));
-        let heartbeat_interval=Duration::from_millis(root.timing.heartbeat_ms);
-        let owner=worker.clone();
-        let heartbeat=nabedra_rt::task::spawn(async move {
-            loop {
-                owner.owners.reap();
-                let sample={let (_,used_threads,used_bytes)=owner.cpu.scheduler().usage()[0];let state=owner.receiver.lock().unwrap();let snap=state.snapshot_locked();let local=snap.local.ok_or_else(unavailable)?;let (ro,qo,rp,qp)=local.occupancy();HeartbeatSample{available_threads:Some(owner.cpu.resources().max_threads.saturating_sub(used_threads)),available_memory_bytes:Some(owner.cpu.resources().working_bytes().saturating_sub(used_bytes)),running_operations:ro as u64,queued_operations:qo as u64,running_partitions:rp as u64,queued_partitions:qp as u64,drain_id:local.drain_id(),accepting:owner.accepting.load(Ordering::Acquire)&&local.drain_id().is_none()}};
-                let outcome=writer.lock().await.as_mut().ok_or_else(unavailable)?.publish(&owner.storage,sample,nabedra_rt::time::now()+Duration::from_secs(5)).await;
-                if matches!(outcome,Ok(HeartbeatWriteResult::Exhausted)){owner.accepting.store(false,Ordering::Release);}
-                tokio::select!{_=stopped.changed()=>break,_=nabedra_rt::time::sleep(heartbeat_interval)=>{}}
-            }
-            Ok::<(),ProtocolError>(())
-        });
-        let mut app=Router::new();for path in ["operations","jobs","readiness","dependencies/open","dependencies/close","drain"]{app=app.route(&format!("/internal/v1/{path}"),post(internal));}
-        let app=app.route(super::queue_transport::PATH,post(super::queue_runtime::handler)).route(super::stream::PATH,post(super::stream::handler)).route("/health/live",get(||async{"true"})).with_state(worker.clone());
+        let (stop, _) = tokio::sync::watch::channel(false);
+        let queue_owner = worker.clone();
+        let queue_task = nabedra_rt::task::spawn(queue_owner.queue_pump(stop.subscribe()));
+        let mut app = Router::new();
+        for path in [
+            "operations",
+            "jobs",
+            "readiness",
+            "dependencies/open",
+            "dependencies/close",
+            "drain",
+        ] {
+            app = app.route(&format!("/internal/v1/{path}"), post(internal));
+        }
+        let app = app
+            .route(
+                super::queue_transport::PATH,
+                post(super::queue_runtime::handler),
+            )
+            .route(super::stream::PATH, post(super::stream::handler))
+            .route("/health/live", get(|| async { "true" }))
+            .with_state(worker.clone());
         startup.set_stage("serve");
-        let stop_serving=async{match &seat{Some(seat)=>seat.stopped().await,None=>crate::runtime::shutdown_signal().await}worker.accepting.store(false,Ordering::Release);worker.operations.stop_accepting();worker.partitions.stop_accepting();worker.controls.stop_accepting();};
-        let served=match listener{Ingress::Own(listener)=>crate::runtime::serve_router_with_budget(listener,app,tls,partition_slots,stop_serving).await,Ingress::Door(streams)=>crate::network::serve_streams(streams,app,partition_slots,stop_serving).await}.map_err(|_|unavailable());
-        worker.operations.drain().await;worker.partitions.drain().await;worker.controls.drain().await;worker.sending.drain().await;
+        let stop_serving = async {
+            match &seat {
+                Some(seat) => seat.stopped().await,
+                None => crate::runtime::shutdown_signal().await,
+            }
+            worker.accepting.store(false, Ordering::Release);
+            worker.operations.stop_accepting();
+            worker.partitions.stop_accepting();
+            worker.controls.stop_accepting();
+        };
+        let served = match listener {
+            Ingress::Own(listener) => {
+                crate::runtime::serve_router_with_budget(
+                    listener,
+                    app,
+                    tls,
+                    partition_slots,
+                    stop_serving,
+                )
+                .await
+            }
+            Ingress::Door(streams) => {
+                crate::network::serve_streams(streams, app, partition_slots, stop_serving).await
+            }
+        }
+        .map_err(|_| unavailable());
+        worker.operations.drain().await;
+        worker.partitions.drain().await;
+        worker.controls.drain().await;
+        worker.sending.drain().await;
         worker.queue.streams.stop();
-        stop.send_replace(true);queue_task.await.map_err(|_|unavailable())??;heartbeat.await.map_err(|_|unavailable())??;
+        stop.send_replace(true);
+        queue_task.await.map_err(|_| unavailable())??;
         drop(worker);
         served
-    }.await;
+    }
+    .await;
     let drained = owners.close_and_drain().await.map_err(|_| {
         eprintln!("nabedra-db: payload shutdown failed");
         unavailable()

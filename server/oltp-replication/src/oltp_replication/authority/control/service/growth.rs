@@ -40,10 +40,7 @@ impl ControlHandle {
         .await
     }
     #[doc(hidden)]
-    pub async fn growth(
-        &self,
-        claim_id: Uuid,
-    ) -> Result<Option<GrowthRecord>, ProtocolError> {
+    pub async fn growth(&self, claim_id: Uuid) -> Result<Option<GrowthRecord>, ProtocolError> {
         let raw = self
             .read(move |view| {
                 let record: Option<GrowthRecord> =
@@ -391,10 +388,7 @@ impl ControlHandle {
     }
 
     #[doc(hidden)]
-    pub async fn growth_worker_ready(
-        &self,
-        worker: WorkerIdentity,
-    ) -> Result<bool, ProtocolError> {
+    pub async fn growth_worker_ready(&self, worker: WorkerIdentity) -> Result<bool, ProtocolError> {
         // New worker capacity is only advertised after Control has published
         // its real all-ready queue transition. A running process is insufficient.
         let raw = self

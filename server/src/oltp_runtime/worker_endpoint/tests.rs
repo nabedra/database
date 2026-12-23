@@ -3,8 +3,8 @@ use crate::{
     config::WorkerResources, oltp::pool::SharedResourceConfig, oltp_replication::ReadySetHasher,
     request_queue::QueueLimits,
 };
-use std::sync::atomic::AtomicBool;
 use nabedra_rt::time::{Duration, timeout};
+use std::sync::atomic::AtomicBool;
 use tokio::sync::Notify;
 
 #[path = "../../../tests/support/tls.rs"]
@@ -100,7 +100,9 @@ impl ProbeFixture {
                 let _ = std::fs::remove_dir_all(&self.0);
             }
         }
-        let temp = Temporary(std::env::temp_dir().join(format!("queue-probe-{}", nabedra_rt::ids::uuid_v4())));
+        let temp = Temporary(
+            std::env::temp_dir().join(format!("queue-probe-{}", nabedra_rt::ids::uuid_v4())),
+        );
         std::fs::create_dir(&temp.0).unwrap();
         let [caller_tls, target_tls]: [_; 2] =
             tls::certificates(&temp.0, 2).try_into().ok().unwrap();
@@ -774,8 +776,13 @@ async fn c07_m02_blocked_authority_preflight_and_full_data_arena_leave_receipt_p
     assert_eq!(shared.scheduler().usage(), baseline);
     // The protected lane cannot be used to smuggle an install payload.
     let forbidden = serde_json::to_vec(&request).unwrap();
-    let control =
-        AuthenticatedSession::for_test(local, local, group, Purpose::QueueControl, nabedra_rt::ids::uuid_v4());
+    let control = AuthenticatedSession::for_test(
+        local,
+        local,
+        group,
+        Purpose::QueueControl,
+        nabedra_rt::ids::uuid_v4(),
+    );
     assert!(endpoint.preflight(&control, &forbidden).await.is_err());
     authority_source.release.notify_one();
     timeout(Duration::from_secs(2), waiting)

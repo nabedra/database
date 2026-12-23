@@ -2,16 +2,16 @@
 //! proves local application with ReadIndex; transport enrollment alone never
 //! creates a storage-resolution capability.
 use super::*;
+use crate::oltp_replication::authority::status::{
+    IdentityLookup, LocatedTimestampManifest, MutationOutcome, ScopedAdmission,
+    SettlementStatement, StatusHandle, StatusTopology, TerminalIdentity, TimestampDecisionLocator,
+    VerifiedSettlement, VerifiedStatusDecision,
+};
 use crate::oltp_replication::authority::{
     control::{ReplicaRoutes, ScopedCatalogRead, TimestampPointRoute},
     status::identity::transaction::timestamp_point::{
         TIMESTAMP_POINT_LOCATOR_REPLY_LIMIT, valid_outcome,
     },
-};
-use crate::oltp_replication::authority::status::{
-    IdentityLookup, LocatedTimestampManifest, MutationOutcome, ScopedAdmission, SettlementStatement, StatusHandle,
-    TimestampDecisionLocator,
-    StatusTopology, TerminalIdentity, VerifiedSettlement, VerifiedStatusDecision,
 };
 
 #[doc(hidden)]
@@ -58,16 +58,33 @@ impl StatusProofEndpoint {
             topology,
         }))
     }
-    async fn verify_scoped_outcome(&self, decision: &VerifiedStatusDecision) -> Result<(), ProtocolError> {
+    async fn verify_scoped_outcome(
+        &self,
+        decision: &VerifiedStatusDecision,
+    ) -> Result<(), ProtocolError> {
         let statement = decision.statement();
-        let exact = self.handle.lookup_identity(statement.txn.request_id, Some(statement.request.digest)).await?;
+        let exact = self
+            .handle
+            .lookup_identity(statement.txn.request_id, Some(statement.request.digest))
+            .await?;
         match exact {
-            Some(IdentityLookup::Terminal(TerminalIdentity::Committed { decision: stored, outcome, .. }))
-                if stored == *statement && Some(&outcome) == decision.outcome() => Ok(()),
-            Some(IdentityLookup::Terminal(TerminalIdentity::Failed { request, outcome, recorded_at, .. }))
-                if request == statement.request && recorded_at == statement.decided_at
-                    && statement.manifest.participant_count == 0
-                    && Some(&outcome) == decision.outcome() => Ok(()),
+            Some(IdentityLookup::Terminal(TerminalIdentity::Committed {
+                decision: stored,
+                outcome,
+                ..
+            })) if stored == *statement && Some(&outcome) == decision.outcome() => Ok(()),
+            Some(IdentityLookup::Terminal(TerminalIdentity::Failed {
+                request,
+                outcome,
+                recorded_at,
+                ..
+            })) if request == statement.request
+                && recorded_at == statement.decided_at
+                && statement.manifest.participant_count == 0
+                && Some(&outcome) == decision.outcome() =>
+            {
+                Ok(())
+            }
             _ => Err(unavailable()),
         }
     }
@@ -320,7 +337,10 @@ impl StatusProofClient {
         let (proof, owner) = self
             .read_point_manifest(source, locator, authority, None)
             .await?;
-        Ok(VerifiedTimestampPointLocator { proof, _owner: owner })
+        Ok(VerifiedTimestampPointLocator {
+            proof,
+            _owner: owner,
+        })
     }
 
     pub(crate) async fn timestamp_point_manifest(
@@ -347,16 +367,27 @@ impl StatusProofClient {
                 return result;
             }
             Err(unavailable())
-        }).await.map_err(|_| unavailable())?
+        })
+        .await
+        .map_err(|_| unavailable())?
     }
 
-    fn point_source<'a>(&self, locator: &'a TimestampDecisionLocator) -> Result<&'a GroupIdentity, ProtocolError> {
+    fn point_source<'a>(
+        &self,
+        locator: &'a TimestampDecisionLocator,
+    ) -> Result<&'a GroupIdentity, ProtocolError> {
         let binding = &locator.binding;
         match self.client.action {
             ServiceAction::TimestampProof { source_group }
-                if source_group == binding.timestamps_group.group_id => Ok(&binding.timestamps_group),
+                if source_group == binding.timestamps_group.group_id =>
+            {
+                Ok(&binding.timestamps_group)
+            }
             ServiceAction::ParticipantProof { source_group }
-                if source_group == binding.participant.group.group_id => Ok(&binding.participant.group),
+                if source_group == binding.participant.group.group_id =>
+            {
+                Ok(&binding.participant.group)
+            }
             _ => Err(invalid()),
         }
     }
@@ -379,7 +410,11 @@ impl StatusProofClient {
         if scope.is_some_and(|scope| scope.data_generation != source.record.generation) {
             return Err(stale_service_route());
         }
-        let target = self.client.control.timestamp_point_routes(&self.client.group).await?;
+        let target = self
+            .client
+            .control
+            .timestamp_point_routes(&self.client.group)
+            .await?;
         let method = Method::StatusPointLocator {
             route: TimestampPointRoute {
                 source_group: source.record.identity.group_id,
@@ -392,18 +427,25 @@ impl StatusProofClient {
             manifest: locator.manifest,
             scope,
         };
-        let response = self.client.call_timestamp_point_proof(method, None, source, &target).await?;
+        let response = self
+            .client
+            .call_timestamp_point_proof(method, None, source, &target)
+            .await?;
         let context = response.status_context();
         let client = &self.client;
-        let (actual, owner) = client.shared.execute(ExecutionClass::Control, response.node, 0, move || {
-            let raw = response.reply.sections[0].as_ref().ok_or_else(invalid)?;
-            if raw.len() > TIMESTAMP_POINT_LOCATOR_REPLY_LIMIT || context.method != method {
-                return Err(invalid());
-            }
-            let actual: LocatedTimestampManifest = serde_json::from_slice(raw.as_slice()).map_err(|_| invalid())?;
-            context.verify(actual.locator.manifest.status_group_id, &actual)?;
-            Ok((actual, context.owner()))
-        }).await?;
+        let (actual, owner) = client
+            .shared
+            .execute(ExecutionClass::Control, response.node, 0, move || {
+                let raw = response.reply.sections[0].as_ref().ok_or_else(invalid)?;
+                if raw.len() > TIMESTAMP_POINT_LOCATOR_REPLY_LIMIT || context.method != method {
+                    return Err(invalid());
+                }
+                let actual: LocatedTimestampManifest =
+                    serde_json::from_slice(raw.as_slice()).map_err(|_| invalid())?;
+                context.verify(actual.locator.manifest.status_group_id, &actual)?;
+                Ok((actual, context.owner()))
+            })
+            .await?;
         if actual.locator != *locator || !valid_outcome(&actual.outcome, binding.result_digest)? {
             return Err(invalid());
         }
@@ -542,7 +584,9 @@ impl StatusProofClient {
         }
         let method = Method::StatusSettlement { txn, manifest };
         let response = if scoped {
-            self.client.repeat_as(self.client.action, method, None).await?
+            self.client
+                .repeat_as(self.client.action, method, None)
+                .await?
         } else {
             self.client.read(method).await?
         };

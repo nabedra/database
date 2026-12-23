@@ -38,15 +38,20 @@ pub use index_metadata::IndexMetadataPin;
 pub(crate) use point_decision::PointDecision;
 #[doc(hidden)]
 pub use point_decision::{TimestampDecisionLocator, TimestampPointBinding, TimestampPointManifest};
-pub(crate) use scoped_admission::ScopedAdmissionFailure;
 #[doc(hidden)]
 pub use scoped_admission::ScopedAdmissionClosure;
+pub(crate) use scoped_admission::ScopedAdmissionFailure;
 pub(crate) use scoped_retirement::{ScopedCopyProof, ScopedRetirementMarker};
 #[doc(hidden)]
-pub use scoped_retirement::{ScopedPinRelease, ScopedTerminalStatement, ScopedTerminalWitness, ScopedTerminalWitnessReply, ScopedTimestampEpoch};
+pub use scoped_retirement::{
+    ScopedPinRelease, ScopedTerminalStatement, ScopedTerminalWitness, ScopedTerminalWitnessReply,
+    ScopedTimestampEpoch,
+};
 // Stable surface for the direct path (T4 RangeClock, T5 executor, T7 gate).
 #[allow(unused_imports)]
-pub(crate) use direct::{DEFAULT_DIRECT_WINDOW, DirectWindowStats, MAX_DIRECT_COUNT, MAX_DIRECT_WINDOW};
+pub(crate) use direct::{
+    DEFAULT_DIRECT_WINDOW, DirectWindowStats, MAX_DIRECT_COUNT, MAX_DIRECT_WINDOW,
+};
 #[doc(hidden)]
 pub use direct::{DirectTimestampGate, DirectTimestampRange, DirectTimestampSource};
 #[allow(unused_imports)]
@@ -381,7 +386,9 @@ enum PinState {
         proof: SealedTerminalProof,
         applied_at: AppliedPosition,
     },
-    ScopedReleased { release: ScopedPinRelease },
+    ScopedReleased {
+        release: ScopedPinRelease,
+    },
     Cancelled,
     ColdReleased,
     MetadataReleased {
@@ -406,7 +413,9 @@ enum PinPurpose {
         target_id: uuid::Uuid,
         txn: TxnId,
     },
-    SplitMetadata { txn: TxnId },
+    SplitMetadata {
+        txn: TxnId,
+    },
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -547,9 +556,19 @@ fn apply(
 ) -> Result<Transition, ProtocolError> {
     let state: Option<State> = load(tx, STATE)?;
     match command {
-        TimestampCommand::FenceScopedQueue { transition_id, previous, next } => {
-            scoped_retirement::fence(tx, state, *transition_id, *previous, *next, digest, position)
-        }
+        TimestampCommand::FenceScopedQueue {
+            transition_id,
+            previous,
+            next,
+        } => scoped_retirement::fence(
+            tx,
+            state,
+            *transition_id,
+            *previous,
+            *next,
+            digest,
+            position,
+        ),
         TimestampCommand::ScopedSnapshot(command) => {
             scoped_admission::apply(tx, scope, state, command, position)
         }
@@ -1029,7 +1048,10 @@ fn apply(
                     return reject(tx, Fault::UnknownPin);
                 };
                 return match archive::metadata::restored_index_closure(
-                    tx, scope, closure.statement, observation,
+                    tx,
+                    scope,
+                    closure.statement,
+                    observation,
                 )? {
                     Some(true) => commit(tx, &TimestampReply::Released),
                     Some(false) => reject(tx, Fault::TransitionConflict),

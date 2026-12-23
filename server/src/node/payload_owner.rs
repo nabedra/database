@@ -390,7 +390,6 @@ impl Drop for PreparedEntry {
     }
 }
 pub(super) struct PayloadRegistry {
-    proof: super::drain_observation::ProofSlot,
     evidence: Arc<super::admission::WorkEvidence>,
     closed: bool,
     failed: bool,
@@ -414,8 +413,6 @@ pub(super) struct PayloadRegistry {
 /// This is retention evidence, never a positive idle or termination receipt.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct RetentionSnapshot {
-    pub(super) proof_cycles: usize,
-    pub(super) proof_results: usize,
     pub(super) accepted: usize,
     pub(super) preparations: usize,
     pub(super) pending_releases: usize,
@@ -430,17 +427,14 @@ pub(super) struct RetentionSnapshot {
 impl PayloadRegistry {
     pub(super) fn retention_locked(&self) -> RetentionSnapshot {
         RetentionSnapshot {
-            proof_cycles: self.proof.retained(),
-            proof_results: self.proof.results(),
             accepted: self.entries.len() + self.controls.len(),
             preparations: self.preparations.iter().flatten().count(),
             pending_releases: self.pending_releases + self.rollback_notifications.len(),
-            failed: self.failed || self.proof.failed(),
+            failed: self.failed,
             records: self.records.iter().flatten().count(),
             payload_positions: self.positions.iter().flatten().count(),
             controls: self.controls.len(),
-            supervisors: self.proof.handles()
-                + self.entries.len()
+            supervisors: self.entries.len()
                 + self.controls.len()
                 + self
                     .preparations
@@ -708,7 +702,6 @@ impl PayloadOwners {
                 state: Arc::new(Mutex::new(super::admission::ReceiverState::legacy(
                     PayloadRegistry {
                         evidence: Arc::new(super::admission::WorkEvidence::default()),
-                        proof: Default::default(),
                         closed: false,
                         failed: false,
                         process_used: false,
@@ -1037,7 +1030,6 @@ impl PayloadOwners {
                 r.evidence.record();
             }
             r.closed = true;
-            r.proof.cancel();
             for e in r.entries.iter().chain(&r.controls) {
                 e.slot.cancel();
             }
@@ -1226,12 +1218,9 @@ fn reap_entry(entry: &mut Entry, cx: Option<&mut Context<'_>>) -> bool {
 fn reap_shared(shared: &Shared, cx: Option<&mut Context<'_>>) -> bool {
     let mut releases = Vec::with_capacity(8481 + 64 + 32);
     let mut notifications = Vec::with_capacity(32);
-    let proof_release;
     let changed = {
         let mut state = shared.state.lock().unwrap();
         let (registry, mut local) = state.parts();
-        let waker = Waker::from(shared.reap_wake.clone());
-        proof_release = registry.proof.poll(&mut Context::from_waker(&waker));
         let changed = reap_locked(registry, &mut releases, cx, local.as_deref_mut());
         if let Some(local) = local {
             for entry in &registry.entries {
@@ -1246,15 +1235,13 @@ fn reap_shared(shared: &Shared, cx: Option<&mut Context<'_>>) -> bool {
             registry.evidence.record();
         }
         notifications.append(&mut state.payload.rollback_notifications);
-        state.payload.pending_releases +=
-            releases.len() + notifications.len() + usize::from(proof_release.is_some());
+        state.payload.pending_releases += releases.len() + notifications.len();
         if state.payload.pending_releases == 0 {
             state.payload.evidence.record_locked();
         }
         changed
     };
-    let proof_count = usize::from(proof_release.is_some());
-    let count = releases.len() + notifications.len() + proof_count;
+    let count = releases.len() + notifications.len();
     #[cfg(test)]
     if count != 0
         && let Some((at_release, gate)) = shared.releasing.lock().unwrap().take()
@@ -1262,19 +1249,13 @@ fn reap_shared(shared: &Shared, cx: Option<&mut Context<'_>>) -> bool {
         let _ = at_release.send(());
         let _ = gate.recv_timeout(std::time::Duration::from_secs(10));
     }
-    if let Some(cycle) = &proof_release {
-        cycle.release();
-    }
-    drop(proof_release);
     drop(releases);
     for parent in notifications {
         parent.child_done.notify_one();
     }
     if count != 0 {
         let mut state = shared.state.lock().unwrap();
-        if count != proof_count {
-            state.payload.evidence.record();
-        }
+        state.payload.evidence.record();
         state.payload.pending_releases -= count;
         state.payload.evidence.record_locked();
     }
@@ -1296,10 +1277,9 @@ async fn wait_reap(shared: &Shared, id: Option<u64>) -> Result<()> {
         let result = {
             let mut state = shared.state.lock().unwrap();
             let r = &mut state.payload;
-            if r.failed || r.proof.failed() {
+            if r.failed {
                 Some(Err(OwnerError::FailedDrain))
-            } else if (id.is_some() || r.proof.retained() == 0)
-                && r.retention_locked().pending_releases == 0
+            } else if r.retention_locked().pending_releases == 0
                 && r.preparations
                     .iter()
                     .flatten()
@@ -2866,7 +2846,6 @@ impl PayloadRegistry {
         let bound = 1 + o + 4096 + 48;
         Self {
             evidence: local.evidence(),
-            proof: Default::default(),
             closed: false,
             failed: false,
             process_used: false,
@@ -3669,7 +3648,7 @@ impl ControlLease {
     }
 }
 impl PayloadRegistry {
-    #[allow(dead_code)] // R04c still checks all other owners and proof-heartbeat settlement.
+    #[allow(dead_code)]
     pub(super) fn control_retention_locked(&self, key: &ControlKey) -> Option<ControlRetention> {
         self.controls
             .iter()
@@ -3968,41 +3947,28 @@ pub(super) enum DrainWork {
     ExemptOnly,
 }
 impl PayloadRegistry {
-    #[allow(dead_code)] // c3b will consume owner evidence, not a drain receipt.
+    /// Like `drain_work_locked`, and the answer to the original request is still owed.
+    pub(super) fn drain_work_answering(
+        &self,
+        process_identity: uuid::Uuid,
+        observer: &ControlKey,
+        local: &super::admission::LocalAdmission,
+    ) -> DrainWork {
+        if self.failed
+            || !self
+                .controls
+                .iter()
+                .any(|e| observer.matches(&e.slot) && e.slot.response_live.load(Ordering::Acquire))
+        {
+            return DrainWork::InvalidOwner;
+        }
+        self.drain_work_locked(process_identity, observer, local)
+    }
     pub(super) fn drain_work_locked(
         &self,
         process_identity: uuid::Uuid,
         observer: &ControlKey,
         local: &super::admission::LocalAdmission,
-    ) -> DrainWork {
-        self.drain_work_for_completion(process_identity, observer, local, None)
-    }
-    pub(super) fn drain_work_for_reaped(
-        &self,
-        process_identity: uuid::Uuid,
-        observer: &ControlKey,
-        local: &super::admission::LocalAdmission,
-        proof: &super::drain_observation::ReapedProof,
-    ) -> DrainWork {
-        if !self.proof.matches_reaped(proof) || self.failed || self.proof.failed() {
-            return DrainWork::InvalidOwner;
-        }
-        // The original response obligation must still exist, independently of extras.
-        if !self
-            .controls
-            .iter()
-            .any(|e| observer.matches(&e.slot) && e.slot.response_live.load(Ordering::Acquire))
-        {
-            return DrainWork::InvalidOwner;
-        }
-        self.drain_work_for_completion(process_identity, observer, local, Some(proof))
-    }
-    fn drain_work_for_completion(
-        &self,
-        process_identity: uuid::Uuid,
-        observer: &ControlKey,
-        local: &super::admission::LocalAdmission,
-        proof: Option<&super::drain_observation::ReapedProof>,
     ) -> DrainWork {
         // ReceiverState is held by the caller. Never inspect Disk or reacquire it.
         let snapshot = local.snapshot();
@@ -4053,7 +4019,6 @@ impl PayloadRegistry {
         };
         if self.closed
             || self.failed
-            || (self.proof.retained() != 0 && !proof.is_some_and(|p| self.proof.matches_reaped(p)))
             || self.pending_releases != 0
             || !self.rollback_notifications.is_empty()
             || self.preparations.iter().any(Option::is_some)
@@ -4120,120 +4085,12 @@ impl PayloadRegistry {
 }
 
 impl PayloadOwners {
-    pub(super) fn publish_proof<B: crate::storage::ObjectStore + 'static>(
-        &self,
-        sample: super::admission::BarrierSample,
-        storage: Arc<crate::storage::Storage<B>>,
-        deadline: Instant,
-    ) -> std::result::Result<
-        super::drain_observation::ProofTicket,
-        super::drain_observation::ProofError,
-    > {
-        use super::drain_observation::ProofError;
-        let runtime = tokio::runtime::Handle::try_current().map_err(|_| ProofError::Refused)?;
-        let (activate, activated) = oneshot::channel();
-        let cycle = super::drain_observation::ProofSlot::prepare(
-            sample,
-            storage.clone(),
-            self.shared.reap_wake.0.clone(),
-        );
-        let mut state = self.shared.state.lock().unwrap();
-        if state.payload.proof.retained() != 0 {
-            return Err(ProofError::Busy);
-        }
-        if state.payload.closed
-            || state.payload.failed
-            || !super::drain_observation::ProofSlot::sample_matches(&cycle, &state)
-        {
-            return Err(ProofError::Refused);
-        }
-        let ticket = state.payload.proof.reserve(cycle)?;
-        let invocation = state.payload.proof.invocation(&ticket);
-        #[cfg(test)]
-        let preparing = state.payload.proof.preparing.take();
-        #[cfg(test)]
-        let spawning = state.payload.proof.spawning.take();
-        drop(state);
-        #[cfg(test)]
-        if let Some((entered, gate)) = preparing {
-            let _ = entered.send(());
-            let _ = gate.recv_timeout(std::time::Duration::from_secs(10));
-        }
-        #[cfg(test)]
-        if let Some(probe) = spawning {
-            let _ = probe.send(self.shared.state.try_lock().is_ok());
-        }
-        let handle =
-            nabedra_rt::task::spawn_on(&runtime, invocation.run(storage, deadline, activated));
-        self.shared
-            .state
-            .lock()
-            .unwrap()
-            .payload
-            .proof
-            .publish_handle(&ticket, handle);
-        // A waiter that inspected the empty placeholder has no handle waker yet.
-        self.shared.reap_wake.0.notify_waiters();
-        let _ = activate.send(());
-        Ok(ticket)
-    }
-    /// The ordinary publisher and registered drain cycles share one writer for
-    /// this boot, preserving heartbeat sequence and conditional-write ownership.
-    pub(super) fn heartbeat_writer(
-        &self,
-    ) -> Arc<tokio::sync::Mutex<Option<crate::cluster::heartbeat::HeartbeatWriter>>> {
-        self.shared
-            .state
-            .lock()
-            .unwrap()
-            .payload
-            .proof
-            .heartbeat_writer()
-    }
-    pub(super) async fn wait_proof(
-        &self,
-        ticket: &super::drain_observation::ProofTicket,
-    ) -> std::result::Result<(), super::drain_observation::ProofError> {
-        loop {
-            let notified = self.shared.reap_wake.0.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            reap_shared(&self.shared, None);
-            if self
-                .shared
-                .state
-                .lock()
-                .unwrap()
-                .payload
-                .proof
-                .status(ticket)?
-            {
-                return Ok(());
-            }
-            notified.await;
-        }
-    }
-    pub(super) fn take_proof(
-        &self,
-        ticket: &super::drain_observation::ProofTicket,
-        observer: &ControlKey,
-    ) -> Option<super::drain_observation::ReapedProof> {
-        let state = self.shared.state.lock().unwrap();
-        if state.payload.pending_releases != 0 {
-            return None;
-        }
-        state.payload.proof.take(ticket, observer)
-    }
-}
-
-impl PayloadOwners {
-    #[allow(dead_code)] // Local producer; HTTP integration is a later owner.
     pub(super) fn finish_drain(
         &self,
-        proof: super::drain_observation::ReapedProof,
+        sample: super::admission::BarrierSample,
     ) -> std::result::Result<super::admission::DrainObservation, super::admission::DrainRefusal>
     {
-        super::admission::DrainObservation::finish(&self.shared.state, proof)
+        super::admission::DrainObservation::finish(&self.shared.state, sample)
     }
 }
 

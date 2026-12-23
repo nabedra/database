@@ -12,9 +12,24 @@ pub(crate) struct Owner {
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OwnershipChange {
-    Acquire { process_id: Uuid },
+    Acquire {
+        process_id: Uuid,
+    },
+    /// For an API on a machine that joined the database by itself. `instead_of` is an owner whose
+    /// machine looks dead: its lease is taken before it ends. If it lives after all, it finds
+    /// another epoch at its next change, and every change it still sends loses against that.
+    Lead {
+        process_id: Uuid,
+        machine: Uuid,
+        instead_of: Option<Owner>,
+    },
     Renew(Owner),
     Release(Owner),
+    /// Nothing is left to do. `cleaned_ms` tells the others what they need not clean up after.
+    Rest {
+        owner: Owner,
+        cleaned_ms: u64,
+    },
 }
 /// Construct validated metadata only. The caller supplies one fresh random UUID
 /// shared with later guard admission and store preparation. A candidate cannot
@@ -33,15 +48,29 @@ pub(crate) fn ownership_candidate(
     }
     let old = &root.controller;
     let controller = match change {
-        OwnershipChange::Acquire { process_id } => {
+        OwnershipChange::Acquire { process_id } | OwnershipChange::Lead { process_id, .. } => {
+            let (machine, instead_of) = match change {
+                OwnershipChange::Lead {
+                    machine,
+                    instead_of,
+                    ..
+                } => (Some(machine), instead_of),
+                _ => (None, None),
+            };
+            let holder = old.owner_id.map(|process_id| Owner {
+                process_id,
+                epoch: old.epoch,
+            });
             if old.lease_state == LeaseState::Held
                 && (old.owner_id == Some(process_id)
-                    || old.lease_until_ms.is_some_and(|until| unix_ms < until))
+                    || (old.lease_until_ms.is_some_and(|until| unix_ms < until)
+                        && (instead_of.is_none() || instead_of != holder)))
             {
                 return Err(StorageError::Conflict);
             }
             Controller {
                 owner_id: Some(process_id),
+                machine,
                 epoch: old
                     .epoch
                     .checked_add(1)
@@ -52,9 +81,12 @@ pub(crate) fn ownership_candidate(
                         .checked_add(root.timing.lease_ms)
                         .ok_or(StorageError::LimitExceeded)?,
                 ),
+                cleaned_ms: old.cleaned_ms,
             }
         }
-        OwnershipChange::Renew(owner) | OwnershipChange::Release(owner) => {
+        OwnershipChange::Renew(owner)
+        | OwnershipChange::Release(owner)
+        | OwnershipChange::Rest { owner, .. } => {
             if old.lease_state != LeaseState::Held
                 || old.owner_id != Some(owner.process_id)
                 || old.epoch != owner.epoch
@@ -76,9 +108,16 @@ pub(crate) fn ownership_candidate(
                 }
                 _ => Controller {
                     owner_id: None,
+                    machine: None,
                     epoch: old.epoch,
                     lease_state: LeaseState::Released,
                     lease_until_ms: None,
+                    cleaned_ms: match change {
+                        OwnershipChange::Rest { cleaned_ms, .. } => {
+                            old.cleaned_ms.max(Some(cleaned_ms))
+                        }
+                        _ => old.cleaned_ms,
+                    },
                 },
             }
         }
@@ -380,12 +419,14 @@ impl OwnershipGuard {
         let sample = proposal.sample?;
         let deadline = proposal.deadline?;
         let owner = match proposal.change {
-            OwnershipChange::Acquire { process_id } => Some(Owner {
-                process_id,
-                epoch: expected.controller.epoch,
-            }),
+            OwnershipChange::Acquire { process_id } | OwnershipChange::Lead { process_id, .. } => {
+                Some(Owner {
+                    process_id,
+                    epoch: expected.controller.epoch,
+                })
+            }
             OwnershipChange::Renew(owner) => Some(owner),
-            OwnershipChange::Release(owner) => {
+            OwnershipChange::Release(owner) | OwnershipChange::Rest { owner, .. } => {
                 if owner.process_id != self.boot {
                     return Err(StorageError::Conflict);
                 }

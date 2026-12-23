@@ -7,7 +7,7 @@ use crate::cluster::{
     provision,
     store::{PreparedDrain, PreparedProvision},
 };
-use crate::node::queue_runtime::{Command, Reply};
+use crate::node::queue_runtime::{Command, Occupancy, Reply};
 use axum::http::Request as HttpRequest;
 use nabedra_rt::{ids, time};
 
@@ -56,7 +56,7 @@ fn exact(outcome: OwnershipOutcome) -> Result<LoadedControl> {
 impl Api {
     fn provider_authority(&self, root: &Control) -> Result<Owner> {
         let observation = OwnershipObservation::new(root).map_err(|_| unavailable())?;
-        let mut guard = self.guard.lock().unwrap();
+        let mut guard = self.lead.guard.lock().unwrap();
         guard.observe(&observation).map_err(|_| unavailable())?;
         let generation = guard.authorization_generation();
         guard
@@ -106,7 +106,7 @@ impl Api {
     ) -> Result<callback::CallbackReply> {
         let bridge = self.bridge.as_ref().ok_or_else(unavailable)?;
         // The bridge independently re-reads and verifies the current authority.
-        let current = self.load().await?;
+        let current = self.lead.load().await?;
         self.provider_authority(current.root())?;
         callback::authorize_command(&body, current.root(), &self.attached)
             .map_err(|_| unavailable())?;
@@ -150,7 +150,7 @@ impl Api {
         let confirmed = pending.confirm(&outcome).ok_or_else(unavailable)?;
         let (bytes, context) = confirmed.into_parts();
         let reply = self.callback_exchange(bytes, &context).await;
-        let loaded = self.load().await?;
+        let loaded = self.lead.load().await?;
         let candidate = match reply {
             Ok(reply) => provision::complete_start(
                 loaded.root(),
@@ -176,32 +176,58 @@ impl Api {
     ) -> Result<()> {
         let published = exact(self.provision_publish(loaded, candidate).await?)?;
         // Only complete provider termination evidence reaches this method.
-        // A heartbeat timeout cannot authorize a cold request run.
+        // A worker that does not answer cannot authorize a cold request run.
         if !published.root().nodes.is_empty()
             && published
                 .root()
                 .nodes
                 .iter()
                 .all(|n| n.state == NodeState::Stopped)
-            && !self.new_run.load(Ordering::Acquire)
+            && !self.lead.new_run.load(Ordering::Acquire)
         {
-            self.cold_start.store(true, Ordering::Release);
-            if let Err(error) = self.ensure_catalog_fence(owner).await {
+            self.lead.cold_start.store(true, Ordering::Release);
+            if let Err(error) = self.lead.ensure_catalog_fence(owner).await {
                 // A failed proof-bound transition cannot authorize a later run
                 // after another controller has acquired ownership.
-                self.cold_start.store(false, Ordering::Release);
+                self.lead.cold_start.store(false, Ordering::Release);
                 return Err(error);
             }
         }
         Ok(())
     }
+    /// Whether there is something for a provider to do, as far as this process knows. Without that
+    /// nobody asks the provider or the bucket.
+    pub(super) fn provider_waits(&self) -> bool {
+        if self.bridge.is_none() {
+            return false;
+        }
+        let Some(root) = self.lead.seen() else {
+            return true;
+        };
+        let policy = &root.policy;
+        let autoscale = policy.mode == PolicyMode::Autoscale;
+        root.intents
+            .iter()
+            .any(|i| i.outcome.is_none())
+            // A machine that stopped by itself has to be found at the provider before another one
+            // takes its place.
+            || root
+                .nodes
+                .iter()
+                .any(|n| matches!(n.state, NodeState::Draining | NodeState::Lost))
+            || provision::managed_capacity(&root).is_ok_and(|n| n != policy.desired)
+            || (autoscale
+                && (policy.desired > policy.min_nodes
+                    || self.was_asked()))
+    }
+
     /// One provider decision per turn. A failed/partial inventory blocks every
     /// launch/removal and changes only retry metadata, never queue contents.
     pub(super) async fn provider_tick(&self) -> Result<()> {
         if self.bridge.is_none() {
             return Ok(());
         }
-        let loaded = self.load().await?;
+        let loaded = self.lead.load().await?;
         let root = loaded.root();
         let owner = self.provider_authority(root)?;
         if now_ms() < root.scheduler.backoff_until_ms {
@@ -339,7 +365,7 @@ impl Api {
         // its cold-run fence. Missing inventory is not termination evidence.
         if !root.nodes.is_empty()
             && root.nodes.iter().all(|n| n.state == NodeState::Stopped)
-            && !self.new_run.load(Ordering::Acquire)
+            && !self.lead.new_run.load(Ordering::Acquire)
             && root.nodes.iter().all(|n| {
                 inventory.records().iter().any(|r| {
                     r.node_id() == n.node_id
@@ -348,11 +374,11 @@ impl Api {
                 })
             })
         {
-            self.cold_start.store(true, Ordering::Release);
-            if let Err(error) = self.ensure_catalog_fence(owner).await {
+            self.lead.cold_start.store(true, Ordering::Release);
+            if let Err(error) = self.lead.ensure_catalog_fence(owner).await {
                 // A failed proof-bound transition cannot authorize a later run
                 // after another controller has acquired ownership.
-                self.cold_start.store(false, Ordering::Release);
+                self.lead.cold_start.store(false, Ordering::Release);
                 return Err(error);
             }
             return Ok(());
@@ -513,7 +539,7 @@ impl Api {
                     return Err(error);
                 }
                 // No ready receiver remains; keep admission sealed through exit.
-                self.ensure_catalog_fence(owner).await?;
+                self.lead.ensure_catalog_fence(owner).await?;
             }
         }
         Ok(())
@@ -565,7 +591,7 @@ impl Api {
         use drain::proof::{DrainCheck, DrainRound, IdlePlan};
         // Fence a relinquished last coordinator before constructing drain proof.
         // Repeating this after an API restart does not infer an empty/new run.
-        let current = self.load().await?;
+        let current = self.lead.load().await?;
         let last = current
             .root()
             .nodes
@@ -573,9 +599,9 @@ impl Api {
             .all(|n| n.state != NodeState::Ready);
         if last {
             let owner = self.provider_authority(current.root())?;
-            self.ensure_catalog_fence(owner).await?;
+            self.lead.ensure_catalog_fence(owner).await?;
         }
-        let loaded = self.load().await?;
+        let loaded = self.lead.load().await?;
         let root = loaded.root();
         let owner = self.provider_authority(root)?;
         if root.scheduler.coordinator_node == Some(node_id) {
@@ -641,7 +667,7 @@ impl Api {
             binding,
             context.auth().clone(),
             bytes,
-            &mut self.guard.lock().unwrap(),
+            &mut self.lead.guard.lock().unwrap(),
             sample().map_err(|_| unavailable())?,
         )
         .map_err(|_| unavailable())?;
@@ -678,33 +704,13 @@ impl Api {
         let bound = round
             .bind_reply(eligible, content)
             .map_err(|_| unavailable())?;
-        let binding = heartbeat_binding(root, &node)?;
-        let heartbeat = load_heartbeat(&self.storage, &binding, end)
-            .await
-            .map_err(|_| unavailable())?
-            .ok_or_else(unavailable)?;
-        let heartbeat = self
-            .observations
-            .lock()
-            .unwrap()
-            .drain_heartbeat(
-                root,
-                &binding,
-                &heartbeat,
-                time::now(),
-                Duration::from_millis(root.timing.expiry_ms),
-            )
-            .map_err(|_| unavailable())?;
         let proof = {
-            let mut observations = self.observations.lock().unwrap();
-            let mut guard = self.guard.lock().unwrap();
+            let mut guard = self.lead.guard.lock().unwrap();
             match drain::proof::check_drain_reply(
                 root,
                 owner,
                 bound,
                 self.signer.sender(),
-                heartbeat,
-                &mut observations,
                 &mut guard,
                 sample().map_err(|_| unavailable())?,
             )
@@ -715,14 +721,12 @@ impl Api {
             }
         };
         let plan = {
-            let mut observations = self.observations.lock().unwrap();
-            let mut guard = self.guard.lock().unwrap();
+            let mut guard = self.lead.guard.lock().unwrap();
             drain::proof::confirm_idle(
                 root,
                 owner,
                 proof,
                 ids::uuid_v4(),
-                &mut observations,
                 &mut guard,
                 sample().map_err(|_| unavailable())?,
             )
@@ -742,13 +746,11 @@ impl Api {
             }
         };
         let proof = {
-            let mut observations = self.observations.lock().unwrap();
-            let mut guard = self.guard.lock().unwrap();
+            let mut guard = self.lead.guard.lock().unwrap();
             proof
                 .check_live(
                     loaded.root(),
                     owner,
-                    &mut observations,
                     &mut guard,
                     sample().map_err(|_| unavailable())?,
                 )
@@ -788,13 +790,11 @@ impl Api {
             }
         };
         let proof = {
-            let mut observations = self.observations.lock().unwrap();
-            let mut guard = self.guard.lock().unwrap();
+            let mut guard = self.lead.guard.lock().unwrap();
             proof
                 .check_live(
                     loaded.root(),
                     owner,
-                    &mut observations,
                     &mut guard,
                     sample().map_err(|_| unavailable())?,
                 )
@@ -834,15 +834,13 @@ impl Api {
         let outcome = self.provision_publish(loaded, candidate).await?;
         let confirmed = pending.confirm(outcome).map_err(|_| unavailable())?;
         let (bytes, context, proof) = confirmed.into_parts();
-        let loaded = self.load().await?;
+        let loaded = self.lead.load().await?;
         let proof = {
-            let mut observations = self.observations.lock().unwrap();
-            let mut guard = self.guard.lock().unwrap();
+            let mut guard = self.lead.guard.lock().unwrap();
             proof
                 .check_live(
                     loaded.root(),
                     owner,
-                    &mut observations,
                     &mut guard,
                     sample().map_err(|_| unavailable())?,
                 )
@@ -870,7 +868,7 @@ impl Api {
             .lock()
             .unwrap()
             .remove(&invocation);
-        let loaded = self.load().await?;
+        let loaded = self.lead.load().await?;
         let candidate = match reply {
             Ok(callback::CallbackReply::Failure { code, .. })
                 if matches!(
@@ -919,13 +917,13 @@ async fn authorize(State(api): State<Arc<Api>>, request: Request) -> Response {
         let _admitted=api.controls.try_admit().map_err(|_|(503,"ownership_unavailable"))?;
         let length=http::framing(request.headers(),1024*1024,false).map_err(|_|(413,"limit_exceeded"))?.ok_or((400,"invalid_command"))?;
         let bytes=http::read_small(request.into_body(),length,deadline()).await.map_err(|_|(400,"invalid_command"))?;
-        let loaded=api.load().await.map_err(|_|(503,"ownership_unavailable"))?;
+        let loaded=api.lead.load().await.map_err(|_|(503,"ownership_unavailable"))?;
         let (invocation,owner,digest,is_stop)=callback::authorize_command(&bytes,loaded.root(),&api.attached).map_err(|_|(409,"ownership_changed"))?;
         if api.provider_authority(loaded.root()).map_err(|_|(503,"ownership_unavailable"))?!=owner{return Err((409,"ownership_changed"));}
         if is_stop {
             let proof=bridge.stops.lock().unwrap().remove(&invocation).ok_or((409,"ownership_changed"))?;
-            let mut observations=api.observations.lock().unwrap();let mut guard=api.guard.lock().unwrap();
-            proof.check_live(loaded.root(),owner,&mut observations,&mut guard,sample().map_err(|_|(503,"ownership_unavailable"))?).map_err(|_|(409,"ownership_changed"))?;
+            let mut guard=api.lead.guard.lock().unwrap();
+            proof.check_live(loaded.root(),owner,&mut guard,sample().map_err(|_|(503,"ownership_unavailable"))?).map_err(|_|(409,"ownership_changed"))?;
         }
         Ok(json!({"version":1,"invocation_id":invocation,"command_sha256":digest,"authorized":true}))
     }.await;
@@ -1022,6 +1020,26 @@ fn requested_capacity(request: &ControlRequest) -> Result<Option<u64>> {
     })
 }
 impl Api {
+    /// What a worker says of itself. `None` if it does not answer.
+    async fn occupancy(&self, root: &Control, node: &Node) -> Option<Occupancy> {
+        if !matches!(node.state, NodeState::Ready | NodeState::Draining)
+            || node.registration == Registration::Unregistered
+        {
+            return None;
+        }
+        let body = serde_json::to_vec(&Command::Occupancy).ok()?;
+        let asked =
+            crate::node::queue_transport::exchange(&self.client, &self.signer, root, node, body);
+        let bytes = time::timeout(Duration::from_secs(2), asked)
+            .await
+            .ok()?
+            .ok()?;
+        match serde_json::from_slice(&bytes).ok()? {
+            Reply::Occupancy { occupancy } => Some(occupancy),
+            _ => None,
+        }
+    }
+
     async fn control_status(&self) -> Result<serde_json::Value> {
         let end = time::now() + Duration::from_secs(5);
         let loaded = self
@@ -1033,58 +1051,22 @@ impl Api {
         if root.nodes.len() + root.intents.len() > 4096 {
             return Err(failure(ErrorCode::LimitExceeded));
         }
-        self.status_observations
-            .lock()
-            .unwrap()
-            .reconcile_members(root, time::now())
-            .map_err(|_| unavailable())?;
-        let mut nodes = Vec::with_capacity(root.nodes.len());
-        let mut all_fresh = true;
-        for node in &root.nodes {
-            let heartbeat = if matches!(node.state, NodeState::Ready | NodeState::Draining)
-                && node.registration != Registration::Unregistered
-            {
-                if let Ok(binding) = heartbeat_binding(root, node) {
-                    match load_heartbeat(&self.storage, &binding, end).await {
-                        Ok(Some(loaded)) => {
-                            let mut observations = self.status_observations.lock().unwrap();
-                            observations
-                                .observe(&binding, loaded.heartbeat(), time::now())
-                                .map_err(|_| unavailable())?;
-                            observations
-                                .status_heartbeat(
-                                    &binding,
-                                    time::now(),
-                                    Duration::from_millis(root.timing.expiry_ms),
-                                )
-                                .map_err(|_| unavailable())?
-                        }
-                        _ => {
-                            self.status_observations
-                                .lock()
-                                .unwrap()
-                                .read_failed(&binding, time::now())
-                                .map_err(|_| unavailable())?;
-                            None
-                        }
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            if matches!(node.state, NodeState::Ready | NodeState::Draining) && heartbeat.is_none() {
-                all_fresh = false;
-            }
-            let h = heartbeat.as_ref().map(|(h, _)| h);
-            nodes.push(json!({"node_id":node.node_id,"incarnation":node.incarnation,"resource_id":node.resource_id,"ownership":node.ownership,"state":node.state,
+        let answers = futures_util::future::join_all(
+            root.nodes.iter().map(|node| self.occupancy(root, node)),
+        )
+        .await;
+        let all_answer = root.nodes.iter().zip(&answers).all(|(node, answer)| {
+            answer.is_some() || !matches!(node.state, NodeState::Ready | NodeState::Draining)
+        });
+        let nodes: Vec<_> = root.nodes.iter().zip(&answers).map(|(node, answer)| {
+            let h = answer.as_ref();
+            json!({"node_id":node.node_id,"incarnation":node.incarnation,"resource_id":node.resource_id,"ownership":node.ownership,"state":node.state,
                 "operation_slots":node.operation_slots,"partition_slots":node.partition_slots,
                 "running_operations":h.map_or(0,|h|h.running_operations),"running_partitions":h.map_or(0,|h|h.running_partitions),
                 "queued_operations":h.map_or(0,|h|h.queued_operations),"queued_partitions":h.map_or(0,|h|h.queued_partitions),
-                "heartbeat_age_seconds":heartbeat.as_ref().map(|(_,age)|age.as_secs_f64()),"resources":node.resources,
-                "available_threads":h.and_then(|h|h.available_threads),"available_memory_bytes":h.and_then(|h|h.available_memory_bytes)}));
-        }
+                "answers":h.is_some(),"resources":node.resources,
+                "available_threads":h.map(|h|h.available_threads),"available_memory_bytes":h.map(|h|h.available_memory_bytes)})
+        }).collect();
         // Status observes the retained lease. It never advances or invalidates
         // the live authorization guard while another task owns a drain proof.
         let active = root.controller.lease_state == LeaseState::Held
@@ -1100,7 +1082,7 @@ impl Api {
             "capabilities":{"provision":managed,"terminate":managed,"autoscale":managed},
             "controller":{"epoch":root.controller.epoch,"active":active,"degraded":now_ms()<root.scheduler.backoff_until_ms},
             "counts":{"ready":root.nodes.iter().filter(|n|n.state==NodeState::Ready).count(),"starting":root.nodes.iter().filter(|n|n.state==NodeState::Starting).count(),"draining":root.nodes.iter().filter(|n|n.state==NodeState::Draining).count(),"lost":root.nodes.iter().filter(|n|n.state==NodeState::Lost).count()},
-            "metrics_fresh":all_fresh,"nodes":nodes,
+            "metrics_fresh":all_answer,"nodes":nodes,
             "intents":root.intents.iter().map(|i|json!({"request_id":i.request_id,"node_id":i.node_id,"resource_id":i.resource_id,"action":i.action,"state":i.state,"attempts":i.attempts,"error_code":i.error_code})).collect::<Vec<_>>()}).as_object().ok_or_else(invalid)?.clone());
         Ok(value)
     }
@@ -1121,7 +1103,7 @@ impl Api {
         // Authentication/admission happened before this single fixed budget and
         // original-byte history search. Only a proven CAS loser may recompute.
         let budget = AdminHistoryBudget::new(deadline()).map_err(|_| unavailable())?;
-        let _serial = self.changes.lock().await;
+        let _serial = self.lead.changes.lock().await;
         for _ in 0..4 {
             let loaded = self
                 .storage

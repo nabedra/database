@@ -43,7 +43,9 @@ pub(in crate::oltp_replication::authority::control) fn target_binding(
     if target.intent.worker() != request.worker
         || target.intent.run_id != authority.run_id
         || target.intent.mount.identity.cluster_id != request.group.cluster_id
-        || target.mounted_pool(request.target.pool_id).is_none_or(|mount| mount.pool_generation != request.pool_generation)
+        || target
+            .mounted_pool(request.target.pool_id)
+            .is_none_or(|mount| mount.pool_generation != request.pool_generation)
         || !target.completed(&growth)
         || !policy.zones.contains(zone)
         || policy
@@ -65,7 +67,12 @@ pub(in crate::oltp_replication::authority::control) fn failure_domains(
     old: &[ReplicaMember; 3],
     next: &[ReplicaMember; 3],
     policy: &GrowthPolicy,
-    mut registration: impl FnMut(Uuid) -> Result<Option<(DataWorkerRegistration, GrowthRecord)>, ProtocolError>,
+    mut registration: impl FnMut(
+        Uuid,
+    ) -> Result<
+        Option<(DataWorkerRegistration, GrowthRecord)>,
+        ProtocolError,
+    >,
 ) -> Result<Option<Digest>, ProtocolError> {
     let mut zones =
         |voters: &[ReplicaMember; 3]| -> Result<Option<Vec<(Uuid, String)>>, ProtocolError> {

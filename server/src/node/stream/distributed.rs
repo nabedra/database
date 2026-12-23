@@ -1045,6 +1045,7 @@ async fn handle(
     request: HttpRequest<Body>,
 ) -> Result<Response<Body>, ProtocolError> {
     let headers = request.headers().clone();
+    worker.stir();
     let root = worker.root().await?;
     let queue_transport::StreamAuthentication {
         nonce,
@@ -1097,6 +1098,9 @@ async fn handle(
     }
     if stale_term {
         return Err(wire::unavailable());
+    }
+    if expected == "stream_request" {
+        worker.caught_up(&root).await;
     }
     let (context, delivery) = match &command {
         Command::StreamRequest {

@@ -54,7 +54,8 @@ impl ControlHandle {
                     view,
                     &machine::ready_key(state.ready_generation, worker.worker_id),
                 )? == Some(worker);
-            if !operator && !holder
+            if !operator
+                && !holder
                 && !scoped_transfer_replica(view, source_group, &transition.next.group, worker)?
             {
                 return Err(unauthorized());
@@ -118,10 +119,11 @@ impl ControlHandle {
                 let state = state(view)?;
                 let completed = load::<(Uuid, AuthorityView)>(view, &completed_key(group_id))?;
                 let replayed = match completed {
-                    Some((id, epoch)) if id == transfer_id && epoch.run_id == state.ready.view.run_id => {
-                        current_placement(view, &scope, &state, group_id)?.is_some_and(|queue| {
-                            queue.view == epoch && queue.owner == worker
-                        })
+                    Some((id, epoch))
+                        if id == transfer_id && epoch.run_id == state.ready.view.run_id =>
+                    {
+                        current_placement(view, &scope, &state, group_id)?
+                            .is_some_and(|queue| queue.view == epoch && queue.owner == worker)
                     }
                     _ => false,
                 };

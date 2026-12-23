@@ -1,7 +1,7 @@
 //! Compatibility exports for worker-owned command payloads.
-pub use nabedra_oltp_types::owned::{OwnedCommand, OwnedPayload};
 #[doc(hidden)]
 pub use nabedra_oltp_types::owned::serialized_digest;
+pub use nabedra_oltp_types::owned::{OwnedCommand, OwnedPayload};
 
 #[cfg(test)]
 mod tests {

@@ -342,10 +342,9 @@ where
         let class = traffic(&self.resident.identity().kind);
         let shared = self.shared.clone();
         let mut guard = self.incoming.clone().lock_owned().await;
-        if guard
-            .as_ref()
-            .is_some_and(|incoming| nabedra_rt::time::elapsed(incoming.touched) > Duration::from_secs(60))
-        {
+        if guard.as_ref().is_some_and(|incoming| {
+            nabedra_rt::time::elapsed(incoming.touched) > Duration::from_secs(60)
+        }) {
             *guard = None;
         }
         let reply = match head.method {

@@ -1,13 +1,10 @@
 use crate::{
-    oltp::{
-        mvcc::store::ParticipantHandle,
-        pool::ByteClass,
-    },
+    oltp::{mvcc::store::ParticipantHandle, pool::ByteClass},
     oltp_replication::{
         authority::{
             control::{
-                ControlClient, ControlHandle, ControlReply, FencePending, GroupRecord, InventoryPage,
-                LocalOperatorPermit, ServiceAction,
+                ControlClient, ControlHandle, ControlReply, FencePending, GroupRecord,
+                InventoryPage, LocalOperatorPermit, ServiceAction,
             },
             status::StatusReply,
             timestamp::TimestampReply,
@@ -45,7 +42,9 @@ pub(super) async fn fence_groups(
     let shared = manager.resources();
     let mut after = None;
     loop {
-        let bytes = control.groups(fence.group_inventory_revision, after).await?;
+        let bytes = control
+            .groups(fence.group_inventory_revision, after)
+            .await?;
         let _decoded = shared.reserve_scratch(
             ByteClass::Progress,
             crate::oltp::mvcc::json_decode_budget(bytes.as_slice())?,

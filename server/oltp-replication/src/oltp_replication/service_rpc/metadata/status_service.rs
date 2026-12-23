@@ -1,16 +1,17 @@
 use super::*;
 use crate::oltp::mvcc::store::ParticipantHandle;
+use crate::oltp_replication::authority::status::identity::transaction::archive_images::MetadataArchivePage;
 use crate::oltp_replication::authority::status::identity::transaction::{
     ColdRecoveryPage, timestamp_point::mode_conflict,
 };
-use crate::oltp_replication::authority::status::identity::transaction::archive_images::MetadataArchivePage;
 use crate::oltp_replication::authority::status::{CommitPermitStatement, StatusTopology};
 use crate::oltp_replication::authority::timestamp::cold::ColdApplicationPin;
 use crate::oltp_replication::authority::{
     control::{ScopedCatalogRead, ScopedQueuePlacement, ScopedQueueTransition},
     status::{
         ArchiveCursor, CommittedArchivePage, IdentityArchiveCursor, IdentityArchivePage,
-        IdentityReservation, ScopedAdmission, ScopedTerminalReceipt, StatusArchiveCutStatement, VerifiedStatusArchiveCut,
+        IdentityReservation, ScopedAdmission, ScopedTerminalReceipt, StatusArchiveCutStatement,
+        VerifiedStatusArchiveCut,
         identity::{ScopedStatusEpoch, scoped_route_moved_failure},
     },
     timestamp::{
@@ -234,7 +235,9 @@ impl Request {
             Self::InstallPointManifest(point) => Some(point.txn.request_id),
             Self::InstallTimestampPoint { point, .. } => Some(point.binding.txn.request_id),
             Self::ProjectTimestampPoint { locator, .. }
-            | Self::ReadTimestampPointProjection { locator, .. } => Some(locator.binding.txn.request_id),
+            | Self::ReadTimestampPointProjection { locator, .. } => {
+                Some(locator.binding.txn.request_id)
+            }
             Self::Begin { txn, .. }
             | Self::Page { txn, .. }
             | Self::Seal { txn, .. }
@@ -417,23 +420,34 @@ impl StatusEndpoint {
             bytes,
         )?;
         let allowed = match header.method {
-            Method::StatusCall { operation: INSTALL_TIMESTAMP_POINT, mutation: true } => {
+            Method::StatusCall {
+                operation: INSTALL_TIMESTAMP_POINT,
+                mutation: true,
+            } => {
                 matches!(header.action, ServiceAction::ScopedQueueExecute(_))
             }
             Method::StatusCall {
                 operation: READ_TIMESTAMP_POINT_PROJECTION,
                 mutation: false,
             } => {
-                matches!(header.action, ServiceAction::Owner | ServiceAction::ScopedQueueExecute(_))
-                    || matches!(header.action, ServiceAction::TimestampProof { source_group }
+                matches!(
+                    header.action,
+                    ServiceAction::Owner | ServiceAction::ScopedQueueExecute(_)
+                ) || matches!(header.action, ServiceAction::TimestampProof { source_group }
                         if source_group == self.timestamps.group_id)
             }
             Method::StatusCall {
                 operation: TIMESTAMP_POINT_HOME,
                 mutation: false,
             }
-            | Method::StatusCall { operation: PROJECT_TIMESTAMP_POINT, mutation: true } => {
-                matches!(header.action, ServiceAction::Owner | ServiceAction::ScopedQueueExecute(_))
+            | Method::StatusCall {
+                operation: PROJECT_TIMESTAMP_POINT,
+                mutation: true,
+            } => {
+                matches!(
+                    header.action,
+                    ServiceAction::Owner | ServiceAction::ScopedQueueExecute(_)
+                )
             }
             Method::StatusCall {
                 operation: 1,
@@ -452,7 +466,10 @@ impl StatusEndpoint {
                 header.action,
                 ServiceAction::Owner | ServiceAction::ScopedQueueAdmit { .. }
             ),
-            Method::StatusCall { operation: REJECT_SCOPED_ROUTE_MOVED, mutation: true } => {
+            Method::StatusCall {
+                operation: REJECT_SCOPED_ROUTE_MOVED,
+                mutation: true,
+            } => {
                 matches!(header.action, ServiceAction::ScopedQueueReserve { .. })
             }
             Method::StatusCall {
@@ -504,17 +521,31 @@ impl StatusEndpoint {
                     | ServiceAction::ScopedQueueExecute(_)
             ),
             Method::StatusCall {
-                operation: 3..=11 | 13 | 14 | INSTALL_POINT_MANIFEST
-                    | POINT_PREPARED_PERMIT | POINT_COMMIT_DECISION,
+                operation:
+                    3..=11
+                    | 13
+                    | 14
+                    | INSTALL_POINT_MANIFEST
+                    | POINT_PREPARED_PERMIT
+                    | POINT_COMMIT_DECISION,
                 ..
             } => matches!(
                 header.action,
                 ServiceAction::Owner | ServiceAction::ScopedQueueExecute(_)
             ),
-            Method::StatusCall { operation: 32, mutation: true } => {
-                header.action == (ServiceAction::TimestampProof { source_group: self.timestamps.group_id })
+            Method::StatusCall {
+                operation: 32,
+                mutation: true,
+            } => {
+                header.action
+                    == (ServiceAction::TimestampProof {
+                        source_group: self.timestamps.group_id,
+                    })
             }
-            Method::StatusCall { operation: 33, mutation: false } => {
+            Method::StatusCall {
+                operation: 33,
+                mutation: false,
+            } => {
                 matches!(header.action, ServiceAction::ScopedQueueRead { .. })
             }
             Method::StatusCall { .. } => header.action == ServiceAction::Owner,
@@ -524,9 +555,13 @@ impl StatusEndpoint {
             || (matches!(
                 header.method,
                 Method::StatusCall {
-                    operation: INSTALL_POINT_MANIFEST | POINT_PREPARED_PERMIT | POINT_COMMIT_DECISION
-                        | INSTALL_TIMESTAMP_POINT | TIMESTAMP_POINT_HOME
-                        | PROJECT_TIMESTAMP_POINT | READ_TIMESTAMP_POINT_PROJECTION
+                    operation: INSTALL_POINT_MANIFEST
+                        | POINT_PREPARED_PERMIT
+                        | POINT_COMMIT_DECISION
+                        | INSTALL_TIMESTAMP_POINT
+                        | TIMESTAMP_POINT_HOME
+                        | PROJECT_TIMESTAMP_POINT
+                        | READ_TIMESTAMP_POINT_PROJECTION
                         | REJECT_SCOPED_ROUTE_MOVED,
                     ..
                 }
@@ -651,9 +686,18 @@ impl StatusEndpoint {
             Request::Seal { authority, txn } | Request::Permit { authority, txn } => {
                 (Some(*authority), *txn, true)
             }
-            Request::Commit { authority, txn, permit, .. }
-            | Request::PointCommitDecision { authority, txn, permit, .. }
-                if permit.statement().request == scope.request
+            Request::Commit {
+                authority,
+                txn,
+                permit,
+                ..
+            }
+            | Request::PointCommitDecision {
+                authority,
+                txn,
+                permit,
+                ..
+            } if permit.statement().request == scope.request
                 && permit.statement().read_ts == scope.read_ts =>
             {
                 (Some(*authority), *txn, true)
@@ -689,8 +733,11 @@ impl StatusEndpoint {
         }
         if !matches!(
             request,
-            Request::Begin { .. } | Request::InstallPointManifest(_) | Request::Failure { .. }
-                | Request::InstallTimestampPoint { .. } | Request::ProjectTimestampPoint { .. }
+            Request::Begin { .. }
+                | Request::InstallPointManifest(_)
+                | Request::Failure { .. }
+                | Request::InstallTimestampPoint { .. }
+                | Request::ProjectTimestampPoint { .. }
         ) {
             if !handle.scoped_transaction_matches(scope, txn).await?
                 && !matches!(
@@ -747,8 +794,12 @@ impl StatusEndpoint {
         }
         if header.action == ServiceAction::Owner
             && (binding.request.run_id == authority.run_id
-                || self.proof.control.published_cold_fence(authority, binding.request.run_id)
-                    .await?.is_none())
+                || self
+                    .proof
+                    .control
+                    .published_cold_fence(authority, binding.request.run_id)
+                    .await?
+                    .is_none())
         {
             return Err(unavailable());
         }
@@ -757,13 +808,23 @@ impl StatusEndpoint {
             self.proof.shared.clone(),
             self.transport.clone(),
             self.proof.control.clone(),
-            ServiceAction::StatusProof { source_group: group.group_id },
+            ServiceAction::StatusProof {
+                source_group: group.group_id,
+            },
         )?;
-        let proof = participant.timestamp_point_resolution(&locator, authority).await?;
-        if service_grant(&self.proof.control, session, header).await?.effective_authority != authority {
+        let proof = participant
+            .timestamp_point_resolution(&locator, authority)
+            .await?;
+        if service_grant(&self.proof.control, session, header)
+            .await?
+            .effective_authority
+            != authority
+        {
             return Err(unavailable());
         }
-        let (record, owner) = handle.apply_timestamp_point_projection(authority, proof).await?;
+        let (record, owner) = handle
+            .apply_timestamp_point_projection(authority, proof)
+            .await?;
         record.validate_for(&locator)?;
         let raw = encode(&self.proof.shared, record).await;
         drop(owner);
@@ -842,10 +903,15 @@ impl StatusEndpoint {
                     return Err(invalid());
                 };
                 if scope == point.binding.original_scope {
-                    let placement = self.proof.control.scoped_queue(&point.binding.participant.group)
-                        .await?.ok_or_else(stale_service_route)?;
+                    let placement = self
+                        .proof
+                        .control
+                        .scoped_queue(&point.binding.participant.group)
+                        .await?
+                        .ok_or_else(stale_service_route)?;
                     if placement.data_generation != scope.data_generation
-                        || ScopedTimestampEpoch::from_placement(&placement)? != point.binding.original_epoch
+                        || ScopedTimestampEpoch::from_placement(&placement)?
+                            != point.binding.original_epoch
                     {
                         return Err(stale_service_route());
                     }
@@ -855,30 +921,48 @@ impl StatusEndpoint {
                     self.proof.shared.clone(),
                     self.transport.clone(),
                     self.proof.control.clone(),
-                    ServiceAction::StatusProof { source_group: handle.identity().group_id },
+                    ServiceAction::StatusProof {
+                        source_group: handle.identity().group_id,
+                    },
                 )?;
-                timestamps.verify_timestamp_point_pin(&point.binding).await?;
+                timestamps
+                    .verify_timestamp_point_pin(&point.binding)
+                    .await?;
                 let manifest = handle.install_timestamp_point(authority, *point).await?;
                 encode(shared, manifest).await
             }
-            Request::TimestampPointHome { authority, request_id, digest } => {
+            Request::TimestampPointHome {
+                authority,
+                request_id,
+                digest,
+            } => {
                 let current_scope = match header.action {
                     ServiceAction::ScopedQueueExecute(scope) => Some(scope),
                     _ => None,
                 };
-                handle.timestamp_point_home_bytes(authority, request_id, digest, current_scope).await
+                handle
+                    .timestamp_point_home_bytes(authority, request_id, digest, current_scope)
+                    .await
             }
             Request::ReadTimestampPointProjection { authority, locator } => {
                 if locator.binding.timestamps_group != self.timestamps {
                     return Err(invalid());
                 }
-                self.topology.manifest(locator.binding.txn, locator.manifest)?;
-                handle.timestamp_point_projection_bytes(authority, *locator).await
+                self.topology
+                    .manifest(locator.binding.txn, locator.manifest)?;
+                handle
+                    .timestamp_point_projection_bytes(authority, *locator)
+                    .await
             }
             Request::ProjectTimestampPoint { authority, locator } => {
-                self.project_authoritative_point(session, header, handle, authority, *locator).await
+                self.project_authoritative_point(session, header, handle, authority, *locator)
+                    .await
             }
-            Request::ScopedQueueFenceReceipt { transition_id, previous, next } => {
+            Request::ScopedQueueFenceReceipt {
+                transition_id,
+                previous,
+                next,
+            } => {
                 if !matches!(header.action, ServiceAction::ScopedQueueFenceReceipt {
                     queue_group_id, transfer_id
                 } if transfer_id == transition_id
@@ -887,9 +971,13 @@ impl StatusEndpoint {
                 {
                     return Err(invalid());
                 }
-                encode(shared, handle.scoped_queue_fence_receipt(
-                    transition_id, previous, next,
-                ).await?).await
+                encode(
+                    shared,
+                    handle
+                        .scoped_queue_fence_receipt(transition_id, previous, next)
+                        .await?,
+                )
+                .await
             }
             Request::FenceScopedQueue {
                 group_id,
@@ -963,13 +1051,18 @@ impl StatusEndpoint {
                 let rejection = handle.reject_owner_observation(proof).await?;
                 encode(shared, rejection.into_sealed()).await
             }
-            Request::RejectScopedRouteMoved { authority, reservation, closure } => {
+            Request::RejectScopedRouteMoved {
+                authority,
+                reservation,
+                closure,
+            } => {
                 let ServiceAction::ScopedQueueReserve {
                     queue_group_id,
                     queue_generation,
                     queue_view,
                     request_id,
-                } = header.action else {
+                } = header.action
+                else {
                     return Err(invalid());
                 };
                 let epoch = ScopedStatusEpoch {
@@ -979,12 +1072,13 @@ impl StatusEndpoint {
                 };
                 if request_id != reservation.request_id
                     || queue_view.run_id != authority.run_id
-                    || reservation.scoped != Some(ScopedAdmission {
-                        protocol_version: ScopedAdmission::VERSION,
-                        queue_group_id,
-                        queue_generation,
-                        status_group_id: handle.identity().group_id,
-                    })
+                    || reservation.scoped
+                        != Some(ScopedAdmission {
+                            protocol_version: ScopedAdmission::VERSION,
+                            queue_group_id,
+                            queue_generation,
+                            status_group_id: handle.identity().group_id,
+                        })
                     || closure.reservation != reservation
                     || closure.failure != ScopedAdmissionFailure::ScopeSuperseded
                 {
@@ -995,14 +1089,17 @@ impl StatusEndpoint {
                     shared.clone(),
                     self.transport.clone(),
                     self.proof.control.clone(),
-                    ServiceAction::StatusProof { source_group: handle.identity().group_id },
+                    ServiceAction::StatusProof {
+                        source_group: handle.identity().group_id,
+                    },
                 )?;
                 timestamps.verify_scoped_admission_closure(&closure).await?;
                 let grant = service_grant(&self.proof.control, session, header).await?;
                 if grant.owner != Some(session.remote()) || grant.effective_authority != authority {
                     return Err(stale_service_route());
                 }
-                let rejection = handle.with_scoped_epoch(epoch)
+                let rejection = handle
+                    .with_scoped_epoch(epoch)
                     .record_scoped_route_moved(authority, reservation, closure)
                     .await?;
                 encode(shared, rejection).await
@@ -1026,12 +1123,13 @@ impl StatusEndpoint {
                         _ => return Err(unavailable()),
                     };
                     if reservation.original_run != queue_view.run_id
-                        || reservation.scoped != Some(ScopedAdmission {
-                            protocol_version: ScopedAdmission::VERSION,
-                            queue_group_id,
-                            queue_generation,
-                            status_group_id: handle.identity().group_id,
-                        })
+                        || reservation.scoped
+                            != Some(ScopedAdmission {
+                                protocol_version: ScopedAdmission::VERSION,
+                                queue_group_id,
+                                queue_generation,
+                                status_group_id: handle.identity().group_id,
+                            })
                     {
                         return Err(unavailable());
                     }
@@ -1227,7 +1325,10 @@ impl StatusEndpoint {
             } => {
                 let inline = matches!(
                     header.method,
-                    Method::StatusCall { operation: POINT_COMMIT_DECISION, .. }
+                    Method::StatusCall {
+                        operation: POINT_COMMIT_DECISION,
+                        ..
+                    }
                 );
                 if inline && permit.statement().manifest.participant_count != 1 {
                     return Err(invalid());
@@ -1314,8 +1415,7 @@ impl StatusEndpoint {
             }
             Request::Inspect { txn } => {
                 #[cfg(any(test, feature = "test-hooks"))]
-                if lose_status_inspection(txn.request_id).await
-                {
+                if lose_status_inspection(txn.request_id).await {
                     return Err(unavailable());
                 }
                 encode(shared, handle.inspect_transaction(txn).await?).await
@@ -1367,51 +1467,91 @@ impl StatusEndpoint {
                 encode(shared, handle.fence(transition_id, expected, next).await?).await
             }
             Request::RecordScopedRetirement { statement } => {
-                let placement = self.proof.control.scoped_queue_by_id(statement.epoch.queue_group_id)
-                    .await?.ok_or_else(unavailable)?;
+                let placement = self
+                    .proof
+                    .control
+                    .scoped_queue_by_id(statement.epoch.queue_group_id)
+                    .await?
+                    .ok_or_else(unavailable)?;
                 statement.for_placement(&placement)?;
                 let timestamps = TimestampClient::new(
                     self.timestamps.clone(),
                     shared.clone(),
                     self.transport.clone(),
                     self.proof.control.clone(),
-                    ServiceAction::StatusProof { source_group: handle.identity().group_id },
+                    ServiceAction::StatusProof {
+                        source_group: handle.identity().group_id,
+                    },
                 )?;
                 let proof = timestamps.scoped_copy_proof(statement).await?;
-                let handle = handle.with_scoped_epoch(ScopedStatusEpoch::from_placement(&placement));
+                let handle =
+                    handle.with_scoped_epoch(ScopedStatusEpoch::from_placement(&placement));
                 encode(shared, handle.record_scoped_retirement(proof).await?).await
             }
-            Request::RetiredScopedReceipt { run, request_id, digest } => {
+            Request::RetiredScopedReceipt {
+                run,
+                request_id,
+                digest,
+            } => {
                 let grant = service_grant(&self.proof.control, session, header).await?;
                 if grant.ready.view.run_id != run || grant.effective_authority.run_id != run {
                     return Err(unavailable());
                 }
-                handle.scoped_terminal_receipt(None, run, request_id, digest).await
+                handle
+                    .scoped_terminal_receipt(None, run, request_id, digest)
+                    .await
             }
-            Request::PriorScopedReceipt { run, request_id, digest } => {
+            Request::PriorScopedReceipt {
+                run,
+                request_id,
+                digest,
+            } => {
                 let grant = service_grant(&self.proof.control, session, header).await?;
                 let authority = grant.effective_authority;
                 if grant.ready.view.authority() != authority || run == authority.run_id {
                     return Err(invalid());
                 }
-                let published_cold = self.proof.control.published_cold_fence(authority, run)
-                    .await?.is_some();
-                handle.prior_scoped_receipt(authority, run, request_id, digest, published_cold).await
+                let published_cold = self
+                    .proof
+                    .control
+                    .published_cold_fence(authority, run)
+                    .await?
+                    .is_some();
+                handle
+                    .prior_scoped_receipt(authority, run, request_id, digest, published_cold)
+                    .await
             }
             Request::ScopedTerminalReceipt { request_id, digest } => {
                 let ServiceAction::ScopedQueueRead {
-                    queue_group_id, queue_generation, queue_view, request_id: authorized,
-                } = header.action else {
+                    queue_group_id,
+                    queue_generation,
+                    queue_view,
+                    request_id: authorized,
+                } = header.action
+                else {
                     return Err(invalid());
                 };
-                let placement = self.proof.control.scoped_queue_by_id(queue_group_id)
-                    .await?.ok_or_else(unavailable)?;
-                if authorized != request_id || placement.queue_generation != queue_generation
-                    || placement.view != queue_view || !placement.has_holder(session.remote())
+                let placement = self
+                    .proof
+                    .control
+                    .scoped_queue_by_id(queue_group_id)
+                    .await?
+                    .ok_or_else(unavailable)?;
+                if authorized != request_id
+                    || placement.queue_generation != queue_generation
+                    || placement.view != queue_view
+                    || !placement.has_holder(session.remote())
                 {
                     return Err(invalid());
                 }
-                handle.scoped_terminal_receipt(Some(ScopedTimestampEpoch::from_placement(&placement)?), queue_view.run_id, request_id, digest).await
+                handle
+                    .scoped_terminal_receipt(
+                        Some(ScopedTimestampEpoch::from_placement(&placement)?),
+                        queue_view.run_id,
+                        request_id,
+                        digest,
+                    )
+                    .await
             }
             Request::Retire { statement } => {
                 let scope = nabedra_oltp_types::queue::QueueScope {
@@ -1539,7 +1679,8 @@ fn verify_prior_scoped_receipt(
         || reservation.original_run != run
         || digest.is_some_and(|digest| digest != reservation.digest)
         || !reservation.scoped.is_some_and(|admission| {
-            admission.protocol_version == ScopedAdmission::VERSION && admission.status_group_id == group
+            admission.protocol_version == ScopedAdmission::VERSION
+                && admission.status_group_id == group
         })
     {
         return Err(invalid());
@@ -1576,8 +1717,13 @@ impl StatusClient {
         };
         let method = request.method();
         let payload = encode(self.resources(), request).await?;
-        Ok(self.client.call_as(action, method, Some(payload)).await?
-            .decoded(&self.client.shared).await?.0)
+        Ok(self
+            .client
+            .call_as(action, method, Some(payload))
+            .await?
+            .decoded(&self.client.shared)
+            .await?
+            .0)
     }
     pub(crate) async fn cold_application_pin_settled(
         &self,
@@ -1732,12 +1878,13 @@ impl StatusClient {
             || placement.owner != self.client.transport.local_identity()
             || placement.view.run_id != authority.run_id
             || placement.view.run_id != reservation.original_run
-            || reservation.scoped != Some(ScopedAdmission {
-                protocol_version: ScopedAdmission::VERSION,
-                queue_group_id: placement.group.group_id,
-                queue_generation: placement.queue_generation,
-                status_group_id: self.identity().group_id,
-            })
+            || reservation.scoped
+                != Some(ScopedAdmission {
+                    protocol_version: ScopedAdmission::VERSION,
+                    queue_group_id: placement.group.group_id,
+                    queue_generation: placement.queue_generation,
+                    status_group_id: self.identity().group_id,
+                })
             || closure.reservation != reservation
             || closure.failure != ScopedAdmissionFailure::ScopeSuperseded
         {
@@ -1756,10 +1903,15 @@ impl StatusClient {
         };
         let method = request.method();
         let payload = encode(self.resources(), request).await?;
-        let response = self.client.call_as(action, method, Some(payload)).await
+        let response = self
+            .client
+            .call_as(action, method, Some(payload))
+            .await
             .map_err(owner_operation_uncertain)?;
         let context = response.metadata_context()?;
-        let (mut rejection, owner): (RejectedIdentity, _) = response.decoded(self.resources()).await
+        let (mut rejection, owner): (RejectedIdentity, _) = response
+            .decoded(self.resources())
+            .await
             .map_err(owner_operation_uncertain)?;
         context.status(REJECT_SCOPED_ROUTE_MOVED, &rejection)?;
         if rejection.reservation != reservation
@@ -1789,15 +1941,23 @@ impl StatusClient {
         // A fence returns the receipt stored for the same transition and command.
         if matches!(
             (&request, self.client.action),
-            (Request::InstallTimestampPoint { .. } | Request::ProjectTimestampPoint { .. },
-                ServiceAction::ScopedQueueExecute(_))
-                | (Request::RecordScopedRetirement { .. }, ServiceAction::TimestampProof { .. })
-                | (Request::PriorScopedReceipt { .. } | Request::RetiredScopedReceipt { .. }, _)
-                | (Request::Fence { .. }, _)
+            (
+                Request::InstallTimestampPoint { .. } | Request::ProjectTimestampPoint { .. },
+                ServiceAction::ScopedQueueExecute(_)
+            ) | (
+                Request::RecordScopedRetirement { .. },
+                ServiceAction::TimestampProof { .. }
+            ) | (
+                Request::PriorScopedReceipt { .. } | Request::RetiredScopedReceipt { .. },
+                _
+            ) | (Request::Fence { .. }, _)
         ) {
             let method = request.method();
             let payload = encode(self.resources(), request).await?;
-            return self.client.repeat_as(self.client.action, method, Some(payload)).await;
+            return self
+                .client
+                .repeat_as(self.client.action, method, Some(payload))
+                .await;
         }
         // Reserve returns the existing identity for the same UUID and digest.
         let converge = matches!(
@@ -1860,8 +2020,13 @@ impl StatusClient {
                 {
                     return Err(unavailable());
                 }
-                let activation = self.client.control.scoped_queue_capability().await?
-                    .activation.ok_or_else(unavailable)?;
+                let activation = self
+                    .client
+                    .control
+                    .scoped_queue_capability()
+                    .await?
+                    .activation
+                    .ok_or_else(unavailable)?;
                 let action = ServiceAction::ScopedQueueAdmit {
                     queue_group_id: binding.queue_group_id,
                     queue_generation: binding.queue_generation,
@@ -1883,7 +2048,13 @@ impl StatusClient {
         };
         let mut reply = applied.reply;
         reply.retain_owner(owner.clone());
-        Ok(crate::oltp_replication::authority::consensus::owned_applied(applied.position, reply, owner))
+        Ok(
+            crate::oltp_replication::authority::consensus::owned_applied(
+                applied.position,
+                reply,
+                owner,
+            ),
+        )
     }
     pub(crate) async fn lookup_identity(
         &self,
@@ -1985,7 +2156,11 @@ impl StatusClient {
         request: Request,
     ) -> Result<Option<ServiceResponse>, ProtocolError> {
         if matches!(self.client.action, ServiceAction::ScopedQueueExecute(_)) {
-            return self.response(request).await.map(Some).map_err(owner_operation_uncertain);
+            return self
+                .response(request)
+                .await
+                .map(Some)
+                .map_err(owner_operation_uncertain);
         }
         self.try_preferred_owner_response(request).await
     }
@@ -2127,7 +2302,8 @@ impl StatusClient {
             Err(error) if error.outcome == Outcome::Unknown => Ok(Err(error)),
             Err(error) => Err(error),
             Ok(None) => {
-                self.record_prepared(authority, group, txn, manifest).await?;
+                self.record_prepared(authority, group, txn, manifest)
+                    .await?;
                 Ok(self.commit_permit(authority, txn).await)
             }
         }
@@ -2160,13 +2336,19 @@ impl StatusClient {
                 })
                 .await?
         {
-            let context = reply.metadata_context().map_err(owner_operation_uncertain)?;
+            let context = reply
+                .metadata_context()
+                .map_err(owner_operation_uncertain)?;
             let ((statement, outcome), _): ((DecisionStatement, MutationOutcome), _) = reply
                 .decoded(self.resources())
                 .await
                 .map_err(owner_operation_uncertain)?;
             return VerifiedStatusDecision::from_point_commit(
-                context, statement, outcome, permit.statement(), stamp,
+                context,
+                statement,
+                outcome,
+                permit.statement(),
+                stamp,
             )
             .map_err(owner_operation_uncertain);
         }
@@ -2310,7 +2492,13 @@ impl StatusClient {
             .map_err(mutation_uncertain)?;
         let mut reply = applied.reply;
         reply.retain_owner(owner.clone());
-        Ok(crate::oltp_replication::authority::consensus::owned_applied(applied.position, reply, owner))
+        Ok(
+            crate::oltp_replication::authority::consensus::owned_applied(
+                applied.position,
+                reply,
+                owner,
+            ),
+        )
     }
     pub(crate) async fn failure_settled_proof(
         &self,
@@ -2350,9 +2538,16 @@ impl StatusClient {
         request_id: Uuid,
         digest: Option<Digest>,
     ) -> Result<Option<ScopedTerminalReceipt>, ProtocolError> {
-        let response = self.response(Request::RetiredScopedReceipt { run, request_id, digest }).await?;
+        let response = self
+            .response(Request::RetiredScopedReceipt {
+                run,
+                request_id,
+                digest,
+            })
+            .await?;
         let context = response.metadata_context()?;
-        let (mut receipt, owner): (Option<ScopedTerminalReceipt>, _) = response.decoded(self.resources()).await?;
+        let (mut receipt, owner): (Option<ScopedTerminalReceipt>, _) =
+            response.decoded(self.resources()).await?;
         context.status(35, &receipt)?;
         if let Some(receipt) = &mut receipt {
             receipt.validate(None, run, self.identity().group_id, request_id, digest)?;
@@ -2367,12 +2562,25 @@ impl StatusClient {
         request_id: Uuid,
         digest: Option<Digest>,
     ) -> Result<Option<IdentityLookup>, ProtocolError> {
-        let response = self.response(Request::PriorScopedReceipt { run, request_id, digest }).await?;
+        let response = self
+            .response(Request::PriorScopedReceipt {
+                run,
+                request_id,
+                digest,
+            })
+            .await?;
         let context = response.metadata_context()?;
-        let (mut identity, owner): (Option<IdentityLookup>, _) = response.decoded(self.resources()).await?;
+        let (mut identity, owner): (Option<IdentityLookup>, _) =
+            response.decoded(self.resources()).await?;
         context.status(34, &identity)?;
         if let Some(identity) = &mut identity {
-            verify_prior_scoped_receipt(identity, self.identity().group_id, run, request_id, digest)?;
+            verify_prior_scoped_receipt(
+                identity,
+                self.identity().group_id,
+                run,
+                request_id,
+                digest,
+            )?;
             identity.retain_owner(owner);
         }
         Ok(identity)
@@ -2396,10 +2604,17 @@ impl StatusClient {
         let payload = encode(self.resources(), request).await?;
         let response = self.client.call_as(action, method, Some(payload)).await?;
         let context = response.metadata_context()?;
-        let (mut receipt, owner): (Option<ScopedTerminalReceipt>, _) = response.decoded(self.resources()).await?;
+        let (mut receipt, owner): (Option<ScopedTerminalReceipt>, _) =
+            response.decoded(self.resources()).await?;
         context.status(33, &receipt)?;
         if let Some(receipt) = &mut receipt {
-            receipt.validate(Some(epoch), epoch.view.run_id, self.identity().group_id, request_id, digest)?;
+            receipt.validate(
+                Some(epoch),
+                epoch.view.run_id,
+                self.identity().group_id,
+                request_id,
+                digest,
+            )?;
             receipt.terminal.retain_owner(owner);
         }
         Ok(receipt)
@@ -2603,7 +2818,9 @@ impl StatusService for StatusClient {
         request_id: Uuid,
         digest: Option<Digest>,
     ) -> ConsensusFuture<'a, Option<ScopedTerminalReceipt>> {
-        Box::pin(StatusClient::retired_scoped_receipt(self, run, request_id, digest))
+        Box::pin(StatusClient::retired_scoped_receipt(
+            self, run, request_id, digest,
+        ))
     }
     fn prior_scoped_receipt<'a>(
         &'a self,
@@ -2611,7 +2828,9 @@ impl StatusService for StatusClient {
         request_id: Uuid,
         digest: Option<Digest>,
     ) -> ConsensusFuture<'a, Option<IdentityLookup>> {
-        Box::pin(StatusClient::prior_scoped_receipt(self, run, request_id, digest))
+        Box::pin(StatusClient::prior_scoped_receipt(
+            self, run, request_id, digest,
+        ))
     }
     fn scoped_terminal_receipt<'a>(
         &'a self,
@@ -2619,7 +2838,9 @@ impl StatusService for StatusClient {
         request_id: Uuid,
         digest: Option<Digest>,
     ) -> ConsensusFuture<'a, Option<ScopedTerminalReceipt>> {
-        Box::pin(StatusClient::scoped_terminal_receipt(self, placement, request_id, digest))
+        Box::pin(StatusClient::scoped_terminal_receipt(
+            self, placement, request_id, digest,
+        ))
     }
     fn lookup_identity_for_scoped<'a>(
         &'a self,
@@ -2698,7 +2919,9 @@ impl StatusService for StatusClient {
             let status = self.identity();
             if placement.group.cluster_id != status.cluster_id
                 || placement.group.database != status.database
-                || !placement.members.contains(&self.client.transport.local_identity())
+                || !placement
+                    .members
+                    .contains(&self.client.transport.local_identity())
                 || request_id.is_nil()
             {
                 return Err(invalid());
@@ -2715,10 +2938,14 @@ impl StatusService for StatusClient {
                 queue_view: placement.view,
                 request_id,
             };
-            let request = Request::Lookup { request_id, digest: Some(digest) };
+            let request = Request::Lookup {
+                request_id,
+                digest: Some(digest),
+            };
             let method = request.method();
             let payload = encode(self.resources(), request).await?;
-            let (reservation, _owner): (IdentityReservation, _) = self.client
+            let (reservation, _owner): (IdentityReservation, _) = self
+                .client
                 .call_as(action, method, Some(payload))
                 .await?
                 .decoded(self.resources())
@@ -2757,7 +2984,13 @@ impl StatusService for StatusClient {
         reservation: IdentityReservation,
         closure: &'a ScopedAdmissionClosure,
     ) -> ConsensusFuture<'a, RejectedIdentity> {
-        Box::pin(StatusClient::reject_scoped_route_moved(self, placement, authority, reservation, closure))
+        Box::pin(StatusClient::reject_scoped_route_moved(
+            self,
+            placement,
+            authority,
+            reservation,
+            closure,
+        ))
     }
     fn rejected_identity<'a>(
         &'a self,
@@ -2787,28 +3020,42 @@ impl StatusService for StatusClient {
             let ServiceAction::ScopedQueueExecute(scope) = self.client.action else {
                 return Err(invalid());
             };
-            if self.identity() != &point.binding.status_group || !point.binding.matches_scope(scope) {
+            if self.identity() != &point.binding.status_group || !point.binding.matches_scope(scope)
+            {
                 return Err(invalid());
             }
             let expected = point.manifest()?;
-            let locator = TimestampDecisionLocator { binding: point.binding.clone(), manifest: expected };
+            let locator = TimestampDecisionLocator {
+                binding: point.binding.clone(),
+                manifest: expected,
+            };
             let outcome = point.outcome.clone();
             let request_id = point.binding.txn.request_id;
             let digest = point.binding.request.digest;
-            let result = nabedra_rt::time::timeout(SERVICE_CONVERGENCE, self.value::<ManifestRef>(
-                Request::InstallTimestampPoint { authority, point: Box::new(point) },
-            )).await;
+            let result = nabedra_rt::time::timeout(
+                SERVICE_CONVERGENCE,
+                self.value::<ManifestRef>(Request::InstallTimestampPoint {
+                    authority,
+                    point: Box::new(point),
+                }),
+            )
+            .await;
             if matches!(result, Ok(Ok((manifest, _))) if manifest == expected) {
                 return Ok(expected);
             }
-            match self.timestamp_point_home(authority, request_id, digest)
+            match self
+                .timestamp_point_home(authority, request_id, digest)
                 .await
                 .map_err(mutation_uncertain)?
             {
-                TimestampPointHome::Installed(actual) if actual.locator == locator && actual.outcome == outcome => {
+                TimestampPointHome::Installed(actual)
+                    if actual.locator == locator && actual.outcome == outcome =>
+                {
                     Ok(expected)
                 }
-                TimestampPointHome::Installed(_) | TimestampPointHome::Legacy => Err(mode_conflict()),
+                TimestampPointHome::Installed(_) | TimestampPointHome::Legacy => {
+                    Err(mode_conflict())
+                }
                 TimestampPointHome::Absent => Err(unavailable()),
             }
         })
@@ -2823,8 +3070,14 @@ impl StatusService for StatusClient {
         Box::pin(async move {
             let (mut home, owner): (TimestampPointHome, _) = nabedra_rt::time::timeout(
                 SERVICE_CONVERGENCE,
-                self.value(Request::TimestampPointHome { authority, request_id, digest }),
-            ).await.map_err(|_| unavailable())??;
+                self.value(Request::TimestampPointHome {
+                    authority,
+                    request_id,
+                    digest,
+                }),
+            )
+            .await
+            .map_err(|_| unavailable())??;
             if let TimestampPointHome::Installed(actual) = &mut home {
                 let binding = &actual.locator.binding;
                 actual.locator.validate()?;
@@ -2851,8 +3104,13 @@ impl StatusService for StatusClient {
         Box::pin(async move {
             let (record, owner): (Option<TimestampPointProjection>, _) = nabedra_rt::time::timeout(
                 SERVICE_CONVERGENCE,
-                self.value(Request::ReadTimestampPointProjection { authority, locator: Box::new(locator.clone()) }),
-            ).await.map_err(|_| unavailable())??;
+                self.value(Request::ReadTimestampPointProjection {
+                    authority,
+                    locator: Box::new(locator.clone()),
+                }),
+            )
+            .await
+            .map_err(|_| unavailable())??;
             if let Some(record) = &record {
                 record.validate_for(locator)?;
             }
@@ -2869,9 +3127,11 @@ impl StatusService for StatusClient {
             let result = nabedra_rt::time::timeout(
                 SERVICE_CONVERGENCE,
                 self.value::<TimestampPointProjection>(Request::ProjectTimestampPoint {
-                    authority, locator: Box::new(locator.clone()),
+                    authority,
+                    locator: Box::new(locator.clone()),
                 }),
-            ).await;
+            )
+            .await;
             if let Ok(Ok((record, owner))) = result {
                 record.validate_for(locator)?;
                 return Ok((record, owner));
@@ -2971,7 +3231,11 @@ impl StatusService for StatusClient {
     ) -> ConsensusFuture<'a, Result<SealedCommitPermit, ProtocolError>> {
         Box::pin(async move {
             StatusClient::prepare_point_permit(
-                self, authority, participant.identity().clone(), txn, manifest,
+                self,
+                authority,
+                participant.identity().clone(),
+                txn,
+                manifest,
             )
             .await
         })
@@ -3065,6 +3329,11 @@ async fn lose_status_inspection(request: Uuid) -> bool {
     {
         return false;
     }
-    crate::oltp::test_hooks::transaction_checkpoint("status-inspect-unavailable", request, &request).await;
+    crate::oltp::test_hooks::transaction_checkpoint(
+        "status-inspect-unavailable",
+        request,
+        &request,
+    )
+    .await;
     true
 }

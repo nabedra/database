@@ -1,10 +1,7 @@
 //! Named metadata operations shared by hosted and remote services.
 use super::*;
 use crate::oltp::{
-    mvcc::{
-        CanonicalJson,
-        store::ParticipantHandle,
-    },
+    mvcc::{CanonicalJson, store::ParticipantHandle},
     pool::{ChargedBytes, ScratchLease, WorkerSharedResources},
 };
 use crate::oltp_replication::authority::timestamp::VerifiedPinRelease;
@@ -436,7 +433,9 @@ impl StatusService for StatusHandle {
         authority: Authority,
         point: TimestampPointManifest,
     ) -> ConsensusFuture<'a, ManifestRef> {
-        Box::pin(StatusHandle::install_timestamp_point(self, authority, point))
+        Box::pin(StatusHandle::install_timestamp_point(
+            self, authority, point,
+        ))
     }
     fn timestamp_point_home<'a>(
         &'a self,
@@ -444,7 +443,9 @@ impl StatusService for StatusHandle {
         request_id: Uuid,
         digest: Digest,
     ) -> ConsensusFuture<'a, TimestampPointHome> {
-        Box::pin(StatusHandle::timestamp_point_home(self, authority, request_id, digest))
+        Box::pin(StatusHandle::timestamp_point_home(
+            self, authority, request_id, digest,
+        ))
     }
     fn timestamp_point_projection<'a>(
         &'a self,

@@ -260,7 +260,6 @@ record!(DrainReply {
     drain_id: Uuid,
     barrier: bool,
     idle: bool,
-    heartbeat_sequence: Number,
 });
 record!(Enrollment {
  #[serde(default, skip_serializing_if="Option::is_none")]
@@ -524,7 +523,7 @@ small!(ReadinessReply, v, v.initialized);
 small!(Dependency, v, true);
 small!(DependencyCloseReply, v, true);
 small!(Drain, v, true);
-small!(DrainReply, v, v.barrier && v.heartbeat_sequence.0 > 0);
+small!(DrainReply, v, v.barrier);
 small!(EnrollmentReply, v, hex_ok(&v.api_public_key, 64));
 small!(EnrollmentUnsigned, v, v.valid());
 small!(Enrollment, v, v.unsigned().valid() && hex_ok(&v.proof, 128));
@@ -723,7 +722,6 @@ access!(DrainReply {
  drain_id: Uuid => |s: &DrainReply| s.drain_id,
  barrier: bool => |s: &DrainReply| s.barrier,
  idle: bool => |s: &DrainReply| s.idle,
- heartbeat_sequence: u64 => |s: &DrainReply| s.heartbeat_sequence.0,
 });
 access!(EnrollmentReply {
  cluster_id: Uuid => |s: &EnrollmentReply| s.cluster_id,
@@ -751,7 +749,6 @@ impl DrainReply {
             drain_id: observation.drain_id(),
             barrier: true,
             idle: observation.idle(),
-            heartbeat_sequence: Number(observation.sequence()),
         }
     }
 }

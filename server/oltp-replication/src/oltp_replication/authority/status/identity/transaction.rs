@@ -5,7 +5,6 @@ use super::super::{
     VerifiedSettlement, VerifiedStatusDecision,
 };
 use super::*;
-use nabedra_oltp_types::authority::manifest_root_step as root_step;
 use crate::oltp::{
     mvcc::{
         CanonicalJson,
@@ -13,6 +12,7 @@ use crate::oltp::{
     },
     pool::ExecutionClass,
 };
+use nabedra_oltp_types::authority::manifest_root_step as root_step;
 
 const TXNS: &[u8] = b"status/txn/";
 mod archive;
@@ -20,12 +20,15 @@ mod archive;
 pub mod archive_images;
 mod cold;
 pub(crate) mod timestamp_point;
-pub(crate) use archive::{ArchiveCursor, ArchivedIdentity, CommittedArchivePage, IdentityArchiveCursor, IdentityArchivePage, StatusArchiveCutStatement, VerifiedStatusArchiveCut};
-#[doc(hidden)]
-pub use nabedra_oltp_types::authority::ArchivedIdentityDisposition;
 pub(crate) use archive::ArchivedDecision;
+pub(crate) use archive::{
+    ArchiveCursor, ArchivedIdentity, CommittedArchivePage, IdentityArchiveCursor,
+    IdentityArchivePage, StatusArchiveCutStatement, VerifiedStatusArchiveCut,
+};
 #[doc(hidden)]
 pub use cold::ColdRecoveryPage;
+#[doc(hidden)]
+pub use nabedra_oltp_types::authority::ArchivedIdentityDisposition;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[doc(hidden)]
@@ -116,9 +119,9 @@ pub(super) fn verify_settled_terminal_in_apply(
 ) -> Result<(), ProtocolError> {
     let state: Transaction = load(tx, &txn_key(b't', decision.txn, &[]))?.ok_or_else(unknown)?;
     if state.resolved != state.expected
-        || state.settled_at.is_none_or(|position| {
-            position.term == 0 || position.index < decision.decided_at.index
-        })
+        || state
+            .settled_at
+            .is_none_or(|position| position.term == 0 || position.index < decision.decided_at.index)
     {
         return Err(unknown());
     }
@@ -155,7 +158,14 @@ pub(super) fn has_transaction(
 }
 
 fn transaction_prefix(request_id: Uuid) -> Vec<u8> {
-    let mut prefix = txn_key(b't', TxnId { request_id, attempt: 0 }, &[]);
+    let mut prefix = txn_key(
+        b't',
+        TxnId {
+            request_id,
+            attempt: 0,
+        },
+        &[],
+    );
     prefix.truncate(prefix.len() - 8);
     prefix
 }
@@ -933,13 +943,22 @@ impl StatusHandle {
                 let authority: Authority = read(view, STATE)?.ok_or_else(unknown)?;
                 let state: Transaction =
                     read(view, &txn_key(b't', txn, &[]))?.ok_or_else(unknown)?;
-                if let Some(home) = read::<LocatedTimestampManifest>(view, &home_key(txn.request_id))? {
+                if let Some(home) =
+                    read::<LocatedTimestampManifest>(view, &home_key(txn.request_id))?
+                {
                     if home.locator.binding.txn != txn {
                         return Err(unknown());
                     }
                     let identity = read::<IdentityRecord>(view, &key(IDENTITIES, txn.request_id))?
                         .ok_or_else(unknown)?;
-                    projection::verify_in_read(view, &scope, &identity, &home, authority, Some(barrier.applied))?;
+                    projection::verify_in_read(
+                        view,
+                        &scope,
+                        &identity,
+                        &home,
+                        authority,
+                        Some(barrier.applied),
+                    )?;
                 }
                 view.encode(&(authority, state))
             })
@@ -993,12 +1012,13 @@ impl StatusHandle {
     ) -> Result<VerifiedStatusDecision, ProtocolError> {
         let txn = permit.statement().txn;
         let manifest = permit.statement().manifest;
-        let applied = self.submit(StatusCommand::DecideCommit {
-            authority,
-            permit,
-            stamp,
-        })
-        .await?;
+        let applied = self
+            .submit(StatusCommand::DecideCommit {
+                authority,
+                permit,
+                stamp,
+            })
+            .await?;
         if applied.reply == StatusReply::Rejected(StatusFault::TransitionConflict) {
             return Err(timestamp_point::mode_conflict());
         }
@@ -1013,13 +1033,14 @@ impl StatusHandle {
         reason: AbortReason,
         error: ProtocolError,
     ) -> Result<VerifiedStatusDecision, ProtocolError> {
-        let applied = self.submit(StatusCommand::Abort {
-            authority,
-            txn,
-            reason,
-            outcome: MutationOutcome::failure(error)?,
-        })
-        .await?;
+        let applied = self
+            .submit(StatusCommand::Abort {
+                authority,
+                txn,
+                reason,
+                outcome: MutationOutcome::failure(error)?,
+            })
+            .await?;
         if applied.reply == StatusReply::Rejected(StatusFault::TransitionConflict) {
             return Err(timestamp_point::mode_conflict());
         }

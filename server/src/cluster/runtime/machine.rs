@@ -67,10 +67,11 @@ pub(super) async fn told(
 impl Api {
     /// Takes a machine out of the work: no new parts, and another coordinator if it was that.
     async fn drain_machine(&self, node_id: Uuid) -> Result<()> {
-        let owner = self.ownership().await?;
+        let _work = self.lead.work.read().await;
+        let owner = self.lead.ownership().await?;
         {
-            let _serial = self.changes.lock().await;
-            let loaded = self.load().await?;
+            let _serial = self.lead.changes.lock().await;
+            let loaded = self.lead.load().await?;
             let root = loaded.root();
             let holds = |n: &&crate::cluster::member::Node| {
                 n.state == NodeState::Ready && n.registration == Registration::Verified
@@ -95,21 +96,22 @@ impl Api {
                 _ => self.drain_now(loaded, owner, node_id).await?,
             }
         }
-        self.ensure_catalog_fence(owner).await.map(|_| ())
+        self.lead.ensure_catalog_fence(owner).await.map(|_| ())
     }
 
     async fn worker_gone(&self, node_id: Uuid, incarnation: Uuid) -> Result<()> {
-        let owner = self.ownership().await?;
+        let _work = self.lead.work.read().await;
+        let owner = self.lead.ownership().await?;
         {
-            let _serial = self.changes.lock().await;
-            let loaded = self.load().await?;
+            let _serial = self.lead.changes.lock().await;
+            let loaded = self.lead.load().await?;
             let root = loaded.root().clone();
             let gone = departed_candidate(&root, owner, node_id, incarnation, ids::uuid_v4())
                 .map_err(|_| unavailable())?;
             let Some(gone) = gone else { return Ok(()) };
-            self.publish(loaded, gone).await?;
-            self.note_loss(&root, node_id);
+            self.lead.publish(loaded, gone).await?;
+            self.lead.note_loss(&root, node_id);
         }
-        self.ensure_catalog_fence(owner).await.map(|_| ())
+        self.lead.ensure_catalog_fence(owner).await.map(|_| ())
     }
 }

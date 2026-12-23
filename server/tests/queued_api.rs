@@ -151,14 +151,8 @@ async fn q02_q04_f03_task_admission_precedes_acceptance_and_actor_memory_survive
         assert_eq!(pool.scheduler().usage()[0].2, base);
         drop(settlement);
         let pending_base = pool.scheduler().usage()[0].2;
-        let (accepted, actor) = submit_paused_create(
-            app.clone(),
-            engine.storage(),
-            namespace,
-            id,
-            body.clone(),
-        )
-        .await;
+        let (accepted, actor) =
+            submit_paused_create(app.clone(), engine.storage(), namespace, id, body.clone()).await;
         assert_eq!(accepted["run_id"], run.to_string());
         drop(accepted);
         assert!(
@@ -211,14 +205,8 @@ async fn q04_q05_u01_accepted_work_outlives_its_transport_and_deduplicates() {
     .unwrap();
     let id = Uuid::new_v4();
     let body = create(id, "items");
-    let (receipt, actor) = submit_paused_create(
-        app.clone(),
-        engine.storage(),
-        namespace,
-        id,
-        body.clone(),
-    )
-    .await;
+    let (receipt, actor) =
+        submit_paused_create(app.clone(), engine.storage(), namespace, id, body.clone()).await;
     let path = format!(
         "/v1/requests/{}/{}",
         receipt["run_id"].as_str().unwrap(),
@@ -458,11 +446,7 @@ async fn r05_cold_fence_prevents_a_paused_local_read_from_settling_as_success() 
     )
     .await;
     assert_eq!(status, 200);
-    let head = engine
-        .storage()
-        .load_table_head(table)
-        .await
-        .unwrap();
+    let head = engine.storage().load_table_head(table).await.unwrap();
     let read = gate_read(
         engine.storage(),
         namespace,

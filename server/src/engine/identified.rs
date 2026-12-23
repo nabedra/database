@@ -250,9 +250,15 @@ impl<B: ObjectStore + 'static> Engine<B> {
         } else {
             None
         };
+        // Whoever supplied the pin extends it.
         let result = self
-            .execute_read(request.operation, pin.or(owned_pin.as_ref()))
-            .await;
+            .storage()
+            .while_pinned(
+                owned_pin.as_ref().and_then(ReaderPin::held),
+                self.execute_read(request.operation, pin.or(owned_pin.as_ref())),
+            )
+            .await
+            .unwrap_or_else(|_| Err(crate::storage::pin_ended()));
         self.release_operation_pin(owned_pin.as_ref()).await?;
         Ok(match result {
             Ok(value) => response::encode_success(request.request_id, &value, false),

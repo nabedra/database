@@ -624,9 +624,18 @@ async fn execute_inner(
             let pin = super::queue_runtime::request_reader_pin(record, &storage)
                 .await?
                 .ok_or_else(unavailable)?;
-            // The queue owns this replicated pin across attempts. query()
+            // The queue owns this replicated pin across attempts and extends it. query()
             // drains all dispatched children before queue terminal settlement.
-            return query(peers, &storage, &pin, id, op, lease).await;
+            let storage = storage.following(&pin);
+            return query(peers, &storage, &pin, id, op, lease)
+                .await
+                .map_err(|error| {
+                    if storage.pin_ended() {
+                        crate::storage::pin_ended()
+                    } else {
+                        error
+                    }
+                });
         }
         _ => return Err(invalid()),
     };

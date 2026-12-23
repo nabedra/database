@@ -6,7 +6,7 @@ mod callback;
 pub mod configuration;
 pub(crate) mod controller;
 pub(crate) mod drain;
-pub(crate) mod heartbeat;
+pub(crate) mod leading;
 pub mod machine;
 pub mod member;
 pub(crate) mod membership;

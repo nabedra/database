@@ -77,7 +77,18 @@ impl<B: ObjectStore> Storage<B> {
         .map_err(|_| StorageError::Unavailable)?;
         check_deadline(deadline)?;
         let object = object?;
-        let root = Control::decode(&object.bytes).map_err(control_error);
+        let root = Control::decode(&object.bytes).map_err(|error| {
+            #[derive(serde::Deserialize)]
+            struct Version {
+                version: u64,
+            }
+            match serde_json::from_slice::<Version>(&object.bytes) {
+                Ok(other) if other.version != super::state::CONTROL_VERSION => {
+                    StorageError::UnsupportedCatalog
+                }
+                _ => control_error(error),
+            }
+        });
         check_deadline(deadline)?;
         let root = root?;
         if object.etag.is_empty() {

@@ -291,5 +291,4 @@ mod tests {
         // A parallel test may panic outside every world meanwhile, which every watch records.
         assert!(watch.finish().contains(&"kept".to_owned()));
     }
-
 }

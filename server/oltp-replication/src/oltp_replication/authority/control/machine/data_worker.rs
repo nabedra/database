@@ -158,8 +158,9 @@ pub(super) fn publish_mount(
         return Ok(Some(Fault::Unauthorized));
     }
     if let Some(added) = &registration.replacement {
-        let claim = load::<GrowthRecord>(tx, &super::super::growth::key(registration.intent.claim_id))?
-            .ok_or_else(unknown)?;
+        let claim =
+            load::<GrowthRecord>(tx, &super::super::growth::key(registration.intent.claim_id))?
+                .ok_or_else(unknown)?;
         return super::replacement::publish(tx, state, pending, &claim, added);
     }
     match super::super::growth::apply(

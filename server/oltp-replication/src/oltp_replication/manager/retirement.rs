@@ -95,13 +95,25 @@ impl ReplicaRetirementPermit {
     async fn verify_publication(&self) -> Result<(), ProtocolError> {
         let valid = match &self.publication {
             RetirementPublication::Local(control) => {
-                control.group(self.published.identity.group_id).await?.as_ref() == Some(&self.published)
+                control
+                    .group(self.published.identity.group_id)
+                    .await?
+                    .as_ref()
+                    == Some(&self.published)
             }
-            RetirementPublication::Remote { control, binding, .. } => {
-                let view = control.remote_replica_move(self.published.generation).await?;
+            RetirementPublication::Remote {
+                control, binding, ..
+            } => {
+                let view = control
+                    .remote_replica_move(self.published.generation)
+                    .await?;
                 view.eligible
                     && view.plan.binding()? == *binding
-                    && view.plan.remote_source.as_ref().is_some_and(|source| source.worker == self.worker)
+                    && view
+                        .plan
+                        .remote_source
+                        .as_ref()
+                        .is_some_and(|source| source.worker == self.worker)
                     && view.plan.removed() == Some(&self.removed)
                     && matches!(&view.plan.phase, ReplicaMovePhase::Published { placement, .. }
                         if placement == &self.published)
@@ -153,11 +165,17 @@ impl HostedGroupManager {
         {
             return Err(invalid());
         }
-        if let RetirementPublication::Remote { pool_generation, .. } = &permit.publication {
+        if let RetirementPublication::Remote {
+            pool_generation, ..
+        } = &permit.publication
+        {
             let pool = store.pool().clone();
-            let observed = self.resources().execute(ExecutionClass::Control, 0, 0, move || {
-                pool.observe_registered_mount()
-            }).await?;
+            let observed = self
+                .resources()
+                .execute(ExecutionClass::Control, 0, 0, move || {
+                    pool.observe_registered_mount()
+                })
+                .await?;
             if observed.expected.worker != permit.worker
                 || observed.expected.generation != *pool_generation
                 || &observed.expected.identity != store.pool().identity()

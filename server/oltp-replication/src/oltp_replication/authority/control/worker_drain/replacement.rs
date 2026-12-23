@@ -277,7 +277,10 @@ impl EksReplacementRecord {
             return Err(refused());
         };
         let candidate = &self.authorization.as_ref().ok_or_else(refused)?.candidate;
-        if self.drain_id != drain.id || candidate.drain_id != drain.id || drain.retained_eks_pool.is_some() {
+        if self.drain_id != drain.id
+            || candidate.drain_id != drain.id
+            || drain.retained_eks_pool.is_some()
+        {
             return Err(refused());
         }
         Ok(EksReplacementPermit {
