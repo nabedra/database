@@ -629,7 +629,7 @@ pub(crate) async fn create_table(
     let gateway = GATEWAYS[0];
     let id = in_node(node, async { uuid_v4() }).await;
     let payload = json!({
-        "name": name, "schema": {"id": "int64", "value": "int64"},
+        "name": name, "columns": [["id", "int"], ["value", "int"]],
         "key": "id", "format": "parquet",
     });
     let mut client = history.lock().unwrap().client();

@@ -1658,7 +1658,7 @@ fn point_key(scanned: &Scanned<'_>) -> Option<Key> {
     ((scanned.op == Op::Update) == point.values.is_some()).then_some(point.key)
 }
 
-/// Visit one row at a time, retaining only the smallest and largest keys.
+/// Visit the values of the key column, retaining only the smallest and largest keys.
 fn row_keys(scanned: &Scanned<'_>, table: &TableRoute) -> Option<RouteKeys> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -1674,13 +1674,26 @@ fn row_keys(scanned: &Scanned<'_>, table: &TableRoute) -> Option<RouteKeys> {
         #[allow(dead_code)]
         table_id: Uuid,
         #[serde(borrow)]
-        rows: &'a RawValue,
+        columns: Vec<std::borrow::Cow<'a, str>>,
+        #[serde(borrow)]
+        values: Vec<&'a RawValue>,
     }
     let raw = scanned.payload.get();
     if scanned.op == Op::InsertMany {
         let many: Many<'_> = serde_json::from_str(raw).ok()?;
-        let mut decoder = serde_json::Deserializer::from_str(many.rows.get());
-        let keys = serde::Deserializer::deserialize_seq(&mut decoder, Rows(table)).ok()??;
+        if many.columns.len() != many.values.len() {
+            return None;
+        }
+        let mut found = many
+            .columns
+            .iter()
+            .zip(&many.values)
+            .filter(|(name, _)| **name == table.key_column);
+        let (Some((_, values)), None) = (found.next(), found.next()) else {
+            return None;
+        };
+        let mut decoder = serde_json::Deserializer::from_str(values.get());
+        let keys = serde::Deserializer::deserialize_seq(&mut decoder, Keys(table)).ok()??;
         decoder.end().ok()?;
         Some(keys)
     } else {
@@ -1693,18 +1706,18 @@ fn route_row_key(raw: &str, table: &TableRoute) -> Option<Key> {
     row_key(raw, &table.key_column).filter(|key| key.validate(table.key_type).is_ok())
 }
 
-struct Rows<'t>(&'t TableRoute);
-impl<'de> serde::de::Visitor<'de> for Rows<'_> {
+struct Keys<'t>(&'t TableRoute);
+impl<'de> serde::de::Visitor<'de> for Keys<'_> {
     type Value = Option<RouteKeys>;
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("an array of rows")
+        f.write_str("an array of keys")
     }
     fn visit_seq<S: serde::de::SeqAccess<'de>>(self, mut seq: S) -> Result<Self::Value, S::Error> {
         let mut keys: Option<RouteKeys> = None;
-        while let Some(raw) = seq.next_element::<&'de RawValue>()? {
-            let Some(key) = route_row_key(raw.get(), self.0) else {
+        while let Some(key) = seq.next_element::<Key>()? {
+            if key.validate(self.0.key_type).is_err() {
                 return Ok(None);
-            };
+            }
             match &mut keys {
                 None => keys = Some(RouteKeys::single(key)),
                 Some(keys) if compare_primary(&key, &keys.anchor).is_lt() => keys.anchor = key,

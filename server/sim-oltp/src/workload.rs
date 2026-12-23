@@ -670,7 +670,7 @@ async fn smoke(
             0,
             "table.create",
             json!({
-                "name":"harness_smoke", "schema":{"id":"int64","value":"int64"},
+                "name":"harness_smoke", "columns": [["id", "int"], ["value", "int"]],
                 "key":"id", "format":"parquet",
             }),
             create_id,

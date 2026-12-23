@@ -33,7 +33,7 @@ use uuid::Uuid;
 
 use super::{
     Workload,
-    clients::Ctx,
+    clients::{self, Ctx},
     direct,
     queued_clauses::{Facts, Mark, Stop, Work},
 };
@@ -262,7 +262,7 @@ impl Req {
         Self::new(
             id,
             "table.insert_many",
-            json!({"table_id": table, "rows": json_rows}),
+            clients::insert_many(table, &json_rows),
             Value::Array(json_rows),
             &keys,
             rows,
@@ -273,7 +273,7 @@ impl Req {
         Self::new(
             id,
             "query.collect",
-            json!({"table_id": table, "query": {"select": null, "filter": null, "group_by": null, "aggregates": null, "order_by": null, "limit": null}}),
+            clients::plan(table, json!([])),
             Value::Null,
             &[],
             Vec::new(),
@@ -463,7 +463,8 @@ fn code(error: &ProtocolError) -> String {
 fn observe_rows(q: &Q, req: &Req, result: &Value, invoked: u64) {
     let seen: Vec<(i64, Option<i64>)> = match (req.name, req.body.anchor) {
         ("table.get", Some(key)) => vec![(key, result["value"].as_i64())],
-        ("query.collect", _) => rows(result)
+        ("query.collect", _) => clients::answered(result)
+            .unwrap_or_default()
             .into_iter()
             .map(|(key, value)| (key, Some(value)))
             .collect(),
@@ -2762,10 +2763,10 @@ fn mops(op: &Logical, universe: &BTreeSet<i64>) -> Option<(Value, Value)> {
         }
         "query.collect" => {
             let found: BTreeMap<i64, Value> = result
-                .and_then(Value::as_array)
+                .and_then(clients::answered)
+                .unwrap_or_default()
                 .into_iter()
-                .flatten()
-                .filter_map(|row| Some((row["id"].as_i64()?, row["value"].clone())))
+                .map(|(key, value)| (key, json!(value)))
                 .collect();
             let read = |value: Option<&Value>, key: i64| {
                 json!(["r", key, value.cloned().unwrap_or(Value::Null)])

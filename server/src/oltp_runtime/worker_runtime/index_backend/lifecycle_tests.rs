@@ -106,12 +106,12 @@ async fn exercise_case(case: &str) {
     .await
     .unwrap();
     let mut app = runtime.application("index-test".into()).unwrap();
-    let table:protocol::TableDescriptor=serde_json::from_value(super::tests::call(&app,"table.create",serde_json::json!({"name":"items","schema":{"id":"int64","category":"int64","price":"float64","name":"utf8"},"key":"id","format":"parquet"})).await).unwrap();
+    let table:protocol::TableDescriptor=serde_json::from_value(super::tests::call(&app,"table.create",serde_json::json!({"name":"items","columns":[["id","int"],["category","int"],["price","float"],["name","text"]],"key":"id","format":"parquet"})).await).unwrap();
     let mut rows:Vec<protocol::Row>=serde_json::from_value(serde_json::json!([{"id":1,"category":0,"price":1.0,"name":"old"},{"id":2,"category":0,"price":1.0,"name":"delete"},{"id":3,"category":1,"price":2.0,"name":"keep"}])).unwrap();
     super::tests::call(
         &app,
         "table.insert_many",
-        serde_json::json!({"table_id":table.id,"rows":rows}),
+        crate::oltp_runtime::test_wire::insert_many(table.id, serde_json::json!(rows)),
     )
     .await;
     let definition = IndexDefinition {
@@ -145,13 +145,14 @@ async fn exercise_case(case: &str) {
     nabedra_rt::time::timeout(std::time::Duration::from_secs(30), gate.entered.notified())
         .await
         .unwrap();
-    let query:protocol::Query=serde_json::from_value(serde_json::json!({"select":null,"filter":{"column":"category","op":"eq","value":0},"group_by":null,"aggregates":null,"order_by":{"column":"price","desc":true},"limit":10})).unwrap();
-    let explain = super::tests::call(
-        &app,
-        "query.explain",
-        serde_json::json!({"table_id":table.id,"query":query}),
-    )
-    .await;
+    let query = super::tests::Question {
+        condition: serde_json::json!(["eq", ["col", 1], ["int", "0"]]),
+        matches: |row| row["category"] == protocol::Scalar::Int64(0),
+        by_price: true,
+        select: None,
+        limit: Some(10),
+    };
+    let explain = super::tests::call(&app, "query.explain", query.plan(table.id)).await;
     assert!(!explain.as_str().unwrap().contains("secondary by_category"));
     let (source_pin, source) = gate.source.lock().unwrap().clone().unwrap();
     let record = IndexRecord {
@@ -194,7 +195,7 @@ async fn exercise_case(case: &str) {
         )
         .await;
         rows.push(row);
-        super::tests::check(&app, &table, &rows, query.clone()).await;
+        super::tests::check(&app, &table, &rows, &query).await;
     }
     building.abort();
     assert!(building.await.unwrap_err().is_cancelled());
@@ -323,13 +324,8 @@ async fn exercise_case(case: &str) {
         .unwrap();
     assert_eq!(closed.pin(), source_pin);
     if case != "drop" {
-        super::tests::check(&app, &table, &rows, query.clone()).await;
-        let explain = super::tests::call(
-            &app,
-            "query.explain",
-            serde_json::json!({"table_id":table.id,"query":query}),
-        )
-        .await;
+        super::tests::check(&app, &table, &rows, &query).await;
+        let explain = super::tests::call(&app, "query.explain", query.plan(table.id)).await;
         assert!(explain.as_str().unwrap().contains("secondary by_category"));
         if case == "resume" {
             let ready_record = IndexRecord {
@@ -392,13 +388,8 @@ async fn exercise_case(case: &str) {
                 panic!("retired index metadata missing");
             };
             assert!(matches!(current.phase, IndexPhase::Retired { .. }));
-            super::tests::check(&app, &table, &rows, query.clone()).await;
-            let explain = super::tests::call(
-                &app,
-                "query.explain",
-                serde_json::json!({"table_id":table.id,"query":query}),
-            )
-            .await;
+            super::tests::check(&app, &table, &rows, &query).await;
+            let explain = super::tests::call(&app, "query.explain", query.plan(table.id)).await;
             assert!(!explain.as_str().unwrap().contains("secondary by_category"));
         }
     }

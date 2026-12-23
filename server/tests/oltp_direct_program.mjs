@@ -14,7 +14,7 @@ const { values: args } = parseArgs({
     orm: { type: "string" },
   },
 })
-const { Database, NabedraError } = await import(args.orm)
+const { Database, NabedraError, ValidationError } = await import(args.orm)
 
 function decode(value) {
   if (Array.isArray(value)) return value.map(decode)
@@ -73,7 +73,9 @@ for (const section of program.sections) {
       outcome = { ok: operation === "insert_many" ? { $count: String(value) } : canonical(value) }
     } catch (error) {
       if (!(error instanceof NabedraError)) throw error
-      outcome = { error: error.constructor.name, code: error.code, outcome: error.outcome }
+      // A value that the ORM refuses by itself: QueryError here, its parent ValidationError in Python.
+      const kind = error instanceof ValidationError ? ValidationError : error.constructor
+      outcome = { error: kind.name, code: error.code, outcome: error.outcome }
     }
     results.push({ section: section.name, operation, ...outcome })
   }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::oltp_runtime::test_wire::{insert_many, plan, rows as answered};
 use axum::{
     Router,
     body::{Body, to_bytes},
@@ -92,7 +93,7 @@ async fn o12_u01_protected_index_management_uses_exact_catalog_job() {
         ).await.unwrap();
         let app = runtime.application_with_admin(DATA.into(), ADMIN.into()).unwrap();
         let table = data(&app, "table.create", json!({
-            "name":"items", "schema":{"id":"int64", "category":"int64", "label":"utf8"},
+            "name":"items", "columns":[["id","int"],["category","int"],["label","text"]],
             "key":"id", "format":"parquet",
         })).await;
         let table = table["id"].clone();
@@ -121,9 +122,9 @@ async fn o12_u01_protected_index_management_uses_exact_catalog_job() {
         assert_eq!(admin(&app, nabedra_rt::ids::uuid_v4(), resume, forged).await.0, StatusCode::BAD_REQUEST);
         assert_eq!(admin(&app, nabedra_rt::ids::uuid_v4(), status, selector.clone()).await.0, StatusCode::NOT_FOUND);
 
-        assert_eq!(data(&app, "table.insert_many", json!({"table_id":table,"rows":[
+        assert_eq!(data(&app, "table.insert_many", insert_many(&table, json!([
             {"id":1,"category":7,"label":"old"}, {"id":2,"category":7,"label":"keep"},
-        ]})).await, json!(2));
+        ]))).await, json!(2));
         let occupied = runtime.index_builds.try_admit().unwrap();
         let (code, first) = admin(&app, build_id, create, definition.clone()).await;
         assert_eq!(code, StatusCode::OK, "{first}");
@@ -138,10 +139,8 @@ async fn o12_u01_protected_index_management_uses_exact_catalog_job() {
         assert_eq!(admin(&app, nabedra_rt::ids::uuid_v4(), resume, stale).await.0, StatusCode::CONFLICT);
         assert_eq!(admin(&app, nabedra_rt::ids::uuid_v4(), resume, selector.clone()).await.0, StatusCode::TOO_MANY_REQUESTS);
 
-        let query = json!({"table_id":table,"query":{
-            "select":["id","label"],"filter":{"column":"category","op":"eq","value":7},
-            "group_by":null,"aggregates":null,"order_by":null,"limit":null,
-        }});
+        let query = plan(&table, json!([{"do":"where","all":[["eq",["col",1],["int","7"]]]},
+            {"do":"select","columns":[["id",["col",0]],["label",["col",2]]]}]));
         assert!(!data(&app, "query.explain", query.clone()).await.as_str().unwrap().contains("by_category"));
         data(&app, "table.update", json!({"table_id":table,"key":1,"values":{"label":"updated"}})).await;
         data(&app, "table.insert", json!({"table_id":table,"row":{"id":3,"category":7,"label":"inserted"}})).await;
@@ -161,7 +160,7 @@ async fn o12_u01_protected_index_management_uses_exact_catalog_job() {
         }
         assert!(data(&app, "query.explain", query.clone()).await.as_str().unwrap().contains("by_category"));
         let rows = json!([{ "id":1,"label":"updated" },{ "id":2,"label":"keep" },{ "id":3,"label":"inserted" }]);
-        assert_eq!(data(&app, "query.collect", query.clone()).await, rows);
+        assert_eq!(answered(&data(&app, "query.collect", query.clone()).await), rows);
 
         let catalog = runtime.services.catalog.participant();
         let owner = MaintenanceOwnerRef {
@@ -198,7 +197,7 @@ async fn o12_u01_protected_index_management_uses_exact_catalog_job() {
         let different_nonce = IdentityReservation { reservation_id: nabedra_rt::ids::uuid_v4(), ..reservation };
         assert!(timestamps.index_metadata_pin(authority, owner, txn, different_nonce, decision.request).await.is_err());
         assert!(!data(&app, "query.explain", query.clone()).await.as_str().unwrap().contains("by_category"));
-        assert_eq!(data(&app, "query.collect", query).await, rows);
+        assert_eq!(answered(&data(&app, "query.collect", query).await), rows);
         drop((app, live_closure, ready));
         runtime.stop_accepting();
         runtime.drain().await.unwrap();
@@ -230,12 +229,12 @@ async fn d11_o12_index_status_during_ready_publication_is_never_outcome_unknown(
         ).await.unwrap();
         let app = runtime.application_with_admin(DATA.into(), ADMIN.into()).unwrap();
         let table = data(&app, "table.create", json!({
-            "name":"items", "schema":{"id":"int64", "category":"int64", "label":"utf8"},
+            "name":"items", "columns":[["id","int"],["category","int"],["label","text"]],
             "key":"id", "format":"parquet",
         })).await["id"].clone();
-        assert_eq!(data(&app, "table.insert_many", json!({"table_id":table,"rows":[
+        assert_eq!(data(&app, "table.insert_many", insert_many(&table, json!([
             {"id":1,"category":7,"label":"one"}, {"id":2,"category":3,"label":"two"},
-        ]})).await, json!(2));
+        ]))).await, json!(2));
         let build_id = nabedra_rt::ids::uuid_v4();
         let index_id = nabedra_rt::ids::uuid_v4();
         let definition = json!({"table_id":table,"index_id":index_id,"name":"by_category","columns":["category"],"covering":["label"]});
@@ -297,12 +296,10 @@ async fn d11_o12_index_status_during_ready_publication_is_never_outcome_unknown(
         assert_eq!(Some(closed.archive_evidence().txn), held_ready);
         let (code, observed) = admin(&app, nabedra_rt::ids::uuid_v4(), "storage.index.status", selector).await;
         assert_eq!((code, observed["data"]["state"].clone()), (StatusCode::OK, json!("ready")), "{observed}");
-        let query = json!({"table_id":table,"query":{
-            "select":["id","label"],"filter":{"column":"category","op":"eq","value":7},
-            "group_by":null,"aggregates":null,"order_by":null,"limit":null,
-        }});
+        let query = plan(&table, json!([{"do":"where","all":[["eq",["col",1],["int","7"]]]},
+            {"do":"select","columns":[["id",["col",0]],["label",["col",2]]]}]));
         assert!(data(&app, "query.explain", query.clone()).await.as_str().unwrap().contains("by_category"));
-        assert_eq!(data(&app, "query.collect", query).await, json!([{"id":1,"label":"one"}]));
+        assert_eq!(answered(&data(&app, "query.collect", query).await), json!([{"id":1,"label":"one"}]));
         drop((app, closed));
         runtime.stop_accepting();
         runtime.drain().await.unwrap();

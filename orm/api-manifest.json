@@ -891,7 +891,7 @@
     {"module": "nabedra", "symbol": "ValidationError", "kind": "class", "params": [], "returns": null, "bases": ["nabedra.errors.NabedraError"]},
     {"module": "nabedra", "symbol": "ValidationError.code", "kind": "staticProperty", "params": [], "returns": "str", "value": "'validation_error'"},
     {"module": "nabedra", "symbol": "Value", "kind": "constant", "params": [], "returns": "str", "value": "'str | int | float | Decimal | bool | date | datetime | bytes | list[Value] | dict[str, Value] | None'"},
-    {"module": "nabedra", "symbol": "When", "kind": "class", "params": [], "returns": null, "bases": ["nabedra.columns.Column[~T | None]", "Generic[~T]"]},
+    {"module": "nabedra", "symbol": "When", "kind": "class", "params": [], "returns": null, "bases": ["nabedra.columns.Column[typing.Optional[~T]]", "Generic[~T]"]},
     {"module": "nabedra", "symbol": "When.otherwise", "kind": "method", "params": [{"name": "value", "kind": "positional_or_keyword", "type": "object"}], "returns": "object"},
     {"module": "nabedra", "symbol": "When.otherwise", "kind": "method", "params": [{"name": "value", "kind": "positional_or_keyword", "type": "T | Expression[T]"}], "returns": "Column[T]", "overload": true},
     {"module": "nabedra", "symbol": "When.otherwise", "kind": "method", "params": [{"name": "value", "kind": "positional_or_keyword", "type": "int | Expression[int]"}], "returns": "Column[Decimal]", "overload": true},

@@ -213,12 +213,13 @@ fn descriptor(table: Uuid) -> TableDescriptor {
     TableDescriptor {
         id: table,
         name: "items".into(),
-        schema: Schema::from([
+        schema: Schema::declared(vec![
             ("id".to_string(), ColumnType::Int64),
             ("value".to_string(), ColumnType::Int64),
             ("tag".to_string(), ColumnType::Utf8),
             ("score".to_string(), ColumnType::Float64),
-        ]),
+        ])
+        .unwrap(),
         key: "id".into(),
         format: TableFormat::Parquet,
         nullable_columns: Default::default(),
@@ -681,7 +682,7 @@ async fn direct_admission_rejects_null_updates() {
     assert_eq!(error.outcome, Outcome::NotApplied);
     assert_eq!(
         error.message.as_str(),
-        "null row values are only supported by the OLAP engine"
+        "column \"value\": its type int can't be empty"
     );
 }
 
@@ -775,10 +776,8 @@ async fn o03_d01_point_operations_commit_one_entry_each_and_match_queued_results
         ),
         (
             "table.insert_many",
-            serde_json::json!({"rows": [
-            {"id": 7, "value": 70, "tag": "x", "score": 1.0},
-            {"id": -3, "value": -30, "tag": "y", "score": 2.0},
-            {"id": i64::MAX, "value": 0, "tag": "z", "score": 3.0}]}),
+            serde_json::json!({"columns": ["id", "value", "tag", "score"], "values": [
+                [7, -3, i64::MAX], [70, -30, 0], ["x", "y", "z"], [1.0, 2.0, 3.0]]}),
             "3",
             true,
         ),

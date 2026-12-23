@@ -184,9 +184,9 @@ await orders.delete("b")
 `upsert` adds the row, or replaces the one with its key. `insertMany(rows)` adds a
 list of up to 10,000 rows, all or none.
 
-An OLAP table can get a new column. Add it to the model as `text().optional()`,
-then call `orders.addColumn(Order.note)`. `orders.dropColumn("note")` deletes one,
-and `orders.drop()` the whole table. `orders.describe()` says what the server knows
+A table can get a new column. Add it to the model as `text().optional()`, then call
+`orders.addColumn(Order.note)`. `orders.drop()` deletes the whole table, and in an
+OLAP one `orders.dropColumn("note")` deletes a column. `orders.describe()` says what the server knows
 about it: its ID, its key and its columns.
 
 ## Files

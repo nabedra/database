@@ -194,7 +194,6 @@ export class Table<S extends Shape> extends Query<S> {
 
   /** Add a column that the model already has: addColumn(orders.note). It is empty in the rows that are there. */
   async addColumn(column: Typed<Kind | null>): Promise<void> {
-    if (this.#connection.mode === "oltp") refuse('addColumn() needs an OLAP table. Write new Database(url, { mode: "olap" }).')
     const { node, type } = (column instanceof Expression ? column : refuse("addColumn() takes a column of a model. Write addColumn(orders.note).")) as Expression
     if (node.is !== "name") return refuse("addColumn() takes a column of a model. Write addColumn(orders.note).")
     const { name } = node

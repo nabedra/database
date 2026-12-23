@@ -2,7 +2,7 @@
 //! installation and must replicate each returned record before exposing its state.
 #[cfg(feature = "olap")]
 pub(crate) mod admission;
-use crate::protocol::{self, ProtocolError};
+use crate::protocol::{self, ProtocolError, parse_request};
 use crate::storage::context::{RequestContext, StorageKey};
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "olap")]
@@ -13,12 +13,6 @@ use std::{
     sync::Arc,
 };
 use uuid::Uuid;
-
-// Each engine reads the requests that it took. Their queries differ.
-#[cfg(feature = "oltp")]
-use crate::protocol::parse_oltp_request as parse_request;
-#[cfg(not(feature = "oltp"))]
-use crate::protocol::parse_request;
 
 const SMALL_RESULT_BYTES: usize = 4 << 10;
 const MIN_VARIABLE_RESULT_BYTES: usize = 16 << 10;

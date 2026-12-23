@@ -1763,6 +1763,7 @@ async fn scan_versions(machine: &ParticipantMachine, table: Uuid, s: u64) -> BTr
             .scan_page(ScanRequest {
                 domain: ScanDomain::Rows { table_id: table },
                 read_ts: ts(s),
+                as_of: None,
                 after: after.clone(),
                 after_owner: None,
                 lower: None,
@@ -2012,6 +2013,7 @@ async fn d06_o09_a_leadership_change_fails_reads_waiting_on_pending_commits() {
                     .scan_page(super::super::scan::ScanRequest {
                         domain: super::super::scan::ScanDomain::Rows { table_id: table },
                         read_ts: ts(s),
+                        as_of: None,
                         after: None,
                         after_owner: None,
                         lower: None,
