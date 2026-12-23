@@ -893,12 +893,12 @@ mod tests {
             // The forms before the plans.
             (
                 "table.create",
-                create(json!({"columns": [["id", "int"]]})),
-                "described by its columns",
+                create(json!({"schema": {"id": "int64"}})),
+                "\"columns\"",
             ),
             (
                 "table.insert_many",
-                json!({"table_id": table, "columns": ["id"], "values": [[1]]}),
+                json!({"table_id": table, "rows": [{"id": 1}]}),
                 "\"columns\"",
             ),
             (

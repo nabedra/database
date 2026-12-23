@@ -106,7 +106,9 @@ fn preparation_metadata_and_mutation_contracts() {
         ),
         (
             "insert_many",
-            json!({"table_id":table_id,"columns": ["id", "score"], "values": [[1], [-0.0]]}),
+            json!({"rows":1,"payload_bytes":64,"insert":{
+                "table_id":table_id,"columns":["id","score"],"values":[[1],[-0.0]]
+            }}),
             json!({"kind":"count","payload":{"value":1}}),
         ),
         (

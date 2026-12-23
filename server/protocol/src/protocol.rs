@@ -368,8 +368,8 @@ pub enum Operation {
     Insert(RowPayload),
     #[serde(rename = "table.insert_many")]
     InsertMany(ColumnsPayload),
-    /// What an OLTP server makes of `table.insert_many`, because it keeps rows. It is never sent.
-    #[serde(skip_serializing)]
+    /// What an OLTP server makes of `table.insert_many`, because it keeps rows. It is measured, never sent.
+    #[serde(rename = "table.insert_many")]
     InsertRows(BatchPayload),
     #[serde(rename = "table.get")]
     Get(KeyPayload),

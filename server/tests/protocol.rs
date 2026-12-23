@@ -237,10 +237,9 @@ fn query_depth_and_limits_are_enforced() {
         ErrorCode::ValidationError
     );
     let batch = |rows: usize| {
-        request(
-            "table.insert_many",
-            json!({"table_id":ID,"columns":["id"],"values":[vec!["a"; rows]]}),
-        )
+        let payload = json!({"table_id":ID,"columns":["id"],"values":[vec!["a"; rows]]});
+        let body = json!({"request_id":ID,"operation":"table.insert_many","payload":payload});
+        parse_oltp_request(&serde_json::to_vec(&body).unwrap())
     };
     batch(MAX_BATCH_ROWS).unwrap();
     assert_eq!(

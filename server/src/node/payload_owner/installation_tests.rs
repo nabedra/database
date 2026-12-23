@@ -6548,18 +6548,14 @@ async fn c06_f03_parallel_outbound_streams_retain_one_operation_and_transfer_sta
             lower: None,
             upper: None,
         },
-        mutation: super::super::job::RowMutation::InsertMany(super::super::job::ColumnsMutation {
-            rows: 0,
-            payload_bytes: 0,
-            insert: serde_json::from_value(serde_json::json!({
-                "table_id": expected.table.id, "columns": ["id"], "values": [[]],
-            }))
-            .unwrap(),
+        mutation: super::super::job::RowMutation::Delete(crate::protocol::KeyPayload {
+            table_id: expected.table.id,
+            key: crate::protocol::Key::Int64(1),
         }),
         target_bytes: 4096,
     };
     result.result = JobResult::Prepared {
-        effect: super::super::job::Effect::Count { value: 0 },
+        effect: super::super::job::Effect::Found { value: false },
         replacement_count: None,
     };
     let bytes = encode_result(&result, &expected).unwrap();
