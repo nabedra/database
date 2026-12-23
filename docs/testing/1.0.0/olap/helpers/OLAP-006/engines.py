@@ -384,6 +384,9 @@ class Duck:
         self.con = duckdb.connect()
         self.con.execute("SET TimeZone='UTC'")
         self.con.execute("SET threads=2")
+        # It would take most of the machine, which it shares with four servers and PySpark.
+        self.con.execute("SET memory_limit='3GB'")
+        self.con.execute(f"SET temp_directory='{dataset.local / 'spill'}'")
         for name, table in dataset.tables.items():
             # DuckDB's TIMESTAMP has no zone, so it gets the UTC times.
             naive = pa.schema([pa.field(f.name, pa.timestamp("us") if pa.types.is_timestamp(f.type) else f.type)
@@ -391,6 +394,13 @@ class Duck:
             self.con.register("loading", table.cast(naive))
             self.con.execute(f"CREATE TABLE {name} AS SELECT * FROM loading")
             self.con.unregister("loading")
+
+    def beside(self):
+        """The same tables for another thread."""
+        other = object.__new__(Duck)
+        other.con = self.con.cursor()
+        other.con.execute("SET TimeZone='UTC'")
+        return other
 
     def run(self, sql, terminal="arrow"):
         try:

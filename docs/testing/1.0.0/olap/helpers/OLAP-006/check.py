@@ -28,6 +28,8 @@ from shrink import Shrinker
 QUERIES = 50_000
 SHARDS = 1
 LARGE = 200_000           # rows from which a set gets a cluster of its own
+AHEAD = 4                 # queries that an engine may be ahead of the judge
+ASKED = 6                 # answers to each query
 UNSHRUNK = 3_000          # failures like one that was shrunk, each kept with its query
 OURS = ("1-cold", "1-warm", "3-first", "3-again")
 
@@ -195,6 +197,11 @@ def invariance(query, answers):
     return found
 
 
+def free_memory():
+    with open("/proc/meminfo") as file:
+        return next(int(line.split()[1]) // 1024 for line in file if line.startswith("MemAvailable"))
+
+
 class Run:
     def __init__(self, args):
         self.args = args
@@ -241,61 +248,89 @@ class Run:
         self.spent["prepare"] += time.time() - began
         return dataset, names, duck
 
-    def answer(self, batch, names, duck):
-        """Every query of a set, asked of everyone at the same time."""
+    def answer(self, batch, names, duck, handle):
+        """Every query of a set, asked of everyone at the same time. handle gets the answers of one query
+        as soon as all are there, and they are dropped after it: all of a set together don't fit in memory.
+        """
         answers = [dict() for _ in batch]
-        errors = []
+        errors, judged, turn = [], [0], threading.Condition()
 
-        def server():
-            for at, query in enumerate(batch):
-                self.alone.restart()
-                answers[at]["1-cold"] = engines.ask(self.alone.db, names["alone"], query)
-                answers[at]["1-warm"] = engines.ask(self.alone.db, names["alone"], query)
+        def server(query):
+            self.alone.restart()
+            return {"1-cold": engines.ask(self.alone.db, names["alone"], query),
+                    "1-warm": engines.ask(self.alone.db, names["alone"], query)}
 
-        def cluster():
-            for at, query in enumerate(batch):
-                answers[at]["3-first"] = engines.ask(self.cluster.db, names["cluster"], query)
-                answers[at]["3-again"] = engines.ask(self.cluster.db, names["cluster"], query)
+        def cluster(query):
+            return {"3-first": engines.ask(self.cluster.db, names["cluster"], query),
+                    "3-again": engines.ask(self.cluster.db, names["cluster"], query)}
 
-        def quack():
-            for at, query in enumerate(batch):
-                answers[at]["duck"] = duck.run(query.state.statement(1), query.terminal)
+        def quack(query):
+            return {"duck": duck.run(query.state.statement(1), query.terminal)}
 
-        def spark():
-            for at, query in enumerate(batch):
-                answers[at]["spark"] = self.spark.run(query.state.statement(2), query.terminal)
+        def spark(query):
+            return {"spark": self.spark.run(query.state.statement(2), query.terminal)}
 
         def timed(work):
             def go():
-                began = time.time()
                 try:
-                    work()
+                    for at, query in enumerate(batch):
+                        with turn:
+                            turn.wait_for(lambda: at < judged[0] + AHEAD or errors)
+                        if errors:
+                            return
+                        began = time.time()
+                        got = work(query)
+                        self.spent[work.__name__] += time.time() - began
+                        with turn:
+                            answers[at].update(got)
+                            turn.notify_all()
                 except BaseException:  # noqa: BLE001 - told to the thread that waits
-                    errors.append(traceback.format_exc())
-                self.spent[work.__name__] += time.time() - began
+                    with turn:
+                        errors.append(traceback.format_exc())
+                        turn.notify_all()
             return threading.Thread(target=go)
 
         threads = [timed(work) for work in (server, cluster, quack, spark)]
         for thread in threads:
             thread.start()
-        for thread in threads:
-            thread.join()
+        told = time.time()
+        try:
+            for at, query in enumerate(batch):
+                with turn:
+                    while not turn.wait_for(lambda: len(answers[at]) == ASKED or errors, timeout=30):
+                        print(f"  at query {at}, {free_memory()} MB of memory free", flush=True)
+                        told = time.time()
+                if errors:
+                    break
+                handle(query, answers[at])
+                answers[at] = None
+                if time.time() - told > 60:
+                    print(f"  at query {at}, {free_memory()} MB of memory free", flush=True)
+                    told = time.time()
+                with turn:
+                    judged[0] = at + 1
+                    turn.notify_all()
+        except BaseException:
+            with turn:
+                errors.append(traceback.format_exc())
+                turn.notify_all()
+            raise
+        finally:
+            for thread in threads:
+                thread.join()
         if errors:
             raise RuntimeError("\n".join(errors))
-        return answers
 
     def one_set(self, number, count):
         dataset, names, duck = self.prepare(number)
         maker = queries.Maker(data.SEED, number, dataset.size)
         batch = [maker.query(at) for at in range(count)]
         ticks = [engines.cpu_ticks(pid) for pid in self.cluster.pids()]
-        answers = self.answer(batch, names, duck)
-        worked = [engines.cpu_ticks(pid) - before for pid, before in zip(self.cluster.pids(), ticks)] \
-            if self.cluster.alive() else []
-        judge = Judge(duck)
+        judge = Judge(duck.beside())
         wrong = []
-        began = time.time()
-        for query, got in zip(batch, answers):
+
+        def handle(query, got):
+            began = time.time()
             self.asked += 1
             state = query.state
             differs = invariance(query, got)
@@ -326,7 +361,11 @@ class Run:
                                             "detail": repr(detail)[:900], "ours": str(got["1-cold"].error)[:300],
                                             "duck": str(got["duck"].error)[:300],
                                             "spark": str(got["spark"].error)[:300]})
-        self.spent["judge"] += time.time() - began
+            self.spent["judge"] += time.time() - began
+
+        self.answer(batch, names, duck, handle)
+        worked = [engines.cpu_ticks(pid) - before for pid, before in zip(self.cluster.pids(), ticks)] \
+            if self.cluster.alive() else []
         began = time.time()
         self.failures += len(wrong)
         self.cut_down(number, dataset, names, duck, wrong)
@@ -434,7 +473,8 @@ def main():
             dataset, names, duck = run.prepare(args.dataset)
             maker = queries.Maker(data.SEED, args.dataset, dataset.size)
             query = [maker.query(at) for at in range(args.query + 1)][-1]
-            got = run.answer([query], names, duck)[0]
+            got = {}
+            run.answer([query], names, duck, lambda _, answers: got.update(answers))
             print(query.orm)
             for name, answer in got.items():
                 print(f"{name}: {answer.error or compare.show_rows(compare.shaped(answer, loose_flags(query)))}")

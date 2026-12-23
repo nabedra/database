@@ -20,6 +20,14 @@ mkdir -p "$out/bin"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
+# A set of a million rows is held by four servers, PySpark, DuckDB and the check at once. That is at the
+# edge of a runner's 16 GB, and a runner that runs out ends the job with nothing, so it gets swap.
+if [ -n "${GITHUB_ACTIONS:-}" ]; then
+  sudo fallocate -l 24G /mnt/olap006-swap && sudo chmod 600 /mnt/olap006-swap &&
+    sudo mkswap /mnt/olap006-swap >/dev/null && sudo swapon /mnt/olap006-swap || echo "no swap was added"
+  free -h
+fi
+
 if [ -z "${OLAP006_BINARY:-}" ]; then
   tree=$root
   if [[ $request == *control* ]]; then
