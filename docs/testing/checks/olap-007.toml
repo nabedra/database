@@ -7,7 +7,6 @@ tiers = ["T2"]
 # compares what clusters of 1, 2 and 3 machines answer with a calculation in Python's own exact numbers.
 command = ["bash", "docs/testing/1.0.0/olap/helpers/OLAP-007/run.sh"]
 cwd = "."
-timeout_s = 9000
+timeout_s = 18000
 needs = ["docker", "node"]
 result_parser = "unittest"
-env = { OLAP007_ONLY = "build" }

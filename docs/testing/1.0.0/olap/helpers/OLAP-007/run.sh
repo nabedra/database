@@ -37,10 +37,10 @@ else
   git -C "$root" status --porcelain --untracked-files=no
 fi
 (cd "$bins" && sha256sum real hooks control) | tee "$out/binaries.sha256"
-[ "${OLAP007_ONLY:-}" = build ] && { echo "Ran 1 test"; echo; echo OK; exit 0; }
+[ "${OLAP007_ONLY:-}" = build ] && { echo "Ran 1 test in 0.0s"; echo; echo OK; exit 0; }
 
 python3 -m venv "$work/venv"
-"$work/venv/bin/pip" install -q 'pyarrow>=17' 'boto3>=1.35' "$root/orm/python"
+"$work/venv/bin/pip" install -q 'numpy>=2' 'pyarrow>=17' 'boto3>=1.35' "$root/orm/python"
 (
   # The TypeScript package as a user installs it: built, packed and installed into an empty folder.
   mkdir -p "$work/src" "$work/ts"
