@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Twenty machines of 16 processors and 4 GiB join five others while queries run: the joining steps of
-# the check of OLAP-040, with a program that takes this host for one of 16 processors.
+# the check of OLAP-040, with a program that takes this host for one of 16 processors. After them the
+# database still makes changes, and lets one more machine in.
 #   olap_many_processors.sh [processors]
 set -euo pipefail
 processors=${1:-16}
@@ -64,6 +65,30 @@ def group_sums(""",
     }.items():
         assert old in text, old
         text = text.replace(old, new)
+    text = text.replace("""if __name__ == '__main__':
+    command, *args = sys.argv[1:]
+""", """def change(name):
+    db = database()
+    row = model(name)
+    errors = []
+    for n in range(1_000_000, 1_000_020):
+        try:
+            db.table(row).insert(row(id=n, g='late', v=0, pad=''))
+        except Exception as failure:
+            errors.append(f'{type(failure).__name__}: {failure}'[:300])
+    try:
+        found = db.table(row).where(row.id >= 1_000_000).count()
+    except Exception as failure:
+        found = f'{type(failure).__name__}: {failure}'[:300]
+    out(asked=20, errors=sorted(set(errors)), found=found)
+
+
+if __name__ == '__main__':
+    command, *args = sys.argv[1:]
+    if command == 'change':
+        change(*args)
+""")
+    assert 'def change(' in text
     open(path, 'w').write(text)
 PYTHON
 cat > "$work/run.py" <<'PYTHON'
@@ -84,6 +109,25 @@ def noted(self, sentence, *rest, **named):
 
 
 record.Result.see = noted
+joins = record.sentence3
+
+
+def and_after(w, m):
+    joins(w, m)
+    said = w.ask(w.client(m['m2'], 'changes'), 'change', 'events')[0]
+    w.result.see('3', 'the database still makes changes', not said['errors'] and said['found'] == 20, said)
+    late = record.Machine(w, 'late')
+    session = late.session()
+    session.type(w.invite(m['m2'])['printed'])
+    try:
+        w.works(m['m2'], [late], 60)
+        problem = None
+    except TimeoutError as failure:
+        problem = f'{failure}; the machine said: {session.text()[-600:]}'
+    w.result.see('3', 'one more machine is let in', problem is None, problem)
+
+
+record.sentence3 = and_after
 sys.exit(record.main())
 PYTHON
 python3 -u "$work/run.py" "$root/docs/testing/1.0.0/olap/helpers/OLAP-040/check.py" "$work/helpers" \
