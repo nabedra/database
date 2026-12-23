@@ -293,7 +293,6 @@ class Table(Query[R], Generic[R]):
 
     def add_column(self, column: Column[object] | Expression[object]) -> None:
         """Add a column that the model already has: add_column(Order.note). The old rows have it empty."""
-        self._olap("add_column()")
         if not isinstance(column, Expression) or column._fn != "ref" or column._name is None or column._type is None:
             raise QueryError("add_column() takes a column of a model. Write add_column(Order.note).")
         if not column._says:

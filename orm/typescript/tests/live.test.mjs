@@ -88,7 +88,8 @@ async function startServer(t) {
 test("O01/T06 live ORM and Q04–Q06 receipt identity", { skip: !binary, timeout: 180_000 }, async t => {
   const { stop, ...connection } = await startServer(t)
   const db = new Database({ ...connection, mode: "olap", timeout: 15 })
-  const User = model("typescript_users", { id: text(), age: int(), score: float(), active: bool() }, { key: "id" })
+  const columns = { id: text(), age: int(), score: float(), active: bool() }
+  const User = model("typescript_users", columns, { key: "id" })
   const users = await db.createTable(User)
   const { id: usersId, ...described } = await users.describe()
   assert.deepEqual(described, { name: "typescript_users", key: "id", columns: { id: "text", age: "int", score: "float", active: "bool" } })
@@ -136,6 +137,15 @@ test("O01/T06 live ORM and Q04–Q06 receipt identity", { skip: !binary, timeout
   assert.deepEqual(await users.get(row.id), row)
   await assert.rejects(new Database({ ...connection, token: "invalid" }).tables(), AuthenticationError)
 
+  const Noted = model("typescript_users", { ...columns, note: text().optional() }, { key: "id" })
+  const noted = new Database({ ...connection, timeout: 15 }).table(Noted)
+  await noted.addColumn(Noted.note)
+  assert.equal((await noted.describe()).columns.note, "text?")
+  assert.equal((await noted.get("alice")).note, null)
+  assert.equal(await noted.update("alice", { note: "first" }), true)
+  assert.equal((await noted.get("alice")).note, "first")
+  assert.equal(await noted.where(Noted.note.eq("first")).count(), 1n)
+
   const perBatch = []
   for (const size of [1, 100, 1_000]) {
     const Batch = model(`typescript_batch_${size}`, { id: int(), value: text() }, { key: "id" })
@@ -163,7 +173,7 @@ test("O01/T06 live ORM and Q04–Q06 receipt identity", { skip: !binary, timeout
       "../../server/tests/oltp_orm_contract.py", "--url", reference.url, "--database", reference.database,
     ], { env: { ...process.env, NABEDRA_TEST_TOKEN: reference.token }, timeout: 120_000 })
     const observation = JSON.parse(stdout)
-    assert.equal(observation.operations.length, 13)
+    assert.equal(observation.operations.length, 14)
     assert.deepEqual(observation.scales, [1, 100, 1_000])
     assert.equal(observation.stale_handle, "not_found")
   }

@@ -37,6 +37,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parents[1] / 'orm/python/src')]
 from oltp_direct_cluster import WORKERS, Http, Rf3Cluster, operation  # noqa: E402
 from nabedra import Database  # noqa: E402
+from oltp_tables import create_table  # noqa: E402
 
 HEAP = 64 << 20
 # (name, offered rate per second or None for idle, seconds, clients)
@@ -166,7 +167,7 @@ def main():
         token, ca = cluster.auth['data_token'], cluster.ca
         url = cluster.api_urls['api1']
         db = Database(url=url, token=token, database='test', ca_file=str(ca), timeout=60)
-        table = db.create_table('memory_kv', {'id': int, 'value': int}, key='id')
+        table = create_table(db, 'memory_kv', {'id': int, 'value': int}, key='id')
         api = Http(url, token, 60, ca)
         for key in range(args.rows):
             status, reply = api.exchange('/v1/operations', operation('table.insert', {

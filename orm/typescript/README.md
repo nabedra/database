@@ -201,9 +201,9 @@ const found = await table.get("a") // the row, or null
 await table.delete("b")
 ```
 
-An OLAP table can get a new column. Add it to the model with `.optional()`, then
-call `table.addColumn(orders.note)`. `table.dropColumn("note")` deletes one, and
-`table.drop()` the whole table.
+A table can get a new column. Add it to the model with `.optional()`, then call
+`table.addColumn(orders.note)`. `table.drop()` deletes the whole table, and in an
+OLAP one `table.dropColumn("note")` deletes a column.
 
 ## Connect
 

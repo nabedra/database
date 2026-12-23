@@ -894,7 +894,7 @@ mod tests {
             (
                 "table.create",
                 create(json!({"schema": {"id": "int64"}})),
-                "\"columns\"",
+                "described by its columns",
             ),
             (
                 "table.insert_many",

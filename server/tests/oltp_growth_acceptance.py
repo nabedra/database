@@ -24,6 +24,7 @@ from oltp_recovery_operations import (
     TRANSPORT_ERRORS, initial_range, restart_during_split, retained_config, success, two_ready, wait_for,
 )
 from oltp_transaction_acceptance import OPERATIONS, REQUESTS, Transactions, batch, passed
+from oltp_tables import create_table, open_table, plain
 
 ADMIN = '/v1/cluster/operations'
 
@@ -97,8 +98,8 @@ def get(facade, table, key, api='api1'):
 
 
 def query(facade, table, kind='collect', expression=None, api='api1'):
-    query = table.query() if expression is None else expression
-    return facade.data(operation(f'query.{kind}', dict(table_id=table.id, query=query._to_wire())), api)
+    query = table if expression is None else expression
+    return facade.data(operation(f'query.{kind}', query.plan()), api)
 
 
 # Lead decision 7 (2026-11-24): O28's 100,001-row counts take 16 to 30 s on Actions runners in
@@ -108,8 +109,8 @@ LARGE_COUNT_DEADLINE_SECONDS = 120
 
 
 def large_count(facade, table, expression=None, *, label, api='api1'):
-    query = table.query() if expression is None else expression
-    body = operation('query.count', dict(table_id=table.id, query=query._to_wire()))
+    query = table if expression is None else expression
+    body = operation('query.count', query.plan())
     started = time.monotonic()
     status, response = facade.api(api, OPERATIONS, body, timeout=LARGE_COUNT_DEADLINE_SECONDS)
     elapsed = time.monotonic() - started
@@ -136,11 +137,12 @@ def read_after_transition(facade, body, api='api2', *, timeout=8):
         # The wrapper stays truthy even for an empty result or a missing row.
         return reply
 
-    return wait_for(settled, 'read through a published membership change', max(45, timeout * 3))['data']
+    reply = wait_for(settled, 'read through a published membership change', max(45, timeout * 3))
+    return plain(reply['data'])
 
 
 def create(facade, name):
-    return facade.db.create_table(name, {'id': int, 'category': int, 'value': int}, key='id')
+    return create_table(facade.db, name, {'id': int, 'category': int, 'value': int}, key='id')
 
 
 def placement(cluster, group):
@@ -168,8 +170,8 @@ def launch_retained(cluster, worker, config):
 
 
 def queue_owner(facade, table, expected, scan=None):
-    scan = table.query() if scan is None else scan
-    body = operation('query.collect', dict(table_id=table.id, query=scan._to_wire()))
+    scan = table if scan is None else scan
+    body = operation('query.collect', scan.plan())
     request_id = body['request_id']
     facade.select(request_id, {'snapshot': False})
     facade.admit(body)
@@ -323,10 +325,10 @@ def o16(facade):
     assert query(facade, table) == expected
     assert query(facade, table, 'count') == len(expected)
     for expression, expected_ids in (
-        (col('id') < 0, [-9, -3, -2, -1]), (col('id') >= 0, [0, 3, 8]),
-        (col('id') == 0, [0]),
+        (col.id < 0, [-9, -3, -2, -1]), (col.id >= 0, [0, 3, 8]),
+        (col.id == 0, [0]),
     ):
-        assert query(facade, table, expression=table.where(expression).select('id')) == [
+        assert query(facade, table, expression=table.where(expression).select(col.id)) == [
             {'id': key} for key in expected_ids]
     route_views = [placement(cluster, child) for child in parts]
     assert all(len(view['members']) == view['record']['replica_count'] == 3
@@ -535,7 +537,7 @@ def drain_and_detach(facade, owner, mount, target):
     cluster.mounted.remove(directory)
     assert not list(directory.iterdir()), list(directory.iterdir())
     assert read_after_transition(facade, facade.query(table)) == expected
-    count = operation('query.count', dict(table_id=table.id, query=table.query()._to_wire()))
+    count = operation('query.count', table.plan())
     assert read_after_transition(facade, count) == len(expected)
 
 
@@ -557,7 +559,7 @@ def native_threads(process):
 
 def o26(facade):
     cluster = facade.cluster
-    table = facade.db.create_table('multipool_rows', {
+    table = create_table(facade.db, 'multipool_rows', {
         'id': int, 'category': int, 'value': int, 'payload': str,
     }, key='id')
     rows = [row(key) for key in range(2048)]
@@ -565,7 +567,7 @@ def o26(facade):
     for offset in range(0, len(rows), 128):
         group = [item | {'payload': payload} for item in rows[offset:offset + 128]]
         assert facade.data(batch(table, group)) == len(group)
-    scan = table.query().select('id', 'category', 'value')
+    scan = table.select(col.id, col.category, col.value)
     parent = initial_range(cluster, table.id)
     policy = configure_growth(cluster)
     # Keep the chosen target on the scheduler owner so both old and new
@@ -594,7 +596,7 @@ def o26(facade):
                           charged_memory_bytes=after['charged_memory_bytes'])), flush=True)
     passed('O26', 'aggregate-budgets', 'The open added two pool journal threads from the existing budget. The observed compute and shared maintenance counts, cache and write buffer budgets stayed constant.')
 
-    pinned = operation('query.collect', dict(table_id=table.id, query=scan._to_wire()))
+    pinned = operation('query.collect', scan.plan())
     facade.select(pinned['request_id'], {'snapshot': True})
     facade.admit(pinned)
     facade.reached(pinned['request_id'], 'snapshot')
@@ -659,7 +661,7 @@ def create_with_lagging_queue_replicas(constrained, holds):
         return views if views[0] != newest and views[1:].count(newest) == 1 else None
 
     wait_for(ready_views, 'owner and existing follower still hold the old view', 15)
-    request = operation('table.create', dict(name='capacity_deficit', schema=dict(id='int64', data='utf8'),
+    request = operation('table.create', dict(name='capacity_deficit', columns=[['id', 'int'], ['data', 'text']],
                                              key='id', format='parquet'))
     proposal = holds[0].parent / f"o21-stale-proposal-{request['request_id']}"
     copies = [hold.parent / f"o21-stale-copy-{request['request_id']}" for hold in holds[1:]]
@@ -691,7 +693,7 @@ def create_with_lagging_queue_replicas(constrained, holds):
     changed = request | {'payload': request['payload'] | {'name': 'different'}}
     conflict, response = constrained.api('api1', OPERATIONS, changed)
     assert conflict == 409 and response['error']['code'] == 'conflict', (conflict, response)
-    table = constrained.db.table('capacity_deficit')
+    table = open_table(constrained.db, 'capacity_deficit')
     assert table.id == reply['data']['id'], reply
     print(f'O21 created and replayed {request["request_id"]} after the owner and follower installed the ready view',
           flush=True)
@@ -716,7 +718,7 @@ def check_capacity_deficit(binary, root, direct, *, test_executable=None):
         constrained.start()
         configure_growth(cluster)
         table = (create_with_lagging_queue_replicas(constrained, holds) if holds else
-                 constrained.db.create_table('capacity_deficit', {'id': int, 'data': str}, key='id'))
+                 create_table(constrained.db, 'capacity_deficit', {'id': int, 'data': str}, key='id'))
         rows = [dict(id=key, data='x' * (8 << 10)) for key in range(16)]
         assert constrained.data(batch(table, rows)) == len(rows)
         source = initial_range(cluster, table.id)
@@ -738,7 +740,7 @@ def check_capacity_deficit(binary, root, direct, *, test_executable=None):
         assert deficit['required_bytes'] >= 3 << 30 and deficit['pools'], deficit
         assert all(pool['available_bytes'] < pool['required_bytes'] for pool in deficit['pools']), deficit
         assert query(constrained, table) == rows
-        assert 'shards 1;' in table.query().explain()
+        assert 'shards 1;' in table.explain()
     except BaseException:
         dump(cluster)
         raise
@@ -796,7 +798,7 @@ def assert_disjoint_mutation_plans(facade, table, parts, text, last_key):
 
 
 def o21(facade):
-    table = facade.db.create_table('large_table', {'id': int, 'text': str, 'value': int}, key='id')
+    table = create_table(facade.db, 'large_table', {'id': int, 'text': str, 'value': int}, key='id')
     cluster = facade.cluster
     text = 'x' * 704
     total = 102_001
@@ -846,7 +848,7 @@ def o21(facade):
         running.result()
         attempt = publication['transition']['attempt']
         parts = [split_child(source, attempt, side) for side in ('left', 'right')]
-        assert facade.db.table('large_table').id == table.id
+        assert open_table(facade.db, 'large_table').id == table.id
         assert all(any(member['pool_id'] == extra['identity']['pool_id']
                        for member in placement(cluster, child)['members']) for child in parts)
         passed('O21', 'safe-split-under-same-id', 'The measured target was crossed and the worker published an RF3 split under the original table ID without a split request.')
@@ -868,20 +870,25 @@ def o21(facade):
     victim = next(worker for worker in reversed(WORKERS) if worker != owner)
     survivors = stop_worker(cluster, victim)
     launch_retained(cluster, victim, retained_config(cluster, victim, survivors))
-    count = operation('query.count', dict(table_id=table.id, query=table.query()._to_wire()))
+    count = operation('query.count', table.plan())
     assert read_after_transition(facade, count, timeout=30) == total
     assert get(facade, table, 100_000) == dict(id=100_000, text=text, value=100_000 % 7)
     assert get(facade, table, total) is None
     assert get(facade, table, 0) == dict(id=0, text=text, value=-1)
-    span = (col('id') >= 99_999) & (col('id') <= 100_002)
-    selected = table.where(span).select('id', 'value').limit(3)
+    span = (col.id >= 99_999) & (col.id <= 100_002)
+    selected = table.where(span).select(col.id, col.value).limit(3)
     assert query(facade, table, expression=selected) == [
         dict(id=key, value=key % 7) for key in range(99_999, 100_002)]
-    assert query(facade, table, 'count', table.query().limit(100_001)) == 100_001
+    assert query(facade, table, 'count', table.limit(100_001)) == 100_001
     shard_ids = {part['kind']['data']['shard_id'] for part in parts}
     assert len(shard_ids) == 2 and all(len(placement(cluster, part)['members']) == 3 for part in parts)
+    # A result this large comes in parts, each one of the same moment.
     status, reply = facade.api('api2', OPERATIONS, facade.query(table))
-    assert status == 413 and reply['error']['code'] == 'limit_exceeded', (status, reply)
+    first = reply['data']['values'][table.columns.index('id')]
+    assert status == 200 and first == list(range(len(first))) and 0 < len(first) <= 10_000, (status, len(first))
+    status, reply = facade.api('api1', OPERATIONS, operation('query.collect', {'next': reply['data']['next']}))
+    second = reply['data']['values'][table.columns.index('id')]
+    assert status == 200 and second[0] == len(first) and reply['data']['next'], (status, second[:1])
     oversized = batch(table, [dict(id=total + key, value=0, text='') for key in range(10_001)])
     status, reply = facade.api('api2', OPERATIONS, oversized)
     assert status == 413 and reply['error']['outcome'] == 'not_applied', (status, reply)
@@ -980,8 +987,8 @@ def archive_routes(cluster, table, expected):
 
 
 def count_overflow(facade, table, last_key):
-    expression = table.where(col('id') <= last_key)
-    body = operation('query.count', dict(table_id=table.id, query=expression._to_wire()))
+    expression = table.where(col.id <= last_key)
+    body = operation('query.count', expression.plan())
     request_id = body['request_id']
     facade.select(request_id, {'snapshot': True})
     facade.admit(body)
@@ -1009,8 +1016,8 @@ def count_overflow(facade, table, last_key):
 def assert_forged_continuation_rejected(facade, table, first, last_key, expected_count):
     # Only the first range has matching keys. The count spans more than one
     # native page and uses the authenticated participant continuation.
-    expression = table.where(col('id') < last_key)
-    body = operation('query.count', dict(table_id=table.id, query=expression._to_wire()))
+    expression = table.where(col.id < last_key)
+    body = operation('query.count', expression.plan())
     request_id = body['request_id']
     facade.select(request_id, {'snapshot': True})
     facade.admit(body)
@@ -1066,7 +1073,7 @@ def gateway_stats(facade, name):
 def o28(facade):
     cluster = facade.cluster
     cluster.wait_direct_active()
-    table = facade.db.create_table('paged_scan', {'id': str, 'category': int, 'value': int}, key='id')
+    table = create_table(facade.db, 'paged_scan', {'id': str, 'category': int, 'value': int}, key='id')
 
     def key(index):
         prefix = f'{index:04}/'
@@ -1111,13 +1118,13 @@ def o28(facade):
 
     while len(routes) < 128:
         next_split()
-    check_plan(table.query().explain(), 128, 1)
+    check_plan(table.explain(), 128, 1)
     next_split()
-    check_plan(table.query().explain(), 129, 2)
+    check_plan(table.explain(), 129, 2)
     assert query(facade, table) == rows
     assert query(facade, table, 'count') == len(rows)
-    assert 'by_category' in table.where(category=7).explain()
-    assert query(facade, table, expression=table.where(category=7)) == rows
+    assert 'by_category' in table.where(col.category == 7).explain()
+    assert query(facade, table, expression=table.where(col.category == 7)) == rows
 
     # Run a mutation on the final page in both modes. Retry the identical
     # body and prove the warmed route does not reread Catalog or placement.
@@ -1193,10 +1200,10 @@ def o28(facade):
     finally:
         pause.unlink(missing_ok=True)
 
-    explain = operation('query.explain', dict(table_id=table.id, query=table.query()._to_wire()))
+    explain = operation('query.explain', table.plan())
     check_plan(read_after_transition(facade, explain, timeout=30), 130, 2)
     assert query(facade, table) == expected
-    assert query(facade, table, expression=table.where(category=7)) == rows
+    assert query(facade, table, expression=table.where(col.category == 7)) == rows
     assert query(facade, table, 'count') == len(expected)
     for index in (0, 1, 127, 128, 129):
         assert get(facade, table, rows[index]['id']) == rows[index]
@@ -1229,8 +1236,8 @@ def o28(facade):
                       for index in range(offset, min(offset + 1024, count))]
             insert_exact(facade, table, fields)
     assert large_count(facade, table, label='all rows') == total
-    assert large_count(facade, table, table.query().limit(100_000), label='limit 100,000') == 100_000
-    assert large_count(facade, table, table.where(category=9), label='category 9') == needed + len(prefix_rows)
+    assert large_count(facade, table, table.limit(100_000), label='limit 100,000') == 100_000
+    assert large_count(facade, table, table.where(col.category == 9), label='category 9') == needed + len(prefix_rows)
     passed('O28', 'large-counts',
            'Both routing pages contributed to a count of 100,001. The explicit limit returned 100,000 and the checked overflow case returned limit_exceeded.')
     if archive_error is not None:

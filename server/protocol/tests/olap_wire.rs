@@ -256,7 +256,7 @@ fn oltp_takes_the_newer_forms_with_empty_values_and_its_four_types() {
         (
             "table.create",
             json!({"name":"items","schema":{"id":"int64"},"key":"id","format":"parquet"}),
-            "\"columns\"",
+            "columns",
         ),
         (
             "table.insert",

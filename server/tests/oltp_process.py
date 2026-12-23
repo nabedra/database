@@ -26,6 +26,7 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "orm/python/src"))
 from nabedra import Database, col
 from nabedra import _http_pool
+from oltp_tables import by_column, create_table, open_table
 import harness_ports
 
 # serve_router_keep_alive's connection budget in server/src/network.rs: 64 data plus 68 others.
@@ -167,7 +168,7 @@ def evicted_idle_connection(url, db, table_name, ca_file):
             assert time.monotonic() < deadline, "the full listener did not evict the oldest idle connection"
             time.sleep(0.01)
         assert all(_http_pool._idle_socket_quiet(filler.sock) for filler in fillers)
-        table = db.table(table_name)
+        table = open_table(db, table_name)
         # That request's new connection evicted the oldest filler, which closed cleanly.
         deadline = time.monotonic() + 5
         while _http_pool._idle_socket_quiet(fillers[0].sock):
@@ -177,7 +178,7 @@ def evicted_idle_connection(url, db, table_name, ca_file):
         assert _http_pool._idle_socket_quiet(fillers[1].sock)
         assert pool._idle and pool._idle[0][0] is not pooled
         assert table.insert({"id": "evicted", "age": 7}) is None
-        assert table.where(col("id") == "evicted").count() == 1
+        assert table.where(col.id == "evicted").count() == 1
         assert table.delete("evicted") is True
     finally:
         for filler in fillers:
@@ -224,7 +225,7 @@ def benchmark(users, condition):
         elif kind == "point_miss":
             assert users.get("not-present") is None
         else:
-            assert users.where(col("age") >= 18).limit(2).count() == 2
+            assert users.where(col.age >= 18).limit(2).count() == 2
     kinds = ["point_hit", "point_miss", "bounded_count"]
     for _ in range(30):
         execute(rng.choice(kinds))
@@ -254,7 +255,7 @@ ORDERED = {"name": "ordered", "columns": [["score", "float"], ["id", "text"], ["
            "key": "id", "format": "parquet"}
 
 
-def by_column(url):
+def ordered_columns(url):
     """A table in the form with ordered columns, which has the four types of OLTP. Gives its id."""
     status, value = call(url, "table.create", ORDERED)
     assert status == 200 and {name: value["data"][name] for name in ORDERED} == ORDERED, value
@@ -300,27 +301,26 @@ def main(binary, evidence_dir, condition, build_profile):
                 assert list(Path(directory).iterdir()) == []
             run = server.start()
             db = Database(url=server.url, token="test-token", database="test", mode="olap")
-            users = db.create_table("users", {"id": str, "age": int}, key="id")
-            assert users.format == "parquet"
-            assert db.table("users").id == users.id
+            users = create_table(db, "users", {"id": str, "age": int}, key="id")
+            assert open_table(db, "users").id == users.id
             assert [t.name for t in db.tables()] == ["users"]
             assert users.insert({"id": "alice", "age": 24}) is None
             assert users.insert_many([{"id": "bob", "age": 17}, {"id": "carol", "age": 24}]) == 2
             assert users.get("alice") == {"id": "alice", "age": 24}
             assert users.get("missing") is None
-            assert users.where(col("age") >= 18).order_by("age", desc=True).select("id").limit(20).collect() == [{"id": "alice"}, {"id": "carol"}]
-            assert users.where(col("age") >= 18).limit(1).count() == 1
-            assert "oltp" in users.where(col("age") >= 18).explain().lower()
+            assert users.where(col.age >= 18).order_by(col.age.desc()).select(col.id).limit(20).collect() == [{"id": "alice"}, {"id": "carol"}]
+            assert users.where(col.age >= 18).limit(1).count() == 1
+            assert "oltp" in users.where(col.age >= 18).explain().lower()
             assert users.update("bob", {"age": 18}) is True
             assert users.upsert({"id": "alice", "age": 25}) is None
             assert users.delete("missing") is False
             assert users.delete("carol") is True
             # Exact error envelopes, atomic duplicate-key batches, stale handles.
-            op = {"request_id": str(uuid.uuid4()), "operation": "table.insert_many", "payload": {"table_id": users.id, "rows": [{"id": "new", "age": 30}, {"id": "alice", "age": 50}]}}
+            op = {"request_id": str(uuid.uuid4()), "operation": "table.insert_many", "payload": {"table_id": users.id, **by_column([{"id": "new", "age": 30}, {"id": "alice", "age": 50}])}}
             status, value = raw(server.url, "/v1/operations", op)
             assert status == 409 and value["error"]["outcome"] == "not_applied", value
             assert users.get("new") is None and users.get("alice")["age"] == 25
-            ordered = by_column(server.url)
+            ordered = ordered_columns(server.url)
             direct = direct_mode(server.url)
             identity = str(uuid.uuid4())
             insert = {"request_id": identity, "operation": "table.insert", "payload": {"table_id": users.id, "row": {"id": "durable", "age": 42}}}
@@ -353,15 +353,15 @@ def main(binary, evidence_dir, condition, build_profile):
             # (55 s locally, LIVE1); the server answers, so the client must outwait
             # it instead of reporting a lost response at the ORM's 30 s default.
             slow = Database(url=server.url, token="test-token", database="test", mode="olap", timeout=GROWTH_TIMEOUT)
-            growth = slow.create_table("growth", {"id": int, "value": str}, key="id")
+            growth = create_table(slow, "growth", {"id": int, "value": str}, key="id")
             growth_id = growth.id
             for start in range(0, 110001, 10000):
                 rows = [{"id": i, "value": f"value-{i}"} for i in range(start, min(start + 10000, 110001))]
                 assert growth.insert_many(rows) == len(rows)
             started = time.monotonic()
-            assert growth.query().count() == 110001
+            assert growth.count() == 110001
             print(f"oltp_process: count of 110001 rows took {time.monotonic() - started:.2f}s", file=sys.stderr, flush=True)
-            assert growth.query().limit(100001).count() == 100001
+            assert growth.limit(100001).count() == 100001
             assert growth.get(100000) == {"id": 100000, "value": "value-100000"}
             original_id = users.id
             server.stop(abrupt=True)
@@ -370,7 +370,7 @@ def main(binary, evidence_dir, condition, build_profile):
             check_by_column(server.url, ordered)
             assert call(server.url, "table.drop", {"table_id": ordered})[0] == 200
             db = Database(url=server.url, token="test-token", database="test")
-            users = db.table("users")
+            users = open_table(db, "users")
             assert users.id == original_id and users.get("durable") == {"id": "durable", "age": 42}
             assert terminal(server.url, run, identity)["state"] == "succeeded"
             status, abandoned = raw(server.url, f"/v1/requests/{run}/{query_id}")
@@ -385,10 +385,10 @@ def main(binary, evidence_dir, condition, build_profile):
             else:
                 assert raw(server.url, "/v1/operations", changed)[0] == 409
             assert raw(server.url, "/v1/operations", insert) == (200, {"request_id": identity, "data": None})
-            assert users.where(col("id") == "durable").count() == 1
-            growth = Database(url=server.url, token="test-token", database="test", timeout=GROWTH_TIMEOUT).table("growth")
+            assert users.where(col.id == "durable").count() == 1
+            growth = open_table(Database(url=server.url, token="test-token", database="test", timeout=GROWTH_TIMEOUT), "growth")
             started = time.monotonic()
-            assert growth.id == growth_id and growth.query().count() == 110001
+            assert growth.id == growth_id and growth.count() == 110001
             print(f"oltp_process: count of 110001 rows after restart took {time.monotonic() - started:.2f}s", file=sys.stderr, flush=True)
             assert growth.get(110000) == {"id": 110000, "value": "value-110000"}
             growth.drop()
@@ -397,7 +397,7 @@ def main(binary, evidence_dir, condition, build_profile):
             assert db.tables() == []
             status, stale = raw(server.url, "/v1/operations", {"request_id": str(uuid.uuid4()), "operation": "table.get", "payload": {"table_id": original_id, "key": "alice"}})
             assert status == 404 and stale["error"]["outcome"] == "not_applied", stale
-            recreated = db.create_table("users", {"id": str, "age": int}, key="id")
+            recreated = create_table(db, "users", {"id": str, "age": int}, key="id")
             assert recreated.id != original_id
             server.stop()
             rejected = subprocess.run([binary, "serve", "--data-dir", directory, "--database", "other", "--port", "0"], env={**os.environ, "NABEDRA_TOKEN": "test-token"}, capture_output=True, text=True, timeout=15)
@@ -409,7 +409,7 @@ def main(binary, evidence_dir, condition, build_profile):
             subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-sha256", "-days", "1", "-nodes", "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1", "-keyout", directory + "/key.pem", "-out", directory + "/cert.pem"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=15)
             server.start(tls=True)
             secure = Database(url=server.url, token="test-token", database="test", ca_file=directory + "/cert.pem")
-            assert secure.table("users").id == recreated.id
+            assert open_table(secure, "users").id == recreated.id
             evicted_idle_connection(server.url, secure, "users", directory + "/cert.pem")
         finally:
             server.stop()
