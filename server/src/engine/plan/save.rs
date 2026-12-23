@@ -5,7 +5,7 @@
 //! [`Sorted::meet`] writes them together with the files they touch, as often as the table changes.
 use super::{
     Asked, Query, Running, Site, Store, Tables,
-    budget::Budget,
+    budget::{Budget, StepSpace},
     checked,
     expression::{cast, column},
     tree::{self, Node, Tree},
@@ -241,7 +241,7 @@ impl<S> Asked<'_, S> {
         self.job(Vec::new(), move |site| {
             let mut running = query.start_in_order(site, away)?;
             if meets {
-                let kept = keep(&mut running, &fit)?;
+                let kept = keep(&mut running, &fit, &site.pool)?;
                 running.outlive_job()?;
                 return Ok(Made::Sorted(Some(Sorted { fit, kept, running })));
             }
@@ -364,9 +364,15 @@ fn check_keys(
     }
 }
 
-fn keep(running: &mut Running, fit: &Fit) -> Result<Kept, ProtocolError> {
+/// They stay after the job that ran the query, so their memory is asked of the worker beside that job's,
+/// and without any they go to the disk.
+fn keep(running: &mut Running, fit: &Fit, pool: &WorkerPool) -> Result<Kept, ProtocolError> {
     let schema = Arc::new(columns::table_schema(&fit.table));
-    let (space, temp) = (running.steps[0].space.clone(), Arc::clone(&running.temp));
+    let budget = Budget::of_job(pool, 0, pool.resources().max_threads);
+    let (space, temp) = (
+        StepSpace::new(&budget, &running.disk),
+        Arc::clone(&running.temp),
+    );
     let mut keeper = Keeper::new(&schema, &space.space);
     for batch in checked_rows(running, fit) {
         let kept = keeper.push(batch?);

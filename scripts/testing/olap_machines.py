@@ -295,6 +295,7 @@ class Machine:
     # What goes before the command that starts a server.
     serve = ''
     clock = None
+    memory = '3g'
 
     def __init__(self, name, binary, *, access=True, tells=()):
         self.name = PREFIX + name
@@ -302,7 +303,7 @@ class Machine:
         address = f'{Machine.subnet}.{next(Machine.made)}'
         secret = STORE_SECRET if access else 'x' * 40
         run('docker', 'run', '-d', '--init', '--name', self.name, '--network', NETWORK, '--ip', address,
-            '--memory', '3g', '--cpus', '2',
+            '--memory', Machine.memory, '--cpus', '2',
             '-v', f'{binary}:/usr/local/bin/nabedra-db:ro',
             '-v', f'{ROOT}/orm/python/src/nabedra:/opt/nabedra/nabedra:ro',
             *(('-v', f'{Machine.clock}:/opt/clock.so:ro') if Machine.clock else ()),
@@ -1020,6 +1021,7 @@ def main():
                         help='a nabedra-db with the feature test-hooks')
     parser.add_argument('--steps', default='grow,refuse,restart,crashes,leave,many,secrets_stay,first_leaves')
     parser.add_argument('--machines', type=int, default=5, help='how many machines there are after the step grow')
+    parser.add_argument('--memory', default=Machine.memory, help='what each machine has')
     parser.add_argument('--idle-seconds', type=int, default=600)
     parser.add_argument('--settle-seconds', type=int, default=120, help='how long after the last query the step idle begins')
     parser.add_argument('--many', type=int, default=20)
@@ -1029,6 +1031,7 @@ def main():
     parser.add_argument('--logs', type=Path, default=ROOT / 'target/testing-logs/olap-machines')
     parser.add_argument('--keep', action='store_true', help='leave the containers for a look')
     options = parser.parse_args()
+    Machine.memory = options.memory
     clean()
     journey = Journey(options, None)
     try:
