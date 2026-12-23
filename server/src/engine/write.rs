@@ -102,8 +102,15 @@ impl<B: ObjectStore + 'static> Engine<B> {
         validate_row_mutation(table, operation)?;
         let pool = self.worker_pool();
         if !table.is_keyed() {
-            let (index, result) =
-                super::insert_after(store, pool, base, operation, decision_id).await?;
+            let (index, result) = super::insert_after(
+                self,
+                pool,
+                base,
+                operation,
+                decision_id,
+                self.partition_size(),
+            )
+            .await?;
             return Ok((result, index));
         }
         let index = open_accounted_index(store, pool, table_id, &base.index, false).await?;

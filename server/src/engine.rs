@@ -5,6 +5,7 @@
 pub(crate) mod files;
 mod identified;
 mod job;
+mod join;
 mod kept_files;
 pub(crate) use job::{
     CapturedInput, job_memory_bytes, prepare_captured, prepared_control_memory, run_captured,

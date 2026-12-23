@@ -1270,7 +1270,16 @@ async fn write_shards(
     engine::validate_row_mutation(table, &operation)?;
     if !table.is_keyed() {
         let pool = &peers.worker.cpu;
-        return engine::insert_after(storage, pool, snapshot, &operation, commit).await;
+        let target = partition_size(peers)?;
+        return engine::insert_after(
+            &peers.data.storage(),
+            pool,
+            snapshot,
+            &operation,
+            commit,
+            target,
+        )
+        .await;
     }
     let index =
         engine::open_accounted_index(storage, &peers.worker.cpu, table.id, &snapshot.index, false)

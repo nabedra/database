@@ -62,10 +62,14 @@ impl Packed {
                 ));
             }
             [0xff, 0xfe, ..] | [0xfe, 0xff, ..] => {
-                return Err(invalid("it is written in UTF-16, and files are read in UTF-8"));
+                return Err(invalid(
+                    "it is written in UTF-16, and files are read in UTF-8",
+                ));
             }
             [b'P', b'A', b'R', b'1', ..] => {
-                return Err(invalid("it is a Parquet file, and its format has to say so"));
+                return Err(invalid(
+                    "it is a Parquet file, and its format has to say so",
+                ));
             }
             [b'P', b'K', 3, 4, ..] => {
                 return Err(invalid(
@@ -295,7 +299,11 @@ impl Chunks {
 
     /// Quotes that open and don't close are no quotes.
     fn too_long(&mut self) -> Result<Option<Chunk>, Option<ProtocolError>> {
-        let long = || Some(invalid(format!("a row of it has more than {ROW_BYTES} bytes")));
+        let long = || {
+            Some(invalid(format!(
+                "a row of it has more than {ROW_BYTES} bytes"
+            )))
+        };
         let Some(dialect) = &self.dialect else {
             return Err(long());
         };
@@ -391,4 +399,3 @@ pub(super) fn told(error: io::Error) -> ProtocolError {
         Err(error) => invalid(format!("it can't be read ({error})")),
     }
 }
-

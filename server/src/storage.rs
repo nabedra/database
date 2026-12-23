@@ -12,6 +12,8 @@ mod history;
 mod listing;
 #[cfg(feature = "olap")]
 mod loaded;
+mod unused;
+pub(crate) use unused::{KEPT_MS, Unused};
 mod publication;
 mod range_index;
 mod table_control;

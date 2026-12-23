@@ -18,27 +18,34 @@ use std::sync::Arc;
 pub(super) struct Texts {
     pub ty: ColumnType,
     valid: Vec<bool>,
+    /// For what is inside a list or a record.
+    rows: Option<Vec<u32>>,
     kind: Kind,
 }
 
 enum Kind {
-    Value {
-        ends: Vec<i32>,
-        bytes: Vec<u8>,
-        rows: Option<Vec<u32>>,
-    },
-    List {
-        ends: Vec<i32>,
-        items: Box<Texts>,
-    },
+    Value { ends: Vec<i32>, bytes: Vec<u8> },
+    List { ends: Vec<i32>, items: Box<Texts> },
     Record(Vec<(String, Texts)>),
 }
 
 /// A value that isn't of the type of its column.
 pub(super) struct Wrong {
     pub row: usize,
-    pub value: String,
-    pub ty: String,
+    pub problem: String,
+}
+
+/// The same type with every part of it nullable, as values are before the bad rows are gone.
+pub(crate) fn relaxed(ty: &ColumnType) -> ColumnType {
+    match ty {
+        ColumnType::List(item) => ColumnType::List(Box::new(relaxed(&item.ty).with(true))),
+        ColumnType::Record(fields) => {
+            let every = fields.iter();
+            let every = every.map(|(name, one)| (name.clone(), relaxed(&one.ty).with(true)));
+            ColumnType::Record(every.collect())
+        }
+        plain => plain.clone(),
+    }
 }
 
 impl Texts {
@@ -61,13 +68,21 @@ impl Texts {
             _ => Kind::Value {
                 ends: vec![0],
                 bytes: Vec::new(),
-                rows: inside.then(Vec::new),
             },
         };
         Self {
             ty: ty.clone(),
             valid: Vec::new(),
+            rows: inside.then(Vec::new),
             kind,
+        }
+    }
+
+    /// Only what says where values were.
+    fn shell(ty: &ColumnType, rows: Option<Vec<u32>>) -> Self {
+        Self {
+            rows,
+            ..Self::of(ty, true)
         }
     }
 
@@ -77,11 +92,9 @@ impl Texts {
 
     pub fn empty(&mut self, row: usize) {
         self.valid.push(false);
+        self.rows.iter_mut().for_each(|rows| rows.push(row as u32));
         match &mut self.kind {
-            Kind::Value { ends, bytes, rows } => {
-                ends.push(bytes.len() as i32);
-                rows.iter_mut().for_each(|rows| rows.push(row as u32));
-            }
+            Kind::Value { ends, bytes } => ends.push(bytes.len() as i32),
             Kind::List { ends, items } => ends.push(items.len() as i32),
             Kind::Record(fields) => fields.iter_mut().for_each(|(_, one)| one.empty(row)),
         }
@@ -89,12 +102,12 @@ impl Texts {
 
     /// A value whose text `write` adds. Lists and records have none.
     pub fn value(&mut self, row: usize, write: impl FnOnce(&mut Vec<u8>)) {
-        let Kind::Value { ends, bytes, rows } = &mut self.kind else {
+        let Kind::Value { ends, bytes } = &mut self.kind else {
             return self.empty(row);
         };
         write(bytes);
         ends.push(bytes.len() as i32);
-        rows.iter_mut().for_each(|rows| rows.push(row as u32));
+        self.rows.iter_mut().for_each(|rows| rows.push(row as u32));
         self.valid.push(true);
     }
 
@@ -113,20 +126,36 @@ impl Texts {
     }
 
     /// The end of a list or a record whose parts were added.
-    pub fn close(&mut self, valid: bool) {
+    pub fn close(&mut self, row: usize, valid: bool) {
+        self.rows.iter_mut().for_each(|rows| rows.push(row as u32));
         if let Kind::List { ends, items } = &mut self.kind {
             ends.push(items.len() as i32);
         }
         self.valid.push(valid);
     }
 
-    /// The values in their type, and those that couldn't be converted, which are empty.
-    pub fn finish(self, wrong: &mut Vec<Wrong>) -> Result<ArrayRef, ProtocolError> {
-        let nulls = NullBuffer::from(self.valid);
+    /// What is empty inside a list or a record that can't have it.
+    fn check(&self, nullable: bool, values: &ArrayRef, name: &str, wrong: &mut Vec<Wrong>) {
+        let (false, Some(rows)) = (nullable, &self.rows) else {
+            return;
+        };
+        let empty = (0..values.len()).filter(|at| values.is_null(*at));
+        wrong.extend(empty.map(|at| Wrong {
+            row: rows[at] as usize,
+            problem: format!("{name} is empty, and its type is {}", self.ty),
+        }));
+    }
+
+    /// The values in their type with every part nullable, and those that couldn't be converted, which are
+    /// empty.
+    pub fn finish(mut self, wrong: &mut Vec<Wrong>) -> Result<ArrayRef, ProtocolError> {
+        let ty = relaxed(&self.ty);
+        let is_there = std::mem::take(&mut self.valid);
+        let nulls = NullBuffer::from(is_there.as_slice());
         let nulls = (nulls.null_count() != 0).then_some(nulls);
         let failed = |error: arrow_schema::ArrowError| invalid(format!("a file: {error}"));
         Ok(match self.kind {
-            Kind::Value { ends, bytes, rows } => {
+            Kind::Value { ends, bytes } => {
                 let ends = OffsetBuffer::new(ScalarBuffer::from(ends));
                 let texts =
                     StringArray::try_new(ends, Buffer::from_vec(bytes), nulls).map_err(failed)?;
@@ -135,32 +164,62 @@ impl Texts {
                     let bad = (0..texts.len())
                         .filter(|at| values.is_null(*at) && !texts.is_null(*at))
                         .map(|at| Wrong {
-                            row: rows.as_ref().map_or(at, |rows| rows[at] as usize),
-                            value: nabedra_protocol::types::shorten(texts.value(at)),
-                            ty: self.ty.to_string(),
+                            row: self.rows.as_ref().map_or(at, |rows| rows[at] as usize),
+                            problem: format!(
+                                "\"{}\" is no {}",
+                                nabedra_protocol::types::shorten(texts.value(at)),
+                                self.ty
+                            ),
                         });
                     wrong.extend(bad);
                 }
                 values
             }
             Kind::List { ends, items } => {
-                let DataType::List(field) = data_type(&self.ty) else {
+                let DataType::List(field) = data_type(&ty) else {
                     unreachable!("a list")
                 };
                 let ends = OffsetBuffer::new(ScalarBuffer::from(ends));
+                let ColumnType::List(item) = &self.ty else {
+                    unreachable!("a list")
+                };
+                let rows = items.rows.clone();
+                let own = Self::shell(&item.ty, rows);
                 let items = items.finish(wrong)?;
+                own.check(item.nullable, &items, "a value of the list", wrong);
                 Arc::new(ListArray::try_new(field, ends, items, nulls).map_err(failed)?)
             }
             Kind::Record(fields) => {
-                let DataType::Struct(types) = data_type(&self.ty) else {
+                let DataType::Struct(types) = data_type(&ty) else {
                     unreachable!("a record")
                 };
-                let count = nulls.as_ref().map(NullBuffer::len);
-                let columns = fields
-                    .into_iter()
-                    .map(|(_, one)| one.finish(wrong))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let _ = count;
+                let ColumnType::Record(all) = &self.ty else {
+                    unreachable!("a record")
+                };
+                let mut columns = Vec::with_capacity(fields.len());
+                for ((name, one), (_, typed)) in fields.into_iter().zip(all) {
+                    let own = Self::shell(&typed.ty, one.rows.clone());
+                    let values = one.finish(wrong)?;
+                    if !typed.nullable {
+                        // A field is empty when its record is.
+                        let there = values.nulls().map(|own| {
+                            let there = is_there.iter().enumerate();
+                            NullBuffer::from_iter(
+                                there.map(|(at, there)| !there || own.is_valid(at)),
+                            )
+                        });
+                        let seen = there.map(|there| {
+                            Arc::new(BooleanArray::new(
+                                there.inner().clone(),
+                                Some(there.clone()),
+                            )) as ArrayRef
+                        });
+                        if let Some(seen) = seen {
+                            own.check(false, &seen, &format!("\"{name}\""), wrong);
+                        }
+                    }
+                    columns.push(values);
+                }
                 Arc::new(StructArray::try_new(types, columns, nulls).map_err(failed)?)
             }
         })

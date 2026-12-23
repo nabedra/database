@@ -25,10 +25,15 @@ impl<B: ObjectStore> Storage<B> {
         list: &LoadedFiles,
     ) -> Result<Vec<FileId>, StorageError> {
         let key = ObjectKey::loaded_files(table, list.list.as_bytes());
-        let object = self.read(&key, MAX_LIST_BYTES).await.map_err(|error| match error {
-            StorageError::NotFound | StorageError::LimitExceeded => StorageError::InvalidCatalog,
-            other => other,
-        })?;
+        let object = self
+            .read(&key, MAX_LIST_BYTES)
+            .await
+            .map_err(|error| match error {
+                StorageError::NotFound | StorageError::LimitExceeded => {
+                    StorageError::InvalidCatalog
+                }
+                other => other,
+            })?;
         let (files, rest) = object
             .bytes
             .strip_prefix(HEADER)

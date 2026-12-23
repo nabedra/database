@@ -5,9 +5,10 @@
 //! doesn't run a second time. What an attempt leaves when it fails is removed by the maintenance.
 use super::{
     MutationResult,
+    files::Outside,
+    join,
     mutation::Equal,
     open_accounted_index,
-    files::Outside,
     plan::{Asked, Change, Fit, Made, Others, Store, To, outside_tables, put_file, shards_of},
     storage_failure,
 };
@@ -17,14 +18,14 @@ use crate::{
     partition_size::PartitionSize,
     protocol::{
         ErrorCode, Key, LoadPayload, Operation, Outcome, PlanText, ProtocolError, Request, Row,
-        SaveMode, SavePayload,
-        Schema, SuccessResponse, TableDescriptor, TableFormat,
+        SaveMode, SavePayload, Schema, SuccessResponse, TableDescriptor, TableFormat,
     },
     snapshot::FileWriter,
     storage::{
-        CatalogFence, Decision, HistoryBudget, IndexedShard, KeyRange, LoadedTableHead, ObjectKey,
-        LoadedFiles, ObjectStore, PreparedTablePublication, PublicationOutcome, RangeIndexHead, ReaderPin,
-        Storage, StorageError, TableHeadState, TableRequestBinding, TableSnapshot,
+        CatalogFence, Decision, HistoryBudget, IndexedShard, KEPT_MS, KeyRange, LoadedFiles,
+        LoadedTableHead, ObjectKey, ObjectStore, PreparedTablePublication, PublicationOutcome,
+        RangeIndexHead, ReaderPin, Storage, StorageError, TableHeadState, TableRequestBinding,
+        TableSnapshot,
     },
     worker_pool::WorkerPool,
 };
@@ -71,7 +72,11 @@ pub(crate) enum Work<'a> {
 #[serde(untagged)]
 enum Answer {
     Saved(Saved),
-    Loaded { files: u64, rows: u64, bad_rows: u64 },
+    Loaded {
+        files: u64,
+        rows: u64,
+        bad_rows: u64,
+    },
 }
 
 /// What was made for an earlier attempt of a load.
@@ -148,6 +153,8 @@ impl<S> Save<'_, S> {
         };
         let mut ready = None;
         let mut loading = None;
+        // The files of a write that takes longer than any should are removed.
+        let last = nabedra_rt::time::now() + Duration::from_millis(KEPT_MS / 3 * 2);
         for attempt in 1..=ATTEMPTS {
             if attempt > 1 {
                 nabedra_rt::time::sleep(crate::storage::cas_retry_delay(attempt - 1)).await;
@@ -178,11 +185,18 @@ impl<S> Save<'_, S> {
                     None => Err(unknown()),
                 },
             };
+            if nabedra_rt::time::now() > last {
+                return Err(failed(
+                    ErrorCode::LimitExceeded,
+                    "the write took longer than 12 hours",
+                ));
+            }
             let next = next.map(|(snapshot, answer)| {
                 let encoded = response::encode_success(request.request_id, &answer, false);
                 (snapshot, encoded)
             });
             if let Some(answer) = self.publish(request, body, binding, base, next).await? {
+                join::later(&self.store, self.pool, binding.table_id(), self.target);
                 return Ok(answer);
             }
         }
@@ -544,7 +558,8 @@ fn load_plan(payload: &LoadPayload, table: &TableDescriptor) -> Result<PlanText,
         })
         .collect();
     PlanText::parse(&format!(
-        r#"{{"from":{{"files":{},"format":{},"columns":{{{}}},"bad_rows":{}}},"steps":[]}}"#,
+        r#"{{"version":{},"from":{{"files":{},"format":{},"columns":{{{}}},"bad_rows":{}}},"steps":[]}}"#,
+        nabedra_protocol::plan::PLAN_VERSION,
         json(&payload.files),
         json(&payload.format),
         columns.join(","),
@@ -554,13 +569,15 @@ fn load_plan(payload: &LoadPayload, table: &TableDescriptor) -> Result<PlanText,
 
 /// The rows of an insert into a table without a key, as a file after its last row. The maintenance joins
 /// such files.
-pub(crate) async fn insert_after<B: ObjectStore>(
-    storage: &Storage<B>,
+pub(crate) async fn insert_after<B: ObjectStore + 'static, S: Store<B>>(
+    store: &S,
     pool: &WorkerPool,
     base: &TableSnapshot,
     operation: &Operation,
     commit: Uuid,
+    target: PartitionSize,
 ) -> Result<(RangeIndexHead, MutationResult), ProtocolError> {
+    let storage = store.storage();
     let table = &base.descriptor;
     let rows = |rows: &[Row]| {
         let schema = Arc::new(columns::table_schema(table));
@@ -593,6 +610,7 @@ pub(crate) async fn insert_after<B: ObjectStore>(
     writer.finish()?;
     let part = part.ok_or_else(unknown)?;
     let file = put_file(storage, ObjectKey::partition(table.id, commit, 0), part).await?;
+    join::later(store, pool, table.id, target);
     Ok((add_after(storage, pool, base, vec![file]).await?, result))
 }
 

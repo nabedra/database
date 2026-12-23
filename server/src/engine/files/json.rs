@@ -165,7 +165,7 @@ fn put(texts: &mut Texts, raw: &str, row: usize) -> Result<(), String> {
                 problem.get_or_insert(error.to_string());
             }
         }
-        texts.close(problem.is_none());
+        texts.close(row, problem.is_none());
         return problem.map_or(Ok(()), Err);
     }
     if texts.fields().is_some() {
@@ -198,7 +198,7 @@ fn put(texts: &mut Texts, raw: &str, row: usize) -> Result<(), String> {
                 }
             }
         }
-        texts.close(problem.is_none());
+        texts.close(row, problem.is_none());
         return problem.map_or(Ok(()), Err);
     }
     let is_text = texts.ty == crate::protocol::ColumnType::Utf8;

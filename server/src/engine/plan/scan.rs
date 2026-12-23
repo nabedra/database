@@ -103,7 +103,11 @@ impl Table {
     pub(super) fn one_part(&self, part: u32, parts: u32, from_file: usize) -> Self {
         let each: Vec<u64> = match &self.outside {
             Some(outside) => outside.files.iter().map(|file| file.size.max(1)).collect(),
-            None => self.shards.iter().map(|shard| shard.file.row_count).collect(),
+            None => self
+                .shards
+                .iter()
+                .map(|shard| shard.file.row_count)
+                .collect(),
         };
         let all: u64 = each.iter().sum();
         let cut = |at: u32| (u128::from(all) * u128::from(at) / u128::from(parts)) as u64;

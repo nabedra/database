@@ -199,8 +199,9 @@ pub(crate) fn wider(a: &ColumnType, b: &ColumnType) -> Option<ColumnType> {
                 all.push((
                     name.clone(),
                     match other {
-                        Some((_, other)) => wider(&one.ty, &other.ty)?
-                            .with(one.nullable || other.nullable),
+                        Some((_, other)) => {
+                            wider(&one.ty, &other.ty)?.with(one.nullable || other.nullable)
+                        }
                         None => one.ty.clone().with(true),
                     },
                 ));
@@ -423,9 +424,8 @@ impl Shape {
             _ if depth >= MOST_DEPTH => ColumnType::Utf8,
             Self::List(items) => ColumnType::List(Box::new(items.column(depth + 1).with(true))),
             Self::Record(fields) => {
-                let is_name = |(name, _): &(String, Self)| {
-                    crate::protocol::validate_identifier(name).is_ok()
-                };
+                let is_name =
+                    |(name, _): &(String, Self)| crate::protocol::validate_identifier(name).is_ok();
                 let most = nabedra_protocol::types::MAX_RECORD_FIELDS;
                 if fields.is_empty() || fields.len() > most || !fields.iter().all(is_name) {
                     return ColumnType::Utf8;

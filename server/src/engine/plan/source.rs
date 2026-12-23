@@ -5,7 +5,9 @@ use super::{
 };
 use crate::{
     columns::pieces::Pieces,
-    engine::{Engine, files::Outside, kept_files::KeptFiles, open_accounted_index, storage_failure},
+    engine::{
+        Engine, files::Outside, kept_files::KeptFiles, open_accounted_index, storage_failure,
+    },
     protocol::{ErrorCode, Key, Outcome, ProtocolError, Row, TableDescriptor},
     scheduling::MemoryCharge,
     snapshot::{ColumnFile, Ending},
@@ -16,8 +18,8 @@ use crate::{
     worker_pool::WorkerPool,
 };
 use bytes::Bytes;
-use nabedra_protocol::plan::Plan;
 use futures_util::{StreamExt, stream};
+use nabedra_protocol::plan::Plan;
 use std::{
     collections::BTreeMap,
     marker::PhantomData,

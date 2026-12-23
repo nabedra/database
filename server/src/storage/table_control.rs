@@ -379,6 +379,24 @@ fn table_target(operation: &Operation) -> Result<Option<Uuid>, StorageError> {
 }
 
 impl<B: ObjectStore> Storage<B> {
+    /// Names other files with the same rows, which is no change that a request asks for.
+    pub(crate) async fn publish_same_rows(
+        &self,
+        base: &LoadedTableHead,
+        index: RangeIndexHead,
+    ) -> Result<(), StorageError> {
+        if base.state() != TableHeadState::Live {
+            return Err(StorageError::Conflict);
+        }
+        let mut head = base.head.clone();
+        head.advance();
+        head.snapshot.index = index;
+        head.validate(base.table_id())?;
+        self.write_table_head(&head, WriteCondition::Match(&base.etag))
+            .await
+            .map(drop)
+    }
+
     pub async fn load_table_head(&self, table: Uuid) -> Result<LoadedTableHead, StorageError> {
         if table.is_nil() {
             return Err(StorageError::InvalidPath);

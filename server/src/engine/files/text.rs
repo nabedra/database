@@ -3,10 +3,10 @@ use super::{
     csv::{self, Dialect},
     json,
     lines::{self, Chunk, Packed},
-    texts::{Texts, Wrong},
+    texts::{Texts, Wrong, relaxed},
 };
 use crate::{
-    columns::invalid,
+    columns::{data_type, invalid},
     protocol::{ColumnType, ProtocolError},
 };
 use arrow_array::{Array, ArrayRef, new_null_array};
@@ -36,7 +36,7 @@ pub(crate) struct TextFile {
 
 /// A chunk as columns, with what is wrong with some rows.
 pub(crate) struct TextRows {
-    /// As the columns of the source, without those that nobody wants.
+    /// As the columns of the source with every part nullable, without those that nobody wants.
     pub columns: Vec<Option<ArrayRef>>,
     pub rows: usize,
     /// Where in the chunk each row starts.
@@ -53,7 +53,11 @@ impl TextSource {
         all: bool,
         packed: Packed,
     ) -> Result<TextFile, ProtocolError> {
-        let bom = if beginning.starts_with(b"\xef\xbb\xbf") { 3 } else { 0 };
+        let bom = if beginning.starts_with(b"\xef\xbb\xbf") {
+            3
+        } else {
+            0
+        };
         let mut file = TextFile {
             dialect: None,
             width: 0,
@@ -98,7 +102,9 @@ impl TextSource {
             let mut widths: Vec<_> = found.rows.iter().map(Vec::len).collect();
             widths.sort_unstable();
             let width = widths[widths.len() / 2];
-            file.places = (0..width).map(|at| (at < names.len()).then_some(at)).collect();
+            file.places = (0..width)
+                .map(|at| (at < names.len()).then_some(at))
+                .collect();
         }
         file.width = file.places.len();
         for (at, column) in self.columns.iter().enumerate() {
@@ -155,15 +161,14 @@ impl TextSource {
             let column = &self.columns[at];
             let Some(one) = one else {
                 let missing = self.wanted[at];
-                columns.push(
-                    missing.then(|| new_null_array(&crate::columns::data_type(&column.ty), rows)),
-                );
+                columns
+                    .push(missing.then(|| new_null_array(&data_type(&relaxed(&column.ty)), rows)));
                 continue;
             };
             let mut wrong = Vec::new();
             let values = one.finish(&mut wrong)?;
-            more.extend(wrong.into_iter().map(|Wrong { row, value, ty }| {
-                (row, format!("column \"{}\": \"{value}\" is no {ty}", column.name))
+            more.extend(wrong.into_iter().map(|Wrong { row, problem }| {
+                (row, format!("column \"{}\": {problem}", column.name))
             }));
             if !column.nullable && values.null_count() != 0 {
                 let empty = (0..rows).filter(|row| values.is_null(*row));

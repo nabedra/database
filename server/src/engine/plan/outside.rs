@@ -20,7 +20,7 @@ use crate::{
     },
     engine::files::{
         Ask, Bad, Chunks, Outside, Packed, Part, READING_BYTES, TextFile, TextSource, Wait,
-        beginning, lines_before,
+        beginning, lines_before, relaxed,
     },
     protocol::{ColumnType, ErrorCode, Outcome, ProtocolError},
 };
@@ -115,8 +115,7 @@ pub(super) fn parts(
     let declared = outside.spec.columns.len();
     // Whether a row is a bad one can't depend on the columns that a query happens to read, unless the
     // query fails with the first one.
-    let wanted =
-        |at: usize| scan.read.contains(&at) || bad_rows != BadRows::Stop;
+    let wanted = |at: usize| scan.read.contains(&at) || bad_rows != BadRows::Stop;
     let text = TextSource {
         format: outside.spec.format,
         columns: columns[..declared].to_vec(),
@@ -200,7 +199,8 @@ impl Reader {
                 }
                 let (start, space) = first.unzip();
                 let space = space.unwrap_or_else(|| {
-                    self.files.space((range.end - range.start).min(READING_BYTES) as usize)
+                    self.files
+                        .space((range.end - range.start).min(READING_BYTES) as usize)
                 });
                 let chunks = Chunks::new(
                     self.asks(number),
@@ -367,9 +367,8 @@ impl Reader {
         let Opened::Parquet { file, fits, .. } = &*opened else {
             return Err(internal(&"a text file has no row groups"));
         };
-        let known = |at: usize| {
-            fits[at].place.is_some() && fits[at].from == self.scan.columns[at].ty
-        };
+        let known =
+            |at: usize| fits[at].place.is_some() && fits[at].from == self.scan.columns[at].ty;
         let skip = Skip::new(&self.scan.all, &self.scan.columns, known);
         let can_have = |group: usize| {
             let Some(skip) = &skip else {
@@ -420,15 +419,29 @@ impl Reader {
             .seen
             .rows_in
             .fetch_add(rows as u64, Ordering::Relaxed);
-        let options = RecordBatchOptions::new().with_row_count(Some(rows));
-        let read = schema(&self.scan.columns);
-        let mut batch = RecordBatch::try_new_with_options(read, columns, &options)?;
+        let make = |columns, rows, strict: bool| {
+            let options = RecordBatchOptions::new().with_row_count(Some(rows));
+            let mut read = self.scan.columns.clone();
+            if !strict {
+                read.iter_mut().for_each(|one| {
+                    one.nullable = true;
+                    one.ty = relaxed(&one.ty);
+                });
+            }
+            RecordBatch::try_new_with_options(schema(&read), columns, &options)
+        };
+        let (mut columns, mut rows) = (columns, rows);
         if let Some(good) = bad {
-            batch = super::scan::filter(&batch, &good)?;
+            let batch = super::scan::filter(&make(columns, rows, false)?, &good)?;
+            (columns, rows) = (batch.columns().to_vec(), batch.num_rows());
         }
-        if batch.num_rows() == 0 {
+        if rows == 0 {
             return Ok(None);
         }
+        for (one, column) in columns.iter_mut().zip(&self.scan.columns) {
+            *one = fitted(one, &relaxed(&column.ty), &column.ty).map_err(failed)?;
+        }
+        let batch = make(columns, rows, true)?;
         met(&self.scan, self.condition.as_ref(), &batch)
     }
 }
@@ -540,13 +553,17 @@ impl TextPart {
                     }
                 }
             }
-            let columns = reader.scan.read.iter().map(|at| match found.columns.get(*at) {
-                Some(one) => one.clone().expect("it is wanted"),
-                None => {
-                    let none = || new_null_array(&DataType::Utf8, rows);
-                    texts.clone().unwrap_or_else(none)
-                }
-            });
+            let columns = reader
+                .scan
+                .read
+                .iter()
+                .map(|at| match found.columns.get(*at) {
+                    Some(one) => one.clone().expect("it is wanted"),
+                    None => {
+                        let none = || new_null_array(&DataType::Utf8, rows);
+                        texts.clone().unwrap_or_else(none)
+                    }
+                });
             if let Some(batch) = reader.give(columns.collect(), rows, good)? {
                 return Ok(Some(batch));
             }
@@ -760,9 +777,9 @@ impl GroupsPart {
                     Some(place) => {
                         let at = self.own.partition_point(|one| *one < place);
                         let own = Arc::clone(&own[at]);
-                        fitted(&own, &fit.from, &column.ty).map_err(told)?
+                        fitted(&own, &fit.from, &relaxed(&column.ty)).map_err(told)?
                     }
-                    None => new_null_array(&data_type(&column.ty), rows),
+                    None => new_null_array(&data_type(&relaxed(&column.ty)), rows),
                 };
                 if !column.nullable && values.null_count() != 0 {
                     let empty = (0..rows).filter(|row| values.is_null(*row));
@@ -775,7 +792,10 @@ impl GroupsPart {
                 bad.sort_by_key(|(row, _)| *row);
                 bad.dedup_by_key(|(row, _)| *row);
                 let problem = |column: &Column| {
-                    format!("column \"{}\" is empty, and its type is {}", column.name, column.ty)
+                    format!(
+                        "column \"{}\" is empty, and its type is {}",
+                        column.name, column.ty
+                    )
                 };
                 if reader.outside.spec.bad_rows == BadRows::Stop {
                     let (row, column) = bad[0];
@@ -830,12 +850,8 @@ fn fitted(
             };
             let list = values.as_list::<i32>();
             let items = fitted(list.values(), &from.ty, &to_item.ty)?;
-            let made = ListArray::try_new(
-                field,
-                list.offsets().clone(),
-                items,
-                list.nulls().cloned(),
-            );
+            let made =
+                ListArray::try_new(field, list.offsets().clone(), items, list.nulls().cloned());
             Arc::new(made.map_err(wrong)?)
         }
         (ColumnType::Record(from), ColumnType::Record(to_fields)) => {

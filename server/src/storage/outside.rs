@@ -42,7 +42,9 @@ fn failure<E: ProvideErrorMetadata, R>(error: &SdkError<E, R>, status: Option<u1
 macro_rules! sent {
     ($request:expr) => {
         $request.await.map_err(|error| {
-            let status = error.raw_response().map(|response| response.status().as_u16());
+            let status = error
+                .raw_response()
+                .map(|response| response.status().as_u16());
             failure(&error, status)
         })
     };
@@ -83,7 +85,9 @@ impl Outside {
             again,
         )
         .await?;
-        let next = page.next_continuation_token.filter(|_| page.is_truncated == Some(true));
+        let next = page
+            .next_continuation_token
+            .filter(|_| page.is_truncated == Some(true));
         let found = page.contents.unwrap_or_default().into_iter();
         let found = found
             .map(|one| {
@@ -142,7 +146,12 @@ impl Outside {
     pub async fn create(&self, bucket: &str, key: &str, bytes: Bytes) -> Result<(), Failure> {
         retry_reads(
             || async {
-                let request = self.0.put_object().bucket(bucket).key(key).if_none_match("*");
+                let request = self
+                    .0
+                    .put_object()
+                    .bucket(bucket)
+                    .key(key)
+                    .if_none_match("*");
                 sent!(request.body(ByteStream::from(bytes.clone())).send()).map(drop)
             },
             again,

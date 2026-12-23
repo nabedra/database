@@ -60,7 +60,11 @@ impl<'a> Scanner<'a> {
     }
 
     /// The row that starts at `at`, which is before the end.
-    pub fn record(&mut self, mut at: usize, fields: &mut Vec<Field>) -> Result<Record, ProtocolError> {
+    pub fn record(
+        &mut self,
+        mut at: usize,
+        fields: &mut Vec<Field>,
+    ) -> Result<Record, ProtocolError> {
         fields.clear();
         let bytes = self.bytes;
         loop {
@@ -251,11 +255,7 @@ pub(super) struct Sniffed {
 }
 
 /// `wanted` are the names that its first row can have.
-pub(super) fn sniff(
-    bytes: &[u8],
-    last: bool,
-    wanted: &[&str],
-) -> Result<Sniffed, ProtocolError> {
+pub(super) fn sniff(bytes: &[u8], last: bool, wanted: &[&str]) -> Result<Sniffed, ProtocolError> {
     let mut best: Option<(u64, Sniffed)> = None;
     let escapes: &[u8] = match bytes.windows(2).any(|pair| pair == b"\\\"") {
         true => &[QUOTE, b'\\'],
@@ -320,8 +320,15 @@ fn read_sample(
     let Some(first) = found.rows.first() else {
         return Ok((0, found));
     };
-    let names = first.iter().filter(|name| wanted.contains(&name.trim())).count() as u64;
-    let same = found.rows.iter().filter(|row| row.len() == first.len()).count() as u64;
+    let names = first
+        .iter()
+        .filter(|name| wanted.contains(&name.trim()))
+        .count() as u64;
+    let same = found
+        .rows
+        .iter()
+        .filter(|row| row.len() == first.len())
+        .count() as u64;
     let share = match first.len() {
         1 => 0,
         width => same * 1000 / found.rows.len() as u64 * 100 + width.min(99) as u64,

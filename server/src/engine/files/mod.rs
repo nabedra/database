@@ -15,6 +15,7 @@ pub(crate) use describe::{describe, wider};
 pub(crate) use lines::{Ask, Chunks, Packed, Part, READING_BYTES, Wait, beginning, lines_before};
 pub(crate) use paths::{Path, prepare};
 pub(crate) use text::{TextFile, TextSource};
+pub(crate) use texts::relaxed;
 
 use crate::{
     columns::invalid,
@@ -88,11 +89,7 @@ pub(crate) fn id_of(files: &Files) -> Uuid {
 }
 
 fn unavailable(message: impl Into<String>) -> ProtocolError {
-    ProtocolError::new(
-        ErrorCode::StorageUnavailable,
-        message,
-        Outcome::NotApplied,
-    )
+    ProtocolError::new(ErrorCode::StorageUnavailable, message, Outcome::NotApplied)
 }
 
 /// Why a bucket or a file can't be used.

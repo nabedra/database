@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
+pub(super) const TABLES_PREFIX: &str = "tables/";
 pub(super) const TABLE_HEAD_PREFIX: &str = "table-control/heads/";
 pub(super) const NAMESPACE_PAGES_PREFIX: &str = "table-control/namespace-pages/";
 pub(super) const NAMESPACE_PINS_PREFIX: &str = "table-control/namespace-pins/";
@@ -39,6 +40,9 @@ pub struct VersionCursor {
 pub struct VersionPage {
     /// Includes delete markers. Each entry has an explicit version ID.
     pub versions: Vec<ObjectVersion>,
+    /// When each was written, in milliseconds since 1970. Empty when the store doesn't say.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modified_ms: Vec<u64>,
     pub next: Option<VersionCursor>,
 }
 
@@ -70,6 +74,7 @@ pub(super) fn check_list_prefix(
         .strip_prefix(namespace.as_str())
         .ok_or(StorageError::InvalidPath)?;
     if (!versions && relative == TABLE_HEAD_PREFIX)
+        || versions && relative == TABLES_PREFIX
         || relative == NAMESPACE_PINS_PREFIX
         || versions && matches!(relative, NAMESPACE_PAGES_PREFIX | NAMESPACE_CURSORS_PREFIX)
     {
@@ -158,7 +163,10 @@ pub(super) fn validate_version_page(
     limit: usize,
     page: &VersionPage,
 ) -> Result<(), StorageError> {
-    if page.versions.len() > limit || page.versions.is_empty() && page.next.is_some() {
+    if page.versions.len() > limit
+        || page.versions.is_empty() && page.next.is_some()
+        || !page.modified_ms.is_empty() && page.modified_ms.len() != page.versions.len()
+    {
         return Err(StorageError::InvalidCatalog);
     }
     check_cursor(prefix, page.next.as_ref()).map_err(|_| StorageError::InvalidCatalog)?;

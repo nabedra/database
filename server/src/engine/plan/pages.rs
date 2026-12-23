@@ -141,7 +141,11 @@ impl Reader {
                 return Err(changed());
             }
         }
-        if reader.place != *place {
+        let asked = Place {
+            files,
+            ..place.clone()
+        };
+        if reader.place != asked {
             return Err(changed());
         }
         Ok(reader)

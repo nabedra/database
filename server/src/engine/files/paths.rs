@@ -108,7 +108,9 @@ impl Path {
                 "the path \"{shown}\" has more than {LONGEST_PATH} bytes"
             )));
         }
-        let found = text.strip_prefix("s3://").and_then(|rest| rest.split_once('/'));
+        let found = text
+            .strip_prefix("s3://")
+            .and_then(|rest| rest.split_once('/'));
         let Some((bucket, key)) = found.filter(|(bucket, _)| !bucket.is_empty()) else {
             return Err(invalid(format!(
                 "\"{shown}\" is no path of files. The server reads them from a bucket: \

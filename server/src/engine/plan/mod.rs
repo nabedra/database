@@ -56,8 +56,8 @@ use nabedra_protocol::{
     plan::Plan,
 };
 use optimize::Sizes;
-use sha2::Digest;
 use run::{ByFile, Runner};
+use sha2::Digest;
 use std::{
     collections::BTreeMap,
     sync::{Arc, atomic::AtomicUsize},
@@ -104,7 +104,11 @@ impl Tables {
             any = true;
             digest.update(one.digest);
         }
-        if any { digest.finalize().into() } else { [0; 32] }
+        if any {
+            digest.finalize().into()
+        } else {
+            [0; 32]
+        }
     }
 
     /// The same, with only the rows from a place of the result on.

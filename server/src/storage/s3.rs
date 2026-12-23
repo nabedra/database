@@ -423,32 +423,50 @@ impl ObjectStore for S3Store {
             .send()
             .await
             .map_err(|_| StorageError::Unavailable)?;
-        let version = |key: Option<&str>, id: Option<&str>, latest: Option<bool>| {
+        let version = |key: Option<&str>,
+                       id: Option<&str>,
+                       latest: Option<bool>,
+                       modified: Option<&aws_sdk_s3::primitives::DateTime>| {
             Ok((
                 ObjectVersion {
                     key: key.ok_or(StorageError::InvalidCatalog)?.to_owned(),
                     version_id: id.ok_or(StorageError::InvalidCatalog)?.to_owned(),
                 },
                 latest.ok_or(StorageError::InvalidCatalog)?,
+                modified
+                    .and_then(|time| u64::try_from(time.to_millis().ok()?).ok())
+                    .ok_or(StorageError::InvalidCatalog)?,
             ))
         };
         let mut versions = response
             .versions()
             .iter()
-            .map(|entry| version(entry.key(), entry.version_id(), entry.is_latest()))
-            .chain(
-                response
-                    .delete_markers()
-                    .iter()
-                    .map(|entry| version(entry.key(), entry.version_id(), entry.is_latest())),
-            )
+            .map(|entry| {
+                version(
+                    entry.key(),
+                    entry.version_id(),
+                    entry.is_latest(),
+                    entry.last_modified(),
+                )
+            })
+            .chain(response.delete_markers().iter().map(|entry| {
+                version(
+                    entry.key(),
+                    entry.version_id(),
+                    entry.is_latest(),
+                    entry.last_modified(),
+                )
+            }))
             .collect::<Result<Vec<_>, StorageError>>()?;
         // The SDK exposes delete markers in a separate array. Recombine
         // them with versions, placing the provider's current version first.
-        versions.sort_by(|(a, a_current), (b, b_current)| {
+        versions.sort_by(|(a, a_current, _), (b, b_current, _)| {
             a.key.cmp(&b.key).then_with(|| b_current.cmp(a_current))
         });
-        let versions = versions.into_iter().map(|(item, _)| item).collect();
+        let (versions, modified_ms) = versions
+            .into_iter()
+            .map(|(item, _, modified)| (item, modified))
+            .unzip();
         let next = if response
             .is_truncated()
             .ok_or(StorageError::InvalidCatalog)?
@@ -463,7 +481,11 @@ impl ObjectStore for S3Store {
         } else {
             None
         };
-        let page = VersionPage { versions, next };
+        let page = VersionPage {
+            versions,
+            modified_ms,
+            next,
+        };
         validate_version_page(prefix, cursor, limit, &page)?;
         Ok(page)
     }
