@@ -213,18 +213,23 @@ class Tables:
 
 
 def send_operation(url, token, operation, payload):
-    """One request without an ORM. The same request again gives its outcome and isn't applied twice."""
-    body = json.dumps({"request_id": str(uuid.uuid4()), "operation": operation, "payload": payload}).encode()
-    request = Request(url + "/v1/operations", data=body, headers={
-        "Authorization": "Bearer " + token, "Content-Type": "application/json"})
+    """One request without an ORM, again when the store was busy."""
+    identity = str(uuid.uuid4())
     for _ in range(5):
+        body = json.dumps({"request_id": identity, "operation": operation, "payload": payload}).encode()
+        request = Request(url + "/v1/operations", data=body, headers={
+            "Authorization": "Bearer " + token, "Content-Type": "application/json"})
         try:
             with urlopen(request, timeout=120) as response:
                 return json.load(response)["data"]
         except HTTPError as error:
             refusal = json.load(error)["error"]
             if refusal["outcome"] != "unknown":
-                break
+                if refusal["code"] not in ("storage_unavailable", "overloaded"):
+                    break
+                # Nothing was applied, so this is a new request. The same one would only give its outcome.
+                identity = str(uuid.uuid4())
+            time.sleep(1)
     raise ValueError(f"{operation}: {refusal}")
 
 
