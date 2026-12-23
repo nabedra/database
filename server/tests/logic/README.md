@@ -21,16 +21,10 @@ hand before committing. The runner prints the corpus assertion count as
 
 The ORM replays skip with `not-run: NABEDRA_LOGIC_URL unset` when no server is
 given. `NABEDRA_LOGIC_TOKEN` (default `NABEDRA_TOKEN`) is the bearer token.
-`NABEDRA_LOGIC_ENGINE` (`olap` by default) selects which `require` sets run.
+`NABEDRA_LOGIC_ENGINE` (`oltp` by default) selects which `require` sets run. The
+replays ask with queries of version 1, so only an OLTP server answers them.
 Use a disposable database. The tests create tables and exercise mutations and
-deletes. The registered ORM checks run the HTTP replay only.
-
-Without a server, the renderers can still be compared on real engine output.
-`NABEDRA_LOGIC_RECORD=<dir>` makes the Rust runner write every exchange of each
-file to `<dir>/<file>.nlt.json`. `NABEDRA_LOGIC_TRANSCRIPTS=<dir>` makes both ORM
-tests re-render the whole corpus from those responses, decoded as their
-transports decode them, and compare with the same goldens. Without it, that test
-skips with `not-run: NABEDRA_LOGIC_TRANSCRIPTS unset`.
+deletes.
 
 ## Records
 

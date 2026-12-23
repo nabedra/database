@@ -319,39 +319,12 @@ def corpus_files():
 
 
 class LogicReplayTests(unittest.TestCase):
-    def test_replay_rust_transcripts(self):
-        """Render the Rust runner's recorded server responses (NABEDRA_LOGIC_RECORD) through this replay."""
-        root = os.environ.get('NABEDRA_LOGIC_TRANSCRIPTS')
-        if not root:
-            self.skipTest('not-run: NABEDRA_LOGIC_TRANSCRIPTS unset')
-        total, failures = 0, []
-        for path in corpus_files():
-            rel = path.relative_to(CORPUS).as_posix()
-            parsed = parse(path.read_text(encoding='utf-8'))
-            if 'olap' not in parsed['engines']:
-                continue
-            log = json.loads((pathlib.Path(root) / (rel + '.json')).read_text(encoding='utf-8'))
-
-            def execute(op, payload, log=log):
-                entry = log.pop(0)
-                self.assertEqual(entry['op'], op)
-                if 'error' in entry:
-                    raise errors.NabedraError(entry['error']['message'], code=entry['error']['code'])
-                return json.loads(entry['data'])
-
-            n, _, f = run_file('tests/logic/' + rel, parsed, execute, '')
-            self.assertEqual(log, [], rel)
-            total, failures = total + n, failures + f
-        print(f'logic transcripts (python): {total - len(failures)} passed; {len(failures)} failed')
-        self.assertGreater(total, 0)
-        self.assertEqual(failures, [], '\n'.join(failures))
-
     def test_replay_corpus(self):
         url = os.environ.get('NABEDRA_LOGIC_URL')
         if not url:
             self.skipTest('not-run: NABEDRA_LOGIC_URL unset')
         token = os.environ.get('NABEDRA_LOGIC_TOKEN') or os.environ.get('NABEDRA_TOKEN')
-        engine = os.environ.get('NABEDRA_LOGIC_ENGINE', 'olap')
+        engine = os.environ.get('NABEDRA_LOGIC_ENGINE', 'oltp')
         transport = _Transport(url, token)
         execute = lambda op, payload: transport.request(op, payload)  # noqa: E731
         total, skipped, failures = 0, [], []

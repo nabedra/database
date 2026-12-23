@@ -874,6 +874,22 @@ mod tests {
             };
             assert_eq!(body["data"]["values"], expected);
         }
+        // Counting the rows of a table takes the index alone.
+        let reads = || {
+            let state = engine.storage().backend().state.lock().unwrap();
+            let files = state
+                .get_keys
+                .iter()
+                .filter(|key| key.ends_with(".parquet"));
+            files.count()
+        };
+        let before = reads();
+        let count = request("query.count", json!({"plan": plan(json!([]))}));
+        let record = queue.submit(engine.clone(), count).await.unwrap();
+        let counted = queue.wait(&engine, &record).await.unwrap();
+        let counted: serde_json::Value = serde_json::from_slice(&counted.body).unwrap();
+        assert_eq!(counted["data"], 2);
+        assert_eq!(reads(), before);
         threads.shutdown().await.unwrap();
     }
     #[tokio::test(start_paused = true)]

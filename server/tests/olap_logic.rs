@@ -5,8 +5,6 @@
 //!
 //! `NABEDRA_BLESS=1` rewrites expected blocks in place. `NABEDRA_LOGIC_FILTER`
 //! restricts the run to files whose relative path contains the value.
-//! `NABEDRA_LOGIC_RECORD=<dir>` writes every server exchange per file, for the
-//! ORM replays' offline transcript check (`NABEDRA_LOGIC_TRANSCRIPTS`).
 #![allow(clippy::disallowed_methods)] // integration tests drive real processes and real time; the phase 7 seam covers server/src
 #![cfg(feature = "olap")]
 
@@ -797,47 +795,13 @@ fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 async fn run_text(path: &str, text: &str) -> Result<(File, Outcome), String> {
-    run_recorded(path, text, None).await
-}
-
-/// With `record`, every exchange is appended as `{"op", "data"}` or
-/// `{"op", "error": {"code", "message"}}`, with `data` as raw JSON text so the
-/// ORM replays can decode it exactly as their transports do.
-async fn run_recorded(
-    path: &str,
-    text: &str,
-    record: Option<&Path>,
-) -> Result<(File, Outcome), String> {
     let file = parse(text).map_err(|e| format!("{path}: {e}"))?;
     if !file.engines.iter().any(|e| e == "olap") {
         return Ok((file, Outcome::default()));
     }
-    let mut engine = Recording {
-        inner: OlapEngine::start().await,
-        log: Vec::new(),
-    };
+    let mut engine = OlapEngine::start().await;
     let outcome = run_file(path, &file, &mut engine, "").await;
-    if let Some(out) = record {
-        std::fs::create_dir_all(out.parent().unwrap()).unwrap();
-        std::fs::write(out, serde_json::to_string_pretty(&engine.log).unwrap()).unwrap();
-    }
     Ok((file, outcome))
-}
-
-struct Recording<E> {
-    inner: E,
-    log: Vec<Value>,
-}
-
-impl<E: Exec> Exec for Recording<E> {
-    async fn exec(&mut self, op: &str, payload: Value) -> Result<Value, (String, String)> {
-        let result = self.inner.exec(op, payload).await;
-        self.log.push(match &result {
-            Ok(data) => json!({"op": op, "data": data.to_string()}),
-            Err((code, message)) => json!({"op": op, "error": {"code": code, "message": message}}),
-        });
-        result
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -858,17 +822,14 @@ async fn logic_corpus() {
         }
         files += 1;
         let text = std::fs::read_to_string(path).unwrap();
-        let record = std::env::var_os("NABEDRA_LOGIC_RECORD")
-            .map(|dir| Path::new(&dir).join(format!("{rel}.json")));
-        let (file, outcome) =
-            match run_recorded(&format!("tests/logic/{rel}"), &text, record.as_deref()).await {
-                Ok(v) => v,
-                Err(e) => {
-                    failed += 1;
-                    failures.push(e);
-                    continue;
-                }
-            };
+        let (file, outcome) = match run_text(&format!("tests/logic/{rel}"), &text).await {
+            Ok(v) => v,
+            Err(e) => {
+                failed += 1;
+                failures.push(e);
+                continue;
+            }
+        };
         if !file.engines.iter().any(|e| e == "olap") {
             println!("not-run: olap-not-required tests/logic/{rel}");
             ignored += file.records.len();

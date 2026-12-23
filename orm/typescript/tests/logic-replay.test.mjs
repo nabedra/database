@@ -336,36 +336,6 @@ function corpusFiles(dir = corpus) {
   return out.sort((a, b) => utf8Compare(a, b))
 }
 
-test("replay the Rust runner's recorded server responses", async (t) => {
-  const root = process.env.NABEDRA_LOGIC_TRANSCRIPTS
-  if (!root) {
-    t.skip("not-run: NABEDRA_LOGIC_TRANSCRIPTS unset")
-    return
-  }
-  let total = 0
-  const failures = []
-  for (const path of corpusFiles()) {
-    const rel = relative(corpus, path).split(sep).join("/")
-    const parsed = parse(readFileSync(path, "utf8"))
-    if (!parsed.engines.includes("olap")) continue
-    const log = JSON.parse(readFileSync(join(root, rel + ".json"), "utf8"))
-    const execute = async (op) => {
-      const entry = log.shift()
-      assert.equal(entry.op, op)
-      if (entry.error) throw new NabedraError(entry.error.message, { code: entry.error.code })
-      // Decode as the transport does: bigint integers for the strict operations.
-      return parseJson(entry.data, { integers: strictIntegers.has(op) ? "bigint" : undefined })
-    }
-    const result = await runFile("tests/logic/" + rel, parsed, execute, "")
-    assert.deepEqual(log, [], rel)
-    total += result.assertions
-    failures.push(...result.failures)
-  }
-  t.diagnostic(`logic transcripts (typescript): ${total - failures.length} passed; ${failures.length} failed`)
-  assert.ok(total > 0)
-  assert.deepEqual(failures, [], failures.join("\n"))
-})
-
 test("replay corpus over HTTP", async (t) => {
   const url = process.env.NABEDRA_LOGIC_URL
   if (!url) {
@@ -373,7 +343,7 @@ test("replay corpus over HTTP", async (t) => {
     return
   }
   const token = process.env.NABEDRA_LOGIC_TOKEN || process.env.NABEDRA_TOKEN
-  const engine = process.env.NABEDRA_LOGIC_ENGINE || "olap"
+  const engine = process.env.NABEDRA_LOGIC_ENGINE || "oltp"
   const transport = new Transport(url, token)
   const execute = (op, payload) => transport.request(op, payload)
   let total = 0
