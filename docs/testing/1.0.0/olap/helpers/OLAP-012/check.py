@@ -10,7 +10,6 @@ the same local S3 bucket. Then three machines of 4 GB each, in containers, at sc
 --small and --big are the two scales, so that a pilot can run small. --only picks the parts to run.
 """
 import argparse
-import datetime
 import hashlib
 import json
 import os
@@ -21,7 +20,6 @@ import socket
 import statistics
 import subprocess
 import sys
-import threading
 import time
 import traceback
 import urllib.request
@@ -31,12 +29,12 @@ from pathlib import Path
 import boto3
 import duckdb
 from nabedra import Database
-from nabedra.errors import NabedraError
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[5]
 sys.path.insert(0, str(HERE))
 import queries  # noqa: E402
+from client import ask, plain, save_table, source  # noqa: E402
 from queries import L  # noqa: E402
 
 STORE_IMAGE = "rustfs/rustfs@sha256:d56a18b722567850f35bb11f9767d145809e5a98548d4fd3b20fd77318db8774"
@@ -46,6 +44,7 @@ P = f"t12-{RUN}-"
 KEY, SECRET = "t12" + secrets.token_hex(8), secrets.token_hex(24)
 TOKEN = secrets.token_hex(32)
 FILES, DATABASE = "t12files", "t12database"
+SMALL, BIG = f"s3://{FILES}/small", f"s3://{FILES}/big"
 TABLES = ["part", "supplier", "partsupp", "customer", "orders", "lineitem", "nation", "region"]
 NUMBERS = range(1, 23)
 # The reference columns that hold a sum, an average or a ratio: the specification (2.1.3.5) allows each a
@@ -204,21 +203,11 @@ def duck_answers(folder, scale, temp):
         cursor = duck.execute(sql)
         names = [column[0] for column in cursor.description]
         found[number] = (names, [["" if v is None else str(v) for v in row] for row in cursor.fetchall()])
+    duck.close()
     return found
 
 
 # --- comparing -----------------------------------------------------------------------------------
-
-def plain(value):
-    """A value of a row as text, the same for both ORMs and for PySpark."""
-    if value is None:
-        return ""
-    if isinstance(value, datetime.date):
-        return value.isoformat()
-    if isinstance(value, float):
-        return repr(value)
-    return str(value)
-
 
 def kind_of(name):
     return "sum" if name in SUMS else "average" if name in AVERAGES else "ratio" if name in RATIOS else "exact"
@@ -280,23 +269,6 @@ def between_orms(python, typescript):
 
 # --- asking --------------------------------------------------------------------------------------
 
-def source(db, scale_name, kind):
-    """t(model) of queries.py: the files of the bucket, or the tables of the database."""
-    if kind == "files":
-        return lambda model: db.read(f"s3://{FILES}/{scale_name}/{model.__table__}/*.parquet", model)
-    return lambda model: db.table(model)
-
-
-def ask(query_function, t, sf):
-    began = time.perf_counter()
-    try:
-        rows = query_function(t, sf).collect()
-    except Exception as error:  # noqa: BLE001 - every failure is an observation
-        return {"seconds": time.perf_counter() - began, "error": f"{type(error).__name__}: {error}"[:1500]}
-    seconds = time.perf_counter() - began
-    return {"seconds": seconds, "rows": [{name: plain(value) for name, value in vars(row).items()} for row in rows]}
-
-
 def ask_typescript(options, url, token, scale_name, sf, kind, name):
     out = options.work / f"ts-{name}.json"
     done = subprocess.run(["node", str(options.typescript / "run.mjs"), url, f"s3://{FILES}/{scale_name}", str(sf),
@@ -306,18 +278,12 @@ def ask_typescript(options, url, token, scale_name, sf, kind, name):
     return {int(key): value for key, value in json.loads(out.read_text()).items()}
 
 
-def save_tables(db, scale_name, result):
+def save_tables(db, result):
     times = {}
     for model in queries.MODELS:
-        began = time.perf_counter()
-        try:
-            rows = db.read(f"s3://{FILES}/{scale_name}/{model.__table__}/*.parquet", model).save(model.__table__)
-            times[model.__table__] = {"seconds": round(time.perf_counter() - began, 1), "rows": rows}
-        except NabedraError as error:
-            times[model.__table__] = {"seconds": round(time.perf_counter() - began, 1),
-                                      "error": f"{type(error).__name__}: {error}"[:1500]}
+        times[model.__table__] = save_table(db, f"s3://{FILES}/small", model)
         say("saved", model.__table__, times[model.__table__])
-        result.note(f"save_{scale_name}", times)
+        result.note("save_small", times)
     return times
 
 
@@ -427,11 +393,11 @@ def one_machine(options, store, result):
     try:
         db = server.db
         say("server ready")
-        save_tables(db, "small", result)
+        save_tables(db, result)
 
         outcomes = {}
         for kind in ("files", "tables"):
-            python = {n: ask(queries.QUERIES[n - 1], source(db, "small", kind), fraction_sf) for n in NUMBERS}
+            python = {n: ask(queries.QUERIES[n - 1], source(db, SMALL, kind), fraction_sf) for n in NUMBERS}
             typescript = ask_typescript(options, server.url, TOKEN, "small", fraction_sf, kind, f"small-{kind}")
             outcomes[kind] = (python, typescript)
         dump = {kind: {"python": p, "typescript": t} for kind, (p, t) in outcomes.items()}
@@ -465,13 +431,13 @@ def one_machine(options, store, result):
         nobody = Database("http://127.0.0.1:1", TOKEN, mode="olap")
         built = []
         for n in NUMBERS:
-            queries.QUERIES[n - 1](source(nobody, "small", "files"), 1)
+            queries.QUERIES[n - 1](source(nobody, SMALL, "files"), 1)
             built.append(n)
         result.verdict("3", len(built) == 22, "all 22 are one query each, built with no server to ask, and each is "
                                                "answered by one collect(); queries.py and queries.ts")
 
         control(db, answers, result, outcomes["files"][0])
-        times(options, server, store, folder, answers, result)
+        server = times(options, server, store, folder, answers, result)
     finally:
         server.close()
 
@@ -486,7 +452,7 @@ def control(db, answers, result, python):
                        L.l_discount.between(Decimal("0.05"), Decimal("0.07")))
                 .select(revenue=(L.l_extendedprice * L.l_discount).sum()))
 
-    got = ask(q06_without_a_filter, source(db, "small", "files"), 1)
+    got = ask(q06_without_a_filter, source(db, SMALL, "files"), 1)
     wrong = got.get("error") or against_reference(got["rows"], answers[6])[0]
     with_it = python[6].get("error") or against_reference(python[6]["rows"], answers[6])[0]
     result.verdict("control", "error" not in got and wrong is not None and with_it is None,
@@ -496,17 +462,30 @@ def control(db, answers, result, python):
 def times(options, server, store, folder, answers, result):
     processors = os.cpu_count()
     spark = Spark(options, store, folder, processors)
-    db = server.db
+    servers, peaks = [server], []
+
+    def nabedra(n, kind):
+        return ask(queries.QUERIES[n - 1], source(servers[-1].db, SMALL, kind), 1)
+
+    def restart():
+        """A server with nothing in its caches."""
+        peaks.append(servers[-1].peak())
+        servers[-1].close()
+        servers.append(Server(options, store))
+
     series = {
-        "nabedra files": lambda n: ask(queries.QUERIES[n - 1], source(db, "small", "files"), 1),
+        "nabedra files": lambda n: nabedra(n, "files"),
         "pyspark s3": lambda n: spark.ask(n, "s3"),
-        "nabedra tables": lambda n: ask(queries.QUERIES[n - 1], source(db, "small", "tables"), 1),
+        "nabedra tables": lambda n: nabedra(n, "tables"),
         "pyspark local": lambda n: spark.ask(n, "local"),
+        "nabedra files restarted": lambda n: nabedra(n, "files"),
     }
     runs = {name: [] for name in series}
     wrong = {}
     for round_ in range(4):  # round 0 warms both up and is not counted
         for name, one in series.items():
+            if name.endswith("restarted"):
+                restart()
             took = {}
             for n in NUMBERS:
                 got = one(n)
@@ -527,7 +506,7 @@ def times(options, server, store, folder, answers, result):
         "processors": processors, "memory_budget": "nabedra 8 GiB (default), spark.driver.memory 8g",
         "spark": spark.version, "warm_up_sums": {name: round(sum(each[0].values()), 3) for name, each in runs.items()},
         "sums": sums, "medians": medians, "per_query_medians": per_query, "errors": wrong,
-        "peak_memory": {"nabedra": server.peak(),
+        "peak_memory": {"nabedra": max([*peaks, servers[-1].peak()], key=lambda each: float(each.split()[0])),
                         "spark_jvm": peak_memory(spark.session.sparkContext._gateway.proc.pid)},
     })
     for name, text in wrong.items():
@@ -540,8 +519,14 @@ def times(options, server, store, folder, answers, result):
                    f"median of 3 sums at scale {options.small}: nabedra {medians['nabedra files']:.2f} s, "
                    f"PySpark {spark.version} {medians['pyspark s3']:.2f} s, both from the same Parquet files of the "
                    f"same bucket: {ratio:.2f} times. From own tables {medians['nabedra tables']:.2f} s; PySpark from "
-                   f"the local disk {medians['pyspark local']:.2f} s")
+                   f"the local disk {medians['pyspark local']:.2f} s; nabedra restarted before each run "
+                   f"{medians['nabedra files restarted']:.2f} s")
+    gateway = spark.session.sparkContext._gateway
     spark.session.stop()
+    gateway.shutdown()
+    gateway.proc.kill()
+    gateway.proc.wait()
+    return servers[-1]
 
 
 # --- three machines ------------------------------------------------------------------------------
@@ -564,6 +549,16 @@ class Machine:
     def serve(self):
         sh("docker", "exec", "-d", self.name, "sh", "-c",
            '{ nabedra database serve; echo "exit $?"; } >> /data/serve.log 2>&1')
+
+    def ready(self):
+        return self.shell("python3 -c \'import urllib.request as u; u.urlopen(\"http://127.0.0.1:8000/health/ready\", "
+                          "timeout=2)\'", check=False, timeout=30).returncode == 0
+
+    def wait(self, seconds):
+        end = time.time() + seconds
+        while not self.ready():
+            assert time.time() < end, f"{self.short} is not ready: {self.log()[-3000:]}"
+            time.sleep(0.5)
 
     def alive(self):
         return self.shell("cat /proc/[0-9]*/comm", check=False).stdout.count("nabedra-db") > 0
@@ -611,7 +606,8 @@ def three_machines(options, store, result):
     result.note("duckdb_big_seconds", round(time.time() - began))
     store.upload(folder, "big")
     shutil.rmtree(folder)
-    say(sh("df", "-h", str(options.work)).stdout, sh("free", "-g").stdout)
+    say(sh("df", "-h", str(options.work)).stdout, sh("free", "-g").stdout,
+        sh("ps", "-eo", "rss,comm", "--sort=-rss").stdout[:400])
 
     image = image_of(options)
     sh("docker", "network", "create", P + "cluster")
@@ -620,8 +616,7 @@ def three_machines(options, store, result):
         first = machines[0]
         first.shell(f"nabedra database init --storage s3://{DATABASE}/cluster")
         first.serve()
-        url = f"http://{first.address}:8000"
-        wait_ready(url + "/health/ready", 120, log=first.log)
+        first.wait(120)
         for machine in machines[1:]:
             lines = first.shell("nabedra database invite").stdout.splitlines()
             sh("docker", "exec", "-i", machine.name, "sh", input=lines[0] + "\n")
@@ -636,7 +631,17 @@ def three_machines(options, store, result):
             time.sleep(1)
         result.note("machines", listed)
         token = json.loads(first.shell("cat /data/nabedra-database.auth.json").stdout)["data_token"]
-        db = Database(url, token, mode="olap", timeout=1800)
+        # The client has its own container and memory, in the network of the first machine.
+        sh("docker", "run", "-d", "--init", "--name", P + "client", "--network", "container:" + first.name,
+           "-v", f"{HERE}:/helper:ro", "-e", "NABEDRA_TOKEN=" + token, image, "sleep", "infinity")
+
+        def client(*arguments, seconds=3600):
+            done = sh("docker", "exec", P + "client", "python3", "/helper/client.py", *arguments, check=False,
+                      timeout=seconds)
+            lines = [json.loads(line) for line in done.stdout.splitlines() if line.startswith("{")]
+            if done.returncode or not lines:
+                lines.append({"seconds": 0, "error": f"the client ended with {done.returncode}: {done.stderr[-1000:]}"})
+            return lines
 
         def healthy():
             """After a failure: brings back a server that ended, and says which had."""
@@ -645,12 +650,18 @@ def three_machines(options, store, result):
                 if machine.short in ended:
                     machine.serve()
             if ended:
-                wait_ready(url + "/health/ready", 180, log=first.log)
+                first.wait(180)
                 time.sleep(10)
             return ended
 
-        saved = save_tables(db, "big", result)
+        saved = {}
+        before = [m.received() for m in machines]
+        for each in client("save", BIG, seconds=7200):
+            saved[each.pop("table", "client")] = each
+        result.note("save_big", saved)
+        result.note("save_big_bytes_from_the_bucket", [m.received() - b for m, b in zip(machines, before)])
         for table, each in saved.items():
+            say("saved", table, each)
             if "error" in each:
                 result.finding(f"(5) saving {table} at scale {scale} on 3 machines: {each['error']}")
         ended = healthy()
@@ -660,18 +671,18 @@ def three_machines(options, store, result):
         answered = {}
         for n in NUMBERS:
             before = [m.received() for m in machines]
-            got = ask(queries.QUERIES[n - 1], source(db, "big", "tables"), Decimal(str(scale)))
+            got = client("ask", BIG, str(scale), "tables", str(n))[-1]
             each = {"seconds": round(got["seconds"], 2),
                     "bytes_from_the_bucket": [m.received() - b for m, b in zip(machines, before)]}
             if "error" in got:
                 each["error"] = got["error"]
                 each["ended"] = healthy()
-                again = ask(queries.QUERIES[n - 1], source(db, "big", "files"), Decimal(str(scale)))
+                again = client("ask", BIG, str(scale), "files", str(n))[-1]
                 each["from_files"] = again.get("error") or against_reference(again["rows"], answers[n])[0] or "right"
                 healthy()
             else:
                 each["rows"] = len(got["rows"])
-                each["against_duckdb"] = against_reference(got["rows"], answers[n])[0]
+                each["against_duckdb"], each["largest_difference"] = against_reference(got["rows"], answers[n])
             answered[f"q{n:02}"] = each
             say(f"q{n:02} at scale {scale}: {json.dumps(each)[:900]}")
             result.note("big", answered)
@@ -691,9 +702,10 @@ def three_machines(options, store, result):
 
 
 def clean():
-    names = sh("docker", "ps", "-aq", "--filter", f"name=^{P}", check=False).stdout.split()
-    if names:
-        sh("docker", "rm", "-f", "-v", *names, check=False)
+    names = sh("docker", "ps", "-a", "--filter", f"name=^{P}", "--format", "{{.Names}}", check=False).stdout.split()
+    # The client goes first: it lives in the network of a machine.
+    for name in sorted(names, key=lambda each: not each.endswith("client")):
+        sh("docker", "rm", "-f", "-v", name, check=False)
     for network in (P + "cluster", P + "bucket"):
         sh("docker", "network", "rm", network, check=False)
     sh("docker", "rmi", P + "image", check=False)
