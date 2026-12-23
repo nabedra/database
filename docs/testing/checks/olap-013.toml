@@ -10,4 +10,4 @@ cwd = "."
 timeout_s = 14400
 needs = ["docker", "node"]
 result_parser = "unittest"
-env = { CARGO_PROFILE_RELEASE_LTO = "off", CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "16", OLAP013_ONLY = "1,2,control" }
+env = { CARGO_PROFILE_RELEASE_LTO = "off", CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "16" }
