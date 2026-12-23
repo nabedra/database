@@ -21,7 +21,7 @@ import pyarrow as pa
 import pyarrow.fs
 import pyarrow.parquet
 
-from nabedra import (Database, UnknownOutcomeError, buckets, col, concat, count, dense_rank, greatest, least, rank,
+from nabedra import (Database, NabedraError, UnknownOutcomeError, buckets, col, concat, count, dense_rank, greatest, least, rank,
                      row_number, when)
 
 import data
@@ -345,14 +345,21 @@ class Dataset:
                 names = list(columns)
                 table.insert_many([model(**{n: _given(n, columns[n][i]) for n in names}) for i in range(total)])
             elif total:
+                said_last = ""
                 try:
                     table.load(self.paths[name])
                 except UnknownOutcomeError:
                     # A cluster answers within 25 seconds and says that it can't tell yet for a longer write.
-                    deadline = time.monotonic() + 600
-                    while table.count() != total:
-                        assert time.monotonic() < deadline, f"{name} was never loaded"
-                        time.sleep(1)
+                    # A count can fail too while the one worker is busy with it.
+                    deadline = time.monotonic() + 1800
+                    while True:
+                        try:
+                            if table.count() == total:
+                                break
+                        except NabedraError as error:
+                            said_last = said(error)
+                        assert time.monotonic() < deadline, f"{name} was never loaded: {said_last}"
+                        time.sleep(2)
                     self.slow_loads += 1
         return {"Fact": fact, "Dim": dim, "Look": look, "FILES": self.paths}
 
