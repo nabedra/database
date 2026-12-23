@@ -175,10 +175,17 @@ pub(crate) async fn sweep_page<B: ObjectStore>(
             .await;
             // The page is tried again, and its tables are looked at again.
             *after = page.map_err(|_| StorageError::Unavailable)??;
-            let step = unused.step(storage, crate::node::queue_runtime::now_ms());
-            nabedra_rt::time::timeout(Duration::from_secs(60), step)
-                .await
-                .map_err(|_| StorageError::Unavailable)??;
+            let now = crate::node::queue_runtime::now_ms();
+            let step = unused.step(storage, now);
+            let step = nabedra_rt::time::timeout(Duration::from_secs(60), step).await;
+            // A bucket that never says what it has must not keep a machine leading for ever.
+            if let Err(error) = step.unwrap_or(Err(StorageError::Unavailable)) {
+                eprintln!(
+                    "nabedra-db: files that no table names stay for another hour, because the bucket \
+                     could not list or delete them ({error})"
+                );
+                unused.put_off(now);
+            }
         }
         MaintenancePosition::Namespace(after) => {
             // Every store request has its own deadline. A mark may complete

@@ -75,6 +75,13 @@ impl Unused {
         state.look(storage, now).await
     }
 
+    /// It didn't work now. It goes on where it was in an hour, and nobody waits for it.
+    pub(crate) fn put_off(&mut self, now: u64) {
+        for state in self.0.values_mut() {
+            state.from = now.saturating_add(AGAIN_MS);
+            state.wait_for(now);
+        }
+    }
     /// Files were written, or lost their name, until this time.
     pub(crate) fn changed(&mut self, until: u64) {
         for state in self.0.values_mut() {
