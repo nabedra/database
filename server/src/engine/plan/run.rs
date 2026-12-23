@@ -339,10 +339,10 @@ impl Runner {
             schema, mut parts, ..
         } = from;
         if parts.len() <= 1 {
-            return match parts.pop() {
-                Some(part) => part(),
-                None => Ok(Rows::new(schema, None)),
-            };
+            return Ok(match parts.pop() {
+                Some(part) => when_asked(schema, part),
+                None => Rows::new(schema, None),
+            });
         }
         let tasks: Vec<Task<Kept>> = parts
             .into_iter()
@@ -810,6 +810,25 @@ fn in_order(
     let mut all: Vec<_> = own.chain(given).collect();
     all.sort_by_key(|(file, _)| *file);
     all.into_iter().unzip()
+}
+
+/// Rows that start with the first batch that is asked for. Until then they hold no file, so other steps
+/// can wait for the memory of one.
+fn when_asked(schema: SchemaRef, part: Task<Rows>) -> Rows {
+    let mut part = Some(part);
+    let mut rows = None;
+    Rows::new(
+        schema,
+        std::iter::from_fn(move || {
+            if let Some(part) = part.take() {
+                match part() {
+                    Ok(started) => rows = Some(started),
+                    Err(error) => return Some(Err(error)),
+                }
+            }
+            rows.as_mut()?.next()
+        }),
+    )
 }
 
 /// Parts one after the other, so that there are at most this many.

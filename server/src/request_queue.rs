@@ -14,6 +14,12 @@ use std::{
 };
 use uuid::Uuid;
 
+// Each engine reads the requests that it took. Their queries differ.
+#[cfg(feature = "oltp")]
+use crate::protocol::parse_oltp_request as parse_request;
+#[cfg(not(feature = "oltp"))]
+use crate::protocol::parse_request;
+
 const SMALL_RESULT_BYTES: usize = 4 << 10;
 const MIN_VARIABLE_RESULT_BYTES: usize = 16 << 10;
 
@@ -354,7 +360,7 @@ fn validate_record_contents(record: &RequestRecord) -> Result<Option<usize>, Que
     let initial_read_reservation = if expired_identity {
         None
     } else {
-        let request = protocol::parse_request(&record.body).map_err(|_| QueueError::Invalid)?;
+        let request = parse_request(&record.body).map_err(|_| QueueError::Invalid)?;
         if record.digest != digest(&record.body) || request.request_id != record.request_id {
             return Err(QueueError::Invalid);
         }
@@ -574,7 +580,7 @@ impl RequestQueue {
         if let Some(c) = &context {
             c.validate(now_ms / 1000).map_err(|_| QueueError::Invalid)?;
         }
-        let request = protocol::parse_request(&body).map_err(|_| QueueError::Invalid)?;
+        let request = parse_request(&body).map_err(|_| QueueError::Invalid)?;
         if let Some(record) = self.record(RequestKey {
             storage: context
                 .as_ref()
@@ -958,7 +964,7 @@ impl RequestQueue {
         ) {
             return Err(QueueError::Conflict);
         }
-        let mutation = protocol::parse_request(&record.body)
+        let mutation = parse_request(&record.body)
             .map_err(|_| QueueError::Invalid)?
             .operation
             .is_mutation();
