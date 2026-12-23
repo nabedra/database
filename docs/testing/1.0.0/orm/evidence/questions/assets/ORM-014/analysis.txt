@@ -1,0 +1,85 @@
+100 questions count, 22 with a PySpark or pandas name, 61 more are extra
+steps and kinds: {"where": 4, "compare": 3, "logic": 1, "select": 7, "with_columns": 3, "join": 7, "order_by": 7, "limit": 5, "distinct": 1, "union": 3, "explode": 1, "files": 8, "save": 5, "numbers": 3, "several": 3, "empty": 3, "text": 7, "dates": 7, "convert": 2, "lists": 5, "totals": 10, "over": 3, "answer": 2}
+
+(1) refused without a request other than files.describe
+(1) python: 96/100  failed: F06 T06 A06 Z23
+(1) typescript: 93/100  failed: S15 D01 F06 M06 T06 A06 Z23
+
+(2) names the column or step (of the refused and not)
+(2a) python: 93/100  failed: S04 J11 L04 F06 T06 A06 Z23
+(2a) typescript: 90/100  failed: S04 S15 C03 L04 D01 F06 M06 T06 A06 Z23
+(2) the printed correction gives a right question that means the same
+(2b) python: 66/100  failed: S08 S15 S16 C02 C03 J05 J10 O01 O03 O04 L05 L06 D01 U04 F06 F09 N04 T04 T05 T06 A06 R04 G03 X06 Z06 Z07 Z09 Z10 Z12 Z16 Z17 Z18 Z21 Z23
+(2b) typescript: 68/100  failed: W07 W08 S08 S09 S15 S16 C03 J05 J10 J11 O01 O04 O05 O06 L04 L06 D01 U04 F06 F09 N04 M06 T04 T06 A06 A08 Z07 Z08 Z10 Z16 Z18 Z23
+(2b, only accepted, whatever it means) python: 72/100  failed: S08 S15 C02 C03 J05 J10 O01 O03 L05 L06 D01 F06 F09 T05 T06 A06 R04 G03 X06 Z06 Z07 Z09 Z10 Z12 Z16 Z17 Z21 Z23
+(2b, only accepted, whatever it means) typescript: 76/100  failed: W07 S08 S09 S15 C03 J05 J10 O01 O05 O06 L04 L06 D01 U04 F06 F09 M06 T06 A06 Z07 Z08 Z10 Z16 Z23
+(2a and 2b) python: 63/100  failed: S04 S08 S15 S16 C02 C03 J05 J10 J11 O01 O03 O04 L04 L05 L06 D01 U04 F06 F09 N04 T04 T05 T06 A06 R04 G03 X06 Z06 Z07 Z09 Z10 Z12 Z16 Z17 Z18 Z21 Z23
+(2a and 2b) typescript: 67/100  failed: W07 W08 S04 S08 S09 S15 S16 C03 J05 J10 J11 O01 O04 O05 O06 L04 L06 D01 U04 F06 F09 N04 M06 T04 T06 A06 A08 Z07 Z08 Z10 Z16 Z18 Z23
+
+(3) same message apart from spelling
+(3) 63/100  differ: W08 W16 S09 S15 C02 C03 J05 J11 O03 O06 L05 D01 F06 F09 M06 T02 T05 T06 A06 A08 K03 K04 R04 G03 X06 Z05 Z06 Z07 Z08 Z09 Z10 Z12 Z16 Z17 Z18 Z21 Z23
+
+(4) the error points at my program
+(4, the line with the mistake) python: 96/100  failed: F06 T06 A06 Z23
+(4, the line with the mistake) typescript: 93/100  failed: S15 D01 F06 M06 T06 A06 Z23
+(4, some line of the question) python: 96/100  failed: F06 T06 A06 Z23
+(4, some line of the question) typescript: 93/100  failed: S15 D01 F06 M06 T06 A06 Z23
+    errors raised, python: {'QueryError': 81, 'TypeError': 14, 'ProtocolError': 3, 'AttributeError': 1}
+    errors raised, typescript: {'QueryError': 92, 'TypeError': 2, 'ProtocolError': 5}
+
+(5) right questions
+(5) python: 128/128
+(5) typescript: 120/128  failed: R024 R025 R026 R027 R028 R031 R033 R034
+
+Right questions whose plans differ between the languages
+    R024 R025 R026 R027 R028 R031 R033 R034 R063
+
+Extra questions
+(1) python: 61/61
+(1) typescript: 60/61  failed: U02
+
+Words of a fix that the message didn't print and the question didn't have
+    W07 python: col
+    W07 typescript: s
+    W10 typescript: gt
+    S07 typescript: Order
+    S08 python: col
+    S08 typescript: s
+    J01 typescript: Customer Order
+    J06 python: products
+    J09 typescript: Order
+    O06 python: Order
+    U01 python: price
+    U01 typescript: price
+    V06 python: Customer Order customer_id
+    V06 typescript: Customer Order customer_id
+    X01 python: Order price
+    X01 typescript: Order price
+    X02 python: price
+    X02 typescript: price
+    X03 python: Order day
+    X03 typescript: Order day
+    X08 python: col id place
+    X08 typescript: id place s
+    W16 python: 00 10 Decimal
+    S09 typescript: Order price
+    S16 python: Order
+    S16 typescript: Order
+    J11 python: select
+    J11 typescript: select
+    O05 python: col
+    O05 typescript: s
+    L04 python: col
+    L04 typescript: s
+    F07 typescript: await
+    M06 typescript: 10
+    G06 python: ES
+    G06 typescript: ES
+    Z14 python: ship
+    Z14 typescript: ship
+    Z15 python: Order tags
+    Z15 typescript: Order tags
+
+control: 134 checks removed from the Python ORM
+control, python: 32 of 100 wrong questions sent a request, 68 were still refused: (1) FAILS, as it must
+control, typescript: 32 of 100 wrong questions sent a request, 68 were still refused: (1) FAILS, as it must

@@ -19,5 +19,5 @@ Both ORMs, Python and TypeScript. They share one folder because a record holds o
 | ORM-011 | Someone new builds an app in half an hour | use-case | PENDING | Waits for transactions. |
 | ORM-012 | Old and new versions fit together or say so | invariant | PENDING | No check has run. Before 1.0 only the same version is supported. |
 | ORM-013 | The ORM adds little time | use-case | PENDING | No check has run in both languages. |
-| ORM-014 | A mistake in a question is explained before it is sent | use-case | PENDING | Partly built: unknown columns and wrong types are refused, without the correction. |
+| ORM-014 | A mistake in a question is explained before it is sent | use-case | FAIL | On `921961f1`, [evidence](evidence/questions/ORM-014.md). In TypeScript `orders.drop("note")` deletes the table. Of 100 wrong questions, 96 (Python) and 93 (TypeScript) are refused unsent and 66 and 68 get a correction that works, where 90 must. 63 messages match. TypeScript refuses 8 of 128 right questions. Next: fix, then run the check again with a server that takes the plan. |
 | ORM-015 | Someone who knows PySpark moves a job in an hour | use-case | PENDING | Not possible today: no joins of three tables, dates, ranks or files. |
