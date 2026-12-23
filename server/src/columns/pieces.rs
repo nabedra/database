@@ -9,7 +9,7 @@ use std::ops::Range;
 /// Ranges that are closer than this are read together: a request takes as long as these bytes.
 const NEAR_BYTES: u64 = 1 << 20;
 /// A longer range is read in pieces of this size at the same time.
-const PIECE_BYTES: u64 = 8 << 20;
+const PIECE_BYTES: u64 = 12 << 20;
 /// The header of a page takes less.
 const HEADER_BYTES: u64 = 64 << 10;
 
