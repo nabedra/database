@@ -20,9 +20,10 @@ collect calls including result decoding, in seconds.
 The run used full collection. The large raw query exercised the full-output
 budget and did not return the million pairs. The separate offline spill
 experiment records streamed physical pairs. The large grouped and raw
-cases are reproducible with `olap_join_differential.py --collect-only
---scale large`. Add `--check-output-budget` for the grouped limit case,
-which uses a 4,300-row fact table with a
+cases ran with `olap_join_differential.py --collect-only
+--scale large` at `01dc4f95`. The current script writes these joins with `join()`
+and has no `--collect-only`, because an answer now comes in parts. That run added `--check-output-budget` for the grouped limit case,
+which used a 4,300-row fact table with a
 unique 2,200-character group key per fact and one matching dimension row.
 
 - [Python compact receipt](join-python-paged-66e44b6cfa9e.json)

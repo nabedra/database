@@ -126,6 +126,8 @@ venv=$(find "$BENCH_DIR/work" -maxdepth 1 -type d -name 'venv-*' -print -quit)
 "$venv/bin/python" -m scripts.testing.olap_cache_startup --historical-binary "$STOCK_BINARY"
 ```
 
+These commands belong to the revisions above. The current scripts send the query plan that came after them, so they no longer drive the stock and historical binaries, and `olap_cache_startup` has no `--historical-binary`. Run them from a checkout of that time.
+
 The residency selector restricts the mix to projection and point reads and activates the loopback GET counter. Every measured server uses the ordinary CLI. The startup check also verifies both retired cache options are rejected by the automatic binary. [Benchmark harness](../../scripts/benchmark_olap_compare.py), [automatic cache budget](../../server/docs/reference.md#standalone-olap-partition-cache)
 
 ## Interpretation

@@ -70,7 +70,7 @@ class Docs(unittest.TestCase):
                 yield
 
     def test_readme(self):
-        self.assertEqual(len(list(self.programs("README.md"))), 7)
+        self.assertEqual(len(list(self.programs("README.md"))), 10)
 
     def test_reference(self):
         self.assertEqual(len(list(self.programs("docs/reference.md"))), 6)

@@ -102,7 +102,7 @@ class Task(Model, table="tutorial_tasks", key="id"):
 db = Database("http://127.0.0.1:8000", mode="olap")
 tasks = db.create_table(Task)
 print(tasks.name)
-print(tasks.types)
+print(tasks.describe().columns)
 ```
 
 `Database(url=...)` validates the connection settings without contacting the server.
@@ -290,5 +290,6 @@ After a drop, the table raises `NotFoundError` until it is created again.
 For a remote deployment, configure [native HTTPS](docs/reference.md#configuration)
 and connect with an `https://` URL. The client verifies certificates and
 hostnames; a private CA can be supplied with `Database(url=..., ca_file="/path/to/ca.pem")`.
+[Streaming](../orm/python/docs/streaming.md) gives an answer in batches of one size, for training.
 The [Python API guide](../orm/python/docs/reference.md) covers the full method contracts, and the
 [server guide](docs/reference.md) covers deployment and operation settings.
