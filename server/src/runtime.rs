@@ -97,7 +97,7 @@ pub async fn serve_configured<B: ObjectStore + 'static>(
         cold_start,
         stream_frontend.clone(),
     )
-    .map_err(|_| io::Error::other("invalid queue configuration"))?;
+    .map_err(|error| io::Error::other(error.message))?;
     if let Err(error) = queue.initialize(&engine).await {
         executor.stop_accepting();
         queue_tasks.stop_accepting();
