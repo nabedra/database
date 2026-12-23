@@ -296,7 +296,7 @@ def plain(value):
     return value
 
 
-ROWS_BY_ROW = 20_000
+ROWS_BY_ROW = 10_000      # the most that one insert_many takes
 
 
 class Dataset:
