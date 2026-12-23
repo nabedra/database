@@ -70,7 +70,7 @@ I would use PySpark, DuckDB or ClickHouse today.
 - ⚪ A query larger than memory finishes. *Only the join preview uses the disk.* [OLAP-015]
 - 🟡 If a worker dies, my query is slower and still right. *Seen once on 0.4.* [OLAP-020]
 - 🟡 I train a model straight from a table. Each process gets its own share and goes on after a crash. *[Seen with two processes](../testing/evidence/olap-streaming/README.md) before 0.3.* [OLAP-030], [OLAP-031], [OLAP-032]
-- ⚪ I add a machine with one command, and take it out with another. [OLAP-040]
+- 🟡 I add a machine with one command, and take it out with another. *Not released. With [25 machines of 16 processors and 4 GiB](../testing/1.0.0/olap/evidence/cluster/OLAP-040.md) queries fail.* [OLAP-040]
 - ⚪ I bring a PySpark job over in an hour, and it gets shorter. [ORM-015]
 - 🟡 It asks for machines when it is busy and gives them back. *Never seen with a real provider.* [OLAP-028]
 - 🟡 Storage costs follow my data. *Old files are never deleted.* [OLAP-025], [OLAP-039]
