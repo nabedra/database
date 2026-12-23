@@ -833,60 +833,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn aggregate_queries_are_rejected_before_oltp_admission() {
-        let script = Arc::new(Script::new(
-            Ok(()),
-            ProtocolError::from(RequestError::Unreachable),
-        ));
-        let app = router_for(script.clone(), TOKEN.into(), DATABASE.into()).unwrap();
-        for (operation, groups, aggregates) in [
-            (
-                "query.collect",
-                serde_json::Value::Null,
-                serde_json::json!([
-                    {"name":"total", "fn":"count", "column":null}
-                ]),
-            ),
-            (
-                "query.count",
-                serde_json::json!(["id"]),
-                serde_json::Value::Null,
-            ),
-            (
-                "query.explain",
-                serde_json::json!(["id"]),
-                serde_json::json!([
-                    {"name":"total", "fn":"count", "column":null}
-                ]),
-            ),
-        ] {
-            let request_id = nabedra_rt::ids::uuid_v4();
-            let body = serde_json::json!({
-                "request_id": request_id,
-                "operation": operation,
-                "payload": {"table_id": nabedra_rt::ids::uuid_v4(), "query": {
-                    "select":null, "filter":null, "group_by":groups, "aggregates":aggregates,
-                    "order_by":null, "limit":null
-                }},
-            });
-            let (status, result) = send(app.clone(), body.to_string()).await;
-            assert_eq!(status, 400, "{result}");
-            assert_eq!(
-                result,
-                serde_json::json!({
-                    "request_id": request_id,
-                    "error": {
-                        "code":"validation_error", "outcome":"not_applied",
-                        "message":"aggregates are only supported by the OLAP engine"
-                    }
-                })
-            );
-        }
-        assert_eq!(script.submits.load(Ordering::SeqCst), 0);
-    }
-
-    #[tokio::test]
-    async fn nullable_schema_wire_requests_are_rejected_before_oltp_admission() {
+    async fn what_an_oltp_table_does_not_take_is_refused_before_admission() {
+        use crate::oltp_runtime::test_wire::plan;
         use serde_json::json;
 
         let script = Arc::new(Script::new(
@@ -894,73 +842,94 @@ mod tests {
             ProtocolError::from(RequestError::Unreachable),
         ));
         let app = router_for(script.clone(), TOKEN.into(), DATABASE.into()).unwrap();
-        let table_id = nabedra_rt::ids::uuid_v4();
-        let query = |filter| {
-            json!({"table_id": table_id, "query": {
-                "filter": filter, "select": null, "group_by": null, "aggregates": null,
-                "order_by": null, "limit": null
-            }})
+        let table = nabedra_rt::ids::uuid_v4();
+        let create = |form: serde_json::Value| {
+            let mut payload = json!({"name": "items", "key": "id", "format": "parquet"});
+            payload
+                .as_object_mut()
+                .unwrap()
+                .extend(form.as_object().unwrap().clone());
+            payload
         };
+        let condition = |condition| plan(table, json!([{"do": "where", "all": [condition]}]));
         let cases = [
-            (
-                "table.create",
-                json!({
-                    "name": "items", "schema": {"id": "int64", "value": "int64"},
-                    "key": "id", "format": "parquet", "nullable_columns": ["value"]
-                }),
-                "validation_error",
-            ),
-            (
-                "table.insert",
-                json!({
-                    "table_id": table_id, "row": {"id": 1, "value": null}
-                }),
-                "validation_error",
-            ),
+            // Steps, functions and types that only an OLAP table has.
             (
                 "query.collect",
-                query(json!({
-                    "op": "not", "arg": {"op": "is_not_null", "column": "value"}
-                })),
-                "validation_error",
+                plan(
+                    table,
+                    json!([{"do": "select", "columns": [["total", ["count_rows"]]]}]),
+                ),
+                "OLAP table",
             ),
             (
                 "query.count",
-                query(json!({
-                    "op": "eq", "column": "value", "value": null
-                })),
-                "validation_error",
+                plan(table, json!([{"do": "distinct"}])),
+                "OLAP table",
+            ),
+            (
+                "query.explain",
+                condition(json!(["contains", ["col", 1], ["text", "a"]])),
+                "OLAP table",
+            ),
+            (
+                "query.explain",
+                plan(
+                    table,
+                    json!([{"do": "limit", "rows": 1, "per": [["col", 0]]}]),
+                ),
+                "OLAP table",
+            ),
+            (
+                "table.create",
+                create(json!({"columns": [["id", "int"], ["day", "date"]]})),
+                "column \"day\": an OLTP table takes text, int, float and bool, not date",
             ),
             (
                 "table.add_column",
-                json!({
-                    "table_id": table_id, "column": "value", "type": "int64"
-                }),
-                "unsupported_operation",
+                json!({"table_id": table, "column": ["price", "decimal(38,2)?"]}),
+                "column \"price\": an OLTP table takes text, int, float and bool, not decimal(38,2)",
+            ),
+            // The forms before the plans.
+            (
+                "table.create",
+                create(json!({"schema": {"id": "int64"}})),
+                "\"columns\"",
             ),
             (
-                "table.drop_column",
-                json!({
-                    "table_id": table_id, "column": "value"
-                }),
-                "unsupported_operation",
+                "table.insert_many",
+                json!({"table_id": table, "rows": [{"id": 1}]}),
+                "\"columns\"",
             ),
+            (
+                "query.collect",
+                json!({"table_id": table, "query": {
+                    "select": null, "filter": null, "group_by": null, "aggregates": null,
+                    "order_by": null, "limit": null
+                }}),
+                "\"plan\"",
+            ),
+            ("query.collect", json!({"next": "nothing"}), "\"next\""),
         ];
-        for (operation, payload, code) in cases {
+        for (operation, payload, message) in cases {
             let request_id = nabedra_rt::ids::uuid_v4();
             let body =
                 json!({"request_id": request_id, "operation": operation, "payload": payload})
                     .to_string();
-            assert!(protocol::parse_request(body.as_bytes()).is_ok(), "{body}");
-            let (status, result) = send(app.clone(), body).await;
-            assert_eq!(status, 400, "{operation}: {result}");
+            let (status, result) = send(app.clone(), body.clone()).await;
+            assert_eq!(status, 400, "{body}: {result}");
             assert_eq!(result["request_id"], json!(request_id));
-            assert_eq!(result["error"]["code"], code, "{operation}: {result}");
-            assert_eq!(
-                result["error"]["outcome"], "not_applied",
-                "{operation}: {result}"
-            );
+            assert_eq!(result["error"]["code"], "validation_error", "{result}");
+            assert_eq!(result["error"]["outcome"], "not_applied", "{result}");
+            let given = result["error"]["message"].as_str().unwrap();
+            assert!(given.contains(message), "{body}: {given}");
         }
+        let request_id = nabedra_rt::ids::uuid_v4();
+        let body = json!({"request_id": request_id, "operation": "table.drop_column",
+            "payload": {"table_id": table, "column": "value"}});
+        let (status, result) = send(app, body.to_string()).await;
+        assert_eq!(status, 400, "{result}");
+        assert_eq!(result["error"]["code"], "unsupported_operation", "{result}");
         assert_eq!(script.submits.load(Ordering::SeqCst), 0);
     }
 

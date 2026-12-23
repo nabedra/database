@@ -18,6 +18,7 @@
 //! `data.direct.batch` (one `DirectBatch` entry for the commits that arrive
 //! while a range's proposal is in flight), on the same runner and binary.
 use super::*;
+use crate::oltp_runtime::test_wire::by_column;
 use std::collections::{BTreeSet, HashMap};
 
 /// One voter: its runtime, pool, transport and one replica per range.
@@ -420,7 +421,7 @@ impl Measure {
                     )
                     .collect();
                 let request =
-                    self.request(g, "table.insert_many", serde_json::json!({ "rows": rows }));
+                    self.request(g, "table.insert_many", by_column(&serde_json::json!(rows)));
                 let (response, _) = self
                     .spawn(g, request, nabedra_rt::time::now_std())
                     .await
@@ -542,7 +543,7 @@ async fn phase(
                     measure.request(g, "table.insert", serde_json::json!({"row": row(first)}))
                 } else {
                     let rows: Vec<_> = (first..first + count as i64).map(row).collect();
-                    measure.request(g, "table.insert_many", serde_json::json!({"rows": rows}))
+                    measure.request(g, "table.insert_many", by_column(&serde_json::json!(rows)))
                 };
                 (g, request)
             }

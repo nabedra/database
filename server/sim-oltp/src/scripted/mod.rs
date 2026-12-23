@@ -314,7 +314,7 @@ async fn prepare(
             create,
             "table.create",
             json!({
-                "name": "scripted", "schema": {"id": "int64", "value": "int64"},
+                "name": "scripted", "columns": [["id", "int"], ["value", "int"]],
                 "key": "id", "format": "parquet",
             }),
         )),

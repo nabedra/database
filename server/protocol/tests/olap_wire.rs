@@ -104,9 +104,14 @@ fn column_mutations_round_trip_and_check_the_resolved_schema() {
         assert!(parsed.operation.is_mutation());
         parsed.operation.validate_for_table(&table).unwrap();
         assert_eq!(serde_json::to_value(parsed).unwrap(), wire);
+        // OLTP keeps its columns, and adds one in the newer form only.
         assert_eq!(
             parse_oltp_request(&bytes(&wire)).unwrap_err().code,
-            ErrorCode::UnsupportedOperation
+            if name == "table.add_column" {
+                ErrorCode::ValidationError
+            } else {
+                ErrorCode::UnsupportedOperation
+            }
         );
     }
 
@@ -206,27 +211,72 @@ fn sparse_rows_allow_only_nullable_values_to_be_absent_or_null() {
 }
 
 #[test]
-fn oltp_admission_rejects_nulls_in_each_row_mutation() {
-    let row = json!({"id":1, "quantity":null});
+fn oltp_takes_the_newer_forms_with_empty_values_and_its_four_types() {
     for (name, payload) in [
-        ("table.insert", json!({"table_id":TABLE_ID,"row":row})),
-        ("table.upsert", json!({"table_id":TABLE_ID,"row":row})),
+        (
+            "table.create",
+            json!({"name":"items","columns":[["id","int"],["quantity","int?"]],"key":"id","format":"parquet"}),
+        ),
+        (
+            "table.add_column",
+            json!({"table_id":TABLE_ID,"column":["region","text?"]}),
+        ),
+        (
+            "table.insert",
+            json!({"table_id":TABLE_ID,"row":{"id":1,"quantity":null}}),
+        ),
+        (
+            "table.upsert",
+            json!({"table_id":TABLE_ID,"row":{"id":1,"quantity":null}}),
+        ),
         (
             "table.insert_many",
-            json!({"table_id":TABLE_ID,"rows":[{"id":2},row]}),
+            json!({"table_id":TABLE_ID,"columns":["id","quantity"],"values":[[1,2],[null,3]]}),
         ),
         (
             "table.update",
             json!({"table_id":TABLE_ID,"key":1,"values":{"quantity":null}}),
         ),
+        (
+            "query.collect",
+            json!({"plan":{"version":2,"from":{"table":TABLE_ID},"steps":[
+                {"do":"where","all":[["is_null",["col",1]]]}
+            ]}}),
+        ),
     ] {
-        let wire = request_wire(name, payload);
-        let parsed = parse_request(&bytes(&wire)).unwrap();
-        assert_eq!(serde_json::to_value(parsed).unwrap(), wire);
-        assert_eq!(
-            parse_oltp_request(&bytes(&wire)).unwrap_err().code,
-            ErrorCode::ValidationError
-        );
+        parse_oltp_request(&bytes(&request_wire(name, payload)))
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+    }
+    for (name, payload, words) in [
+        (
+            "table.create",
+            json!({"name":"items","columns":[["id","int"],["day","date"]],"key":"id","format":"parquet"}),
+            "\"day\"",
+        ),
+        (
+            "table.create",
+            json!({"name":"items","schema":{"id":"int64"},"key":"id","format":"parquet"}),
+            "\"columns\"",
+        ),
+        (
+            "table.insert",
+            json!({"table_id":TABLE_ID,"row":{"id":1,"tags":["a"]}}),
+            "\"tags\"",
+        ),
+        (
+            "table.insert_many",
+            json!({"table_id":TABLE_ID,"rows":[{"id":2}]}),
+            "\"columns\"",
+        ),
+        (
+            "query.count",
+            json!({"table_id":TABLE_ID,"query":query_wire(Value::Null)}),
+            "\"plan\"",
+        ),
+    ] {
+        let error = parse_oltp_request(&bytes(&request_wire(name, payload))).unwrap_err();
+        assert_eq!(error.code, ErrorCode::ValidationError, "{name}: {error}");
+        assert!(error.message.contains(words), "{name}: {error}");
     }
 }
 
@@ -298,31 +348,6 @@ fn null_predicates_follow_sql_truth_tables() {
         )
         .is_err()
     );
-}
-
-#[test]
-fn oltp_admission_rejects_null_predicates_and_comparison_literals() {
-    let collect = |filter| {
-        bytes(&request_wire(
-            "query.collect",
-            json!({"table_id": TABLE_ID, "query": query_wire(filter)}),
-        ))
-    };
-    for filter in [
-        json!({"op":"is_null","column":"quantity"}),
-        json!({"op":"is_not_null","column":"quantity"}),
-        json!({"op":"eq","column":"id","value":null}),
-        json!({"op":"not","arg":{
-            "op":"and","args":[{"op":"is_null","column":"id"},{"op":"eq","column":"id","value":1}]
-        }}),
-    ] {
-        assert_eq!(
-            parse_oltp_request(&collect(filter)).unwrap_err().code,
-            ErrorCode::ValidationError
-        );
-    }
-    let old_filter = json!({"op":"not","arg":{"op":"ne","column":"quantity","value":10}});
-    parse_oltp_request(&collect(old_filter)).unwrap();
 }
 
 #[test]

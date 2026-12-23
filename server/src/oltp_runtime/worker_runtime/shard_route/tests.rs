@@ -142,10 +142,10 @@ async fn o03_o16_c02_scoped_point_route_preserves_pinned_table_and_exact_placeme
         let schema = |key_type| {
             json!({
                 "name": "items", "key": "id", "format": "parquet",
-                "schema": {"id": key_type, "live": "bool"},
+                "columns": [["id", key_type], ["live", "bool"]],
             })
         };
-        let table = run(&runtime, "table.create", schema("int64")).await;
+        let table = run(&runtime, "table.create", schema("int")).await;
         let table_id = serde_json::from_value::<Uuid>(table["id"].clone()).unwrap();
         run(
             &runtime,
@@ -305,7 +305,7 @@ async fn o03_o16_c02_scoped_point_route_preserves_pinned_table_and_exact_placeme
         assert_eq!(scoped.verify_target(restarted, local).unwrap_err(), stale());
 
         run(&runtime, "table.drop", json!({"table_id": table_id})).await;
-        let table = run(&runtime, "table.create", schema("utf8")).await;
+        let table = run(&runtime, "table.create", schema("text")).await;
         let new_table = serde_json::from_value::<Uuid>(table["id"].clone()).unwrap();
         assert_ne!(new_table, table_id);
         let new_pin = pin(

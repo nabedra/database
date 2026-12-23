@@ -1,6 +1,7 @@
 //! Focused O19/O28 and R04 assertions through actual local Raft services,
 //! immutable filesystem publication and native genesis. No source request replay.
 use super::*;
+use crate::oltp_runtime::test_wire::{insert_many, plan};
 use crate::request_queue::{Receipt, RequestState};
 use serde_json::{Value, json};
 async fn run(runtime: &Arc<WorkerRuntime>, request: Value) -> (Vec<u8>, Receipt) {
@@ -196,7 +197,7 @@ async fn o19_native_committed_images_pitr_uuid_and_checked_refusals() {
     .await
     .unwrap();
     source.without_direct_for_test().await;
-    let (_, created) = run(&source, request("table.create", json!({"name":"history","schema":{"id":"utf8","value":"int64"},"key":"id","format":"parquet"}))).await;
+    let (_, created) = run(&source, request("table.create", json!({"name":"history","columns":[["id","text"],["value","int"]],"key":"id","format":"parquet"}))).await;
     let table = created.result.as_ref().unwrap()["id"]
         .as_str()
         .unwrap()
@@ -205,7 +206,7 @@ async fn o19_native_committed_images_pitr_uuid_and_checked_refusals() {
         &source,
         request(
             "table.insert_many",
-            json!({"table_id":table,"rows":[{"id":"a","value":1},{"id":"b","value":2}]}),
+            insert_many(&table, json!([{"id":"a","value":1},{"id":"b","value":2}])),
         ),
     )
     .await;
@@ -215,7 +216,7 @@ async fn o19_native_committed_images_pitr_uuid_and_checked_refusals() {
         request(
             "table.create",
             json!({
-                "name":"obsolete","schema":{"id":"utf8"},"key":"id","format":"parquet"
+                "name":"obsolete","columns":[["id","text"]],"key":"id","format":"parquet"
             }),
         ),
     )
@@ -503,7 +504,7 @@ async fn o19_native_committed_images_pitr_uuid_and_checked_refusals() {
         request(
             "table.create",
             json!({
-                "name":"empty_after_base","schema":{"id":"utf8"},"key":"id","format":"parquet"
+                "name":"empty_after_base","columns":[["id","text"]],"key":"id","format":"parquet"
             }),
         ),
     )
@@ -902,7 +903,7 @@ async fn o12_o19_native_index_closure_pitr_and_repeat_restore() {
         request(
             "table.create",
             json!({
-                "name":"archive_index", "schema":{"id":"utf8","value":"int64"},
+                "name":"archive_index", "columns":[["id","text"],["value","int"]],
                 "key":"id","format":"parquet"
             }),
         ),
@@ -913,9 +914,7 @@ async fn o12_o19_native_index_closure_pitr_and_repeat_restore() {
         &source,
         request(
             "table.insert_many",
-            json!({
-                "table_id":table_id, "rows":[{"id":"old","value":7}]
-            }),
+            insert_many(table_id, json!([{"id":"old","value":7}])),
         ),
     )
     .await;
@@ -1212,11 +1211,11 @@ async fn o12_o19_native_index_closure_pitr_and_repeat_restore() {
             &target,
             request(
                 "query.explain",
-                json!({
-                    "table_id":table_id,
-                    "query":{"select":["id"],"filter":{"column":"value","op":"eq","value":7},
-                        "group_by":null,"aggregates":null,"order_by":null,"limit":null}
-                }),
+                plan(
+                    table_id,
+                    json!([{"do":"where","all":[["eq",["col",1],["int","7"]]]},
+                        {"do":"select","columns":[["id",["col",0]]]}]),
+                ),
             ),
         )
         .await;
@@ -1242,9 +1241,7 @@ async fn o12_o19_native_index_closure_pitr_and_repeat_restore() {
                 &target,
                 request(
                     "table.insert_many",
-                    json!({
-                        "table_id":table_id, "rows":[{"id":"fresh","value":8}]
-                    }),
+                    insert_many(table_id, json!([{"id":"fresh","value":8}])),
                 ),
             )
             .await;

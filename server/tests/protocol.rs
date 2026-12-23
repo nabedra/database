@@ -337,19 +337,14 @@ fn query_limit_accepts_unbounded_integer_wire_syntax() {
         r#"{"$serde_json::private::RawValue":"18446744073709551616"}"#,
     ];
     for op in ["query.collect", "query.count", "query.explain"] {
-        let parse_limit = |literal: &str, oltp: bool| {
+        let parse_limit = |literal: &str| {
             let raw = format!(
                 r#"{{"request_id":"{ID}","operation":"{op}","payload":{{"table_id":"{ID}","query":{{"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":{literal}}}}}}}"#
             );
-            if oltp {
-                nabedra_database_server::protocol::parse_oltp_request(raw.as_bytes())
-            } else {
-                parse_request(raw.as_bytes())
-            }
+            parse_request(raw.as_bytes())
         };
         for literal in accepted {
-            let parsed =
-                parse_limit(literal, false).unwrap_or_else(|e| panic!("{op} {literal}: {e}"));
+            let parsed = parse_limit(literal).unwrap_or_else(|e| panic!("{op} {literal}: {e}"));
             let (Operation::Collect(p) | Operation::Count(p) | Operation::Explain(p)) =
                 &parsed.operation
             else {
@@ -365,11 +360,10 @@ fn query_limit_accepts_unbounded_integer_wire_syntax() {
                 literal.parse::<u64>().ok(),
                 "{op} {literal}"
             );
-            assert_eq!(parse_limit(literal, true).unwrap(), parsed);
         }
         for literal in rejected {
             assert_eq!(
-                parse_limit(literal, false).unwrap_err().code,
+                parse_limit(literal).unwrap_err().code,
                 ErrorCode::ValidationError,
                 "{op} {literal}"
             );

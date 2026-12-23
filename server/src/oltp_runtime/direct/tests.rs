@@ -775,10 +775,8 @@ async fn o03_d01_point_operations_commit_one_entry_each_and_match_queued_results
         ),
         (
             "table.insert_many",
-            serde_json::json!({"rows": [
-            {"id": 7, "value": 70, "tag": "x", "score": 1.0},
-            {"id": -3, "value": -30, "tag": "y", "score": 2.0},
-            {"id": i64::MAX, "value": 0, "tag": "z", "score": 3.0}]}),
+            serde_json::json!({"columns": ["id", "value", "tag", "score"], "values": [
+                [7, -3, i64::MAX], [70, -30, 0], ["x", "y", "z"], [1.0, 2.0, 3.0]]}),
             "3",
             true,
         ),
