@@ -27,6 +27,9 @@ def query(src, job, rows):
     kind, size = job['kind'], job['size']
     last = rows - 1
     same = dict(total=Src.price, label=Src.name, day=Src.day)
+    if kind == 'other':
+        # What another program puts into the table: the first rows as they are.
+        return src.where(Src.id < 1000).select(k=Src.id, n=Src.v, **same)
     if kind == 'fail-zero':
         # A division by zero in the last row that is read.
         return src.select(k=Src.id, n=Src.v // (Src.id - last), **same)
