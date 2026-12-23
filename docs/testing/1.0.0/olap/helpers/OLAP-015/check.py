@@ -28,6 +28,7 @@ from pathlib import Path
 
 import duckdb
 import nabedra
+import pyarrow.parquet as pq
 from nabedra import col, count, row_number
 
 import data
@@ -799,14 +800,38 @@ def prepare(ctx):
     ctx.save()
 
 
+def batches(folder, most):
+    """Moves the files of the large table into folders of about `most` decoded bytes each. One load of
+    all of them got the server killed for memory (a finding), so the check loads them a folder at a time."""
+    groups, size = [[]], 0
+    for file in sorted(folder.glob('*.parquet')):
+        meta = pq.read_metadata(file)
+        decoded = sum(meta.row_group(g).column(c).total_uncompressed_size
+                      for g in range(meta.num_row_groups) for c in range(meta.num_columns))
+        if groups[-1] and size + decoded > most:
+            groups.append([])
+            size = 0
+        groups[-1].append(file)
+        size += decoded
+    for number, files in enumerate(groups):
+        (folder / f'b{number:03}').mkdir()
+        for file in files:
+            file.rename(folder / f'b{number:03}' / file.name)
+    return [f't/b{number:03}' for number in range(len(groups))]
+
+
 def load(ctx, server):
     db = database(7200)
     ctx.results['load'] = {}
     for model, name in ((Q.T, 't'), (Q.D, 'd'), (Q.H, 'h'), (Q.Names, 'n'), (Q.S, 's')):
         began = time.monotonic()
         table = db.create_table(model)
-        loaded = table.load(f's3://{BUCKET}/raw/{name}/*.parquet')
-        ctx.results['load'][name] = {'rows': loaded.rows, 'seconds': round(time.monotonic() - began)}
+        rows, loads = 0, ctx.loads if name == 't' else [name]
+        for prefix in loads:
+            rows += table.load(f's3://{BUCKET}/raw/{prefix}/*.parquet').rows
+            server.measure()
+        ctx.results['load'][name] = {'rows': rows, 'seconds': round(time.monotonic() - began), 'loads': len(loads),
+                                     'server_rss_hwm_so_far': server.peak['rss_hwm']}
         log('loaded', name, ctx.results['load'][name])
         ctx.save()
     ctx.store.delete('raw/')
@@ -845,6 +870,7 @@ def run(ctx):
     ctx.store = Store(ctx.work)
     server = None
     try:
+        ctx.loads = batches(ctx.work / 'data' / 't', 1200 * MIB)
         ctx.store.upload(ctx.work / 'data', 'raw')
         shutil.rmtree(ctx.work / 'data')
         server = Server(ctx, 'base').start()
