@@ -1,0 +1,479 @@
+Raw output of the walk by hand, in order. Three or four containers with the program and the
+Python package, one S3-compatible store. Tokens are redacted.
+
+[m1]$ nabedra database --help
+usage: nabedra database [-h] [--version] [--json]
+                        {worker,init,serve,invite,join,machines,leave,doctor,cluster}
+                        ...
+
+Install, launch and administer a database.
+
+positional arguments:
+  {worker,init,serve,invite,join,machines,leave,doctor,cluster}
+    invite              print the two lines that add a new machine
+    join                add this machine to a database
+    machines            show the machines of the database
+    leave               finish the work of this machine and take it out of the
+                        database
+
+options:
+  -h, --help            show this help message and exit
+  --version
+  --json
+  (exit 0, 0.4 s)
+[m1]$ nabedra database init --storage s3://handbucket/nabedra
+{"config": "/data/nabedra-database.json", "auth_file": "/data/nabedra-database.auth.json"}
+  (exit 0, 0.3 s)
+[m1]$ ls -la /data
+total 16
+drwxr-xr-x 1 root root 4096 Dec 23 07:32 .
+drwxr-xr-x 1 root root 4096 Dec 23 07:32 ..
+-rw------- 1 root root  199 Dec 23 07:32 nabedra-database.auth.json
+-rw------- 1 root root  920 Dec 23 07:32 nabedra-database.json
+  (exit 0, 0.1 s)
+[m1]$ nabedra database serve   (kept running)
+[m1]$ cat /tmp/serve.log
+{"bound_url":"http://127.0.0.1:8000","event":"nabedra.serve.launched"}
+  (exit 0, 0.1 s)
+[m1]$ nabedra database invite --help
+Print the two lines that add a new machine
+
+Usage: nabedra database invite [OPTIONS]
+
+Options:
+      --config <CONFIG>  The configuration of this machine. Its key and the tokens of the database are next to it [default: nabedra-database.json]
+      --reusable         Let any number of machines in with one token, until --until
+      --until <UNTIL>    When the token ends, in UTC: 2027-01-31 or 2027-01-31T18:00Z. Without it, in 15 minutes
+      --revoke <NAME>    End a token before its time, by the name that came with it
+  -h, --help             Print help
+  -V, --version          Print version
+  (exit 0, 0.4 s)
+[m1]$ nabedra database join --help
+Add this machine to a database
+
+Usage: nabedra database join [OPTIONS] <MACHINE> --token-stdin
+
+Arguments:
+  <MACHINE>  A machine of the database, such as 10.0.1.10:8000
+
+Options:
+      --config <CONFIG>    The configuration of this machine. Its key and the tokens of the database are next to it [default: nabedra-database.json]
+      --token-stdin        Read the token from the standard input, where no other program can see it
+      --address <ADDRESS>  Where the others reach this machine, if it is not the address it uses itself
+  -h, --help               Print help
+  -V, --version            Print version
+  (exit 0, 0.3 s)
+[m1]$ nabedra database leave --help
+Finish the work of this machine and take it out of the database
+
+Usage: nabedra database leave [OPTIONS]
+
+Options:
+      --config <CONFIG>  The configuration of this machine. Its key and the tokens of the database are next to it [default: nabedra-database.json]
+      --machine <ID>     Take out another machine, which may be gone for good
+  -h, --help             Print help
+  -V, --version          Print version
+  (exit 0, 0.4 s)
+[m1]$ nabedra database machines --help
+Show the machines of the database
+
+Usage: nabedra database machines [OPTIONS]
+
+Options:
+      --config <CONFIG>  The configuration of this machine. Its key and the tokens of the database are next to it [default: nabedra-database.json]
+      --json             
+  -h, --help             Print help
+  -V, --version          Print version
+  (exit 0, 0.3 s)
+[m1]$ nabedra database serve --help
+usage: nabedra database serve [-h] [--cluster-name CLUSTER_NAME]
+                              [--config CONFIG]
+                              [--threads-per-worker THREADS_PER_WORKER]
+                              [--cold-start]
+
+options:
+  -h, --help            show this help message and exit
+  --cluster-name CLUSTER_NAME
+                        persisted cluster identifier; use the existing name
+                        when attaching
+  --config CONFIG
+  --threads-per-worker THREADS_PER_WORKER
+                        OLTP only
+  --cold-start
+  (exit 0, 0.3 s)
+[m1]$ nabedra database invite
+nabedra: There is no /root/nabedra-database.json. Make a new database with nabedra database init, or add this machine to one: run nabedra database invite on a machine of it.
+  (exit 1, 0.3 s)
+
+----
+
+[m3]$ nabedra database serve
+nabedra: There is no nabedra-database.json here. Run this where the database was made or joined, or make a database with nabedra database init.
+  (exit 2, 0.4 s)
+[m3]$ nabedra database machines
+nabedra: There is no /data/nabedra-database.json. Make a new database with nabedra database init, or add this machine to one: run nabedra database invite on a machine of it.
+  (exit 1, 0.3 s)
+[m1]$ nabedra database invite
+--- stdout
+printf %s 'nabedra-join-<redacted>' | nabedra database join 172.19.0.3:8000 --token-stdin
+nabedra database serve
+--- stderr
+
+Run these two lines on the new machine. The token works once, until 2026-12-23T07:47Z. To end it before: nabedra database invite --revoke 4d4095e3
+token length 180
+[m2]$ printf %s 'nabedra-join-<redacted>' | nabedra database join 172.19.0.3:8000 --token-stdin
+This machine is now part of the database in s3://handbucket/nabedra. Start it with: nabedra database serve
+  (exit 0, 1.4 s)
+[m2]$ ls -la /data
+total 20
+drwxr-xr-x 1 root root 4096 Dec 23 07:32 .
+drwxr-xr-x 1 root root 4096 Dec 23 07:32 ..
+-rw------- 1 root root  199 Dec 23 07:32 nabedra-database.auth.json
+-rw------- 1 root root  943 Dec 23 07:32 nabedra-database.json
+-rw------- 1 root root   83 Dec 23 07:32 nabedra-database.key
+  (exit 0, 0.1 s)
+[m2]$ nabedra database serve   (kept running)
+[m2]$ cat /tmp/serve.log
+{"bound_url":"http://127.0.0.1:8000","event":"nabedra.serve.launched"}
+  (exit 0, 0.1 s)
+[m1]$ nabedra database machines
+ID        ADDRESS                 STATE              THREADS   MEMORY  JOINED
+488c1ab0  172.19.0.3:8000         works                   16    3 GiB  2026-12-23T07:32Z  this machine
+2588aa03  172.19.0.4:8000         works                   16    3 GiB  2026-12-23T07:32Z
+  (exit 0, 0.3 s)
+[m2]$ printf %s 'nabedra-join-<redacted>' | nabedra database join 172.19.0.3:8000 --token-stdin
+nabedra: /data/nabedra-database.json is already there. If this machine is part of a database, start it with nabedra database serve. If not, move the file away, or choose another one with --config.
+  (exit 1, 0.3 s)
+[m3]$ printf %s 'nabedra-join-<redacted>' | nabedra database join 172.19.0.3:8000 --token-stdin
+nabedra: This token was already used, and it works for one machine only. Make a new one with nabedra database invite on a machine of the database.
+  (exit 1, 0.3 s)
+[m3]$ ls -A /data
+  (exit 0, 0.1 s)
+[m1]$ cat /tmp/serve.log
+{"bound_url":"http://127.0.0.1:8000","event":"nabedra.serve.launched"}
+  (exit 0, 0.1 s)
+
+----
+
+t40-d77a85-tools
+bucket requests in 10 s (two machines, idle, before any table):
+      307 GET /handbucket/nabedra/cluster/control.json
+      135 GET /handbucket/nabedra/catalog.json
+       76 GET /handbucket/nabedra/cluster/heartbeats/ID.json
+       10 GET /handbucket/
+        4 PUT /handbucket/nabedra/cluster/heartbeats/ID.json
+        2 PUT /handbucket/nabedra/cluster/control.json
+  total 534
+[m1]$ python3 -c "import urllib.request; print(urllib.request.urlopen(\"http://127.0.0.1:8000/health/ready\").status)"
+200
+  (exit 0, 0.2 s)
+[m1]$ python3 /tmp/c.py make
+took 8.2 s
+  (exit 0, 8.6 s)
+[m2]$ python3 /tmp/c.py query
+[{'g': 'g0', 'total': 2970000}, {'g': 'g1', 'total': 2976000}]
+took 0.31 s
+  (exit 0, 0.6 s)
+[m2]$ python3 /tmp/c.py query
+[{'g': 'g0', 'total': 2970000}, {'g': 'g1', 'total': 2976000}]
+took 0.37 s
+  (exit 0, 0.6 s)
+bucket requests in 10 s (two machines, after one table and two queries):
+      309 GET /handbucket/nabedra/cluster/control.json
+      136 GET /handbucket/nabedra/catalog.json
+       78 GET /handbucket/nabedra/cluster/heartbeats/ID.json
+       11 GET /handbucket/
+        5 GET /handbucket/nabedra/table-control/heads/ID.json
+        4 PUT /handbucket/nabedra/cluster/heartbeats/ID.json
+  total 549
+bucket requests in 10 s (two machines, 70 s after the last query):
+      309 GET /handbucket/nabedra/cluster/control.json
+      137 GET /handbucket/nabedra/catalog.json
+       76 GET /handbucket/nabedra/cluster/heartbeats/ID.json
+       10 GET /handbucket/
+        5 GET /handbucket/nabedra/table-control/heads/ID.json
+        3 PUT /handbucket/nabedra/cluster/heartbeats/ID.json
+  total 542
+
+----
+
+--- m3 without AWS credentials
+nabedra: This machine may not read s3://handbucket/nabedra (Storage is unavailable). A token never brings access to the bucket: give the machine its own, such as a role that may read, write, list and delete there, and use the same two lines again.
+  (exit 1, 3.3 s)
+--- m3 without the endpoint of an S3-compatible store
+nabedra: This machine may not read s3://handbucket/nabedra (Storage is unavailable). A token never brings access to the bucket: give the machine its own, such as a role that may read, write, list and delete there, and use the same two lines again.
+  (exit 1, 0.7 s)
+[m3]$ printf %s 'nabedra-join-<redacted>' | nabedra database join 172.19.0.3:8000 --token-stdin
+This machine is now part of the database in s3://handbucket/nabedra. Start it with: nabedra database serve
+  (exit 0, 1.5 s)
+[m3]$ nabedra database serve   (kept running)
+[m1]$ nabedra database machines
+ID        ADDRESS                 STATE              THREADS   MEMORY  JOINED
+488c1ab0  172.19.0.3:8000         works                   16    3 GiB  2026-12-23T07:32Z  this machine
+2588aa03  172.19.0.4:8000         works                   16    3 GiB  2026-12-23T07:32Z
+6050b2ec  172.19.0.5:8000         works                   16    3 GiB  2026-12-23T07:35Z
+  (exit 0, 0.3 s)
+[m2]$ kill -INT <server>
+[m2]$ cat /tmp/serve.log
+{"bound_url":"http://127.0.0.1:8000","event":"nabedra.serve.launched"}
+  (exit 0, 0.1 s)
+[m1]$ nabedra database machines
+ID        ADDRESS                 STATE              THREADS   MEMORY  JOINED
+488c1ab0  172.19.0.3:8000         works                   16    3 GiB  2026-12-23T07:32Z  this machine
+2588aa03  172.19.0.4:8000         starts                  16    3 GiB  2026-12-23T07:32Z
+6050b2ec  172.19.0.5:8000         works                   16    3 GiB  2026-12-23T07:35Z
+  (exit 0, 0.3 s)
+[m2]$ nabedra database invite
+nabedra: This machine does not answer at 172.19.0.4:8000, so a new one could not join. Start it with nabedra database serve.
+  (exit 1, 0.3 s)
+[m2]$ nabedra database serve   (kept running)
+[m1]$ nabedra database machines
+ID        ADDRESS                 STATE              THREADS   MEMORY  JOINED
+488c1ab0  172.19.0.3:8000         works                   16    3 GiB  2026-12-23T07:32Z  this machine
+2588aa03  172.19.0.4:8000         works                   16    3 GiB  2026-12-23T07:32Z
+6050b2ec  172.19.0.5:8000         works                   16    3 GiB  2026-12-23T07:35Z
+  (exit 0, 0.3 s)
+[m3]$ kill -KILL <server>
+[m1]$ nabedra database machines
+ID        ADDRESS                 STATE              THREADS   MEMORY  JOINED
+488c1ab0  172.19.0.3:8000         works                   16    3 GiB  2026-12-23T07:32Z  this machine
+2588aa03  172.19.0.4:8000         works                   16    3 GiB  2026-12-23T07:32Z
+6050b2ec  172.19.0.5:8000         works                   16    3 GiB  2026-12-23T07:35Z
+  (exit 0, 0.3 s)
+[m1]$ nabedra database machines
+ID        ADDRESS                 STATE              THREADS   MEMORY  JOINED
+488c1ab0  172.19.0.3:8000         works                   16    3 GiB  2026-12-23T07:32Z  this machine
+2588aa03  172.19.0.4:8000         works                   16    3 GiB  2026-12-23T07:32Z
+6050b2ec  172.19.0.5:8000         does not answer         16    3 GiB  2026-12-23T07:35Z
+  (exit 0, 0.3 s)
+[m2]$ python3 /tmp/c.py query
+[{'g': 'g0', 'total': 2970000}, {'g': 'g1', 'total': 2976000}]
+took 0.46 s
+  (exit 0, 0.8 s)
+[m1]$ nabedra database leave --machine nonsense
+nabedra: There is no machine nonsense. nabedra database machines shows them.
+  (exit 1, 0.3 s)
+[m1]$ nabedra database leave --machine 6050b2ec
+Waiting until the machine has finished its work.
+6050b2ec-8fde-4a74-8d52-9a429c6ee551 at 172.19.0.5:8000 is no longer part of the database.
+  (exit 0, 0.4 s)
+[m1]$ nabedra database machines
+ID        ADDRESS                 STATE              THREADS   MEMORY  JOINED
+488c1ab0  172.19.0.3:8000         works                   16    3 GiB  2026-12-23T07:32Z  this machine
+2588aa03  172.19.0.4:8000         works                   16    3 GiB  2026-12-23T07:32Z
+  (exit 0, 0.4 s)
+[m3]$ nabedra database serve   (kept running)
+[m3]$ tail -3 /tmp/serve.log
+{"bound_url":"http://127.0.0.1:8000","event":"nabedra.serve.launched"}
+nabedra: This machine was taken out of the database, so the others refuse it. To add it again, move its three files away and use the lines that nabedra database invite prints on a machine of the database.
+  (exit 0, 0.1 s)
+[m2]$ nabedra database leave
+Waiting until the machine has finished its work.
+This machine is no longer part of the database. Its configuration and the tokens of the database are still in /data/nabedra-database.json and /data/nabedra-database.auth.json; delete them if you do not need them.
+  (exit 0, 2.7 s)
+[m2]$ nabedra database machines
+nabedra: This machine has not run yet. Start it first with nabedra database serve.
+  (exit 1, 1.1 s)
+[m2]$ nabedra database leave
+nabedra: This machine has not run yet. Start it first with nabedra database serve.
+  (exit 1, 0.4 s)
+[m2]$ cat /tmp/serve.log
+{"bound_url":"http://127.0.0.1:8000","event":"nabedra.serve.launched"}
+{"bound_url":"http://127.0.0.1:8000","event":"nabedra.serve.launched"}
+  (exit 0, 0.2 s)
+[m2]$ ls -A /data
+nabedra-database.auth.json
+nabedra-database.json
+  (exit 0, 0.2 s)
+[m2]$ printf %s 'nabedra-join-<redacted>' | nabedra database join 172.19.0.3:8000 --token-stdin
+nabedra: /data/nabedra-database.json is already there. If this machine is part of a database, start it with nabedra database serve. If not, move the file away, or choose another one with --config.
+  (exit 1, 0.7 s)
+
+----
+
+[m2]$ nabedra database serve
+nabedra: The database already has machines and this one has no key at /data/nabedra-database.key. Restore the key, or move the configuration away and use the lines that nabedra database invite prints on a machine of the database.
+  (exit 1, 0.2 s)
+[m1]$ nabedra database machines
+ID        ADDRESS                 STATE              THREADS   MEMORY  JOINED
+488c1ab0  172.19.0.3:8000         works                   16    3 GiB  2026-12-23T07:32Z  this machine
+  (exit 0, 0.2 s)
+[m2]$ ls -A /data
+nabedra-database.auth.json
+nabedra-database.json
+  (exit 0, 0.1 s)
+[m3]$ nabedra database machines
+ID        ADDRESS                 STATE              THREADS   MEMORY  JOINED
+488c1ab0  172.19.0.3:8000         works                   16    3 GiB  2026-12-23T07:32Z
+  (exit 0, 0.2 s)
+[m2]$ mkdir -p /data/old && mv /data/nabedra-database.* /data/old/ 2>/dev/null; ls /data
+old
+  (exit 0, 0.1 s)
+[m2]$ printf %s 'nabedra-join-<redacted>' | nabedra database join 172.19.0.3:8000 --token-stdin
+This machine is now part of the database in s3://handbucket/nabedra. Start it with: nabedra database serve
+  (exit 0, 2.3 s)
+[m2]$ nabedra database serve   (kept running)
+[m1]$ nabedra database machines
+ID        ADDRESS                 STATE              THREADS   MEMORY  JOINED
+488c1ab0  172.19.0.3:8000         works                   16    3 GiB  2026-12-23T07:32Z  this machine
+56c72afc  172.19.0.4:8000         works                   16    3 GiB  2026-12-23T07:36Z
+  (exit 0, 0.5 s)
+[m2]$ kill -INT <server>
+after +1 s:
+   172.19.0.3:8000 works 16 3
+   172.19.0.4:8000 starts 16 3
+after +4 s:
+   172.19.0.3:8000 works 16 3
+   172.19.0.4:8000 does not answer
+after +10 s:
+   172.19.0.3:8000 works 16 3
+   172.19.0.4:8000 does not answer
+after +20 s:
+   172.19.0.3:8000 works 16 3
+   172.19.0.4:8000 does not answer
+after +30 s:
+   172.19.0.3:8000 works 16 3
+   172.19.0.4:8000 does not answer
+[m1]$ python3 /tmp/c.py query
+[{'g': 'g0', 'total': 2970000}, {'g': 'g1', 'total': 2976000}]
+took 0.71 s
+  (exit 0, 1.2 s)
+07:31:15 --- join
+07:31:35 [1] note the limited machine (2 CPUs, 5 GiB) measured itself {"threads": 2, "memory_bytes": 4026531840}
+07:31:35 --- join took 20 s
+07:31:36 [1] note queries while the four joined (observation) {"queries": 9, "failed": 0, "slowest_s": 7.1, "errors": []}
+07:31:36 --- refusals
+07:33:44 [2] NOT refused: another version {"seconds": 1.27, "exit": 0, "message": "This machine is now part of the database in s3://t40bucket/db. Start it with: nabedra database serve", "left_behind": {"list_of_machines_changed": true, "files": ["A /data/nabedra-database.auth.json", "A /data/nabedra-database.json", "A /data/nabedra-database.key"]}}
+07:33:53 [2] note after the access is fixed, "use the same two lines again" works {"exit": 0, "said": "This machine is now part of the database in s3://t40bucket/db. Start it with: nabedra database serve"}
+07:33:56 [2] note a role without list and delete (observation) {"exit": 0, "said": "This machine is now part of the database in s3://t40bucket/db. Start it with: nabedra database serve"}
+07:33:57 [2] note taking out a machine that joined and was never started (observation) {"exit": 0, "said": "Waiting until the machine has finished its work.\nda1b1dbb-4399-4612-8637-cb0bbf393df7 at 10.224.56.31:8000 is no longer part of the database.", "still_listed": false}
+07:33:57 [2] note the five machines are still the only ones 6
+07:33:57 --- refusals took 141 s
+07:33:59 --- restarts
+07:35:40 [5] NOT Ctrl-C, then serve {"how": "ctrl-c", "listening_s": 0.2, "a_query_is_answered_after_s": 1.73, "errors_until_then": [], "first_data_read_after_serve_s": null, "reads_by_machine": {"m1": 1431, "m2": 1629, "m3": 0, "m4": 1518, "m5": 1403}, "said": "{\"bound_url\":\"http://127.0.0.1:8000\",\"event\":\"nabedra.serve.launched\"}\n"}
+07:37:32 --- restarts took 213 s
+07:37:32 --- leave
+
+----
+
+[m3]$ mkdir -p /data/old && mv /data/nabedra-database.* /data/old/ 2>/dev/null; echo moved
+moved
+  (exit 0, 0.1 s)
+[m3]$ printf %s 'nabedra-join-<redacted>' | nabedra database join 172.19.0.3:8000 --token-stdin
+This machine is now part of the database in s3://handbucket/nabedra. Start it with: nabedra database serve
+  (exit 0, 1.4 s)
+[m3]$ nabedra database serve   (kept running)
+[m2]$ nabedra database serve   (kept running)
+[m1]$ nabedra database machines
+ID        ADDRESS                 STATE              THREADS   MEMORY  JOINED
+488c1ab0  172.19.0.3:8000         works                   16    3 GiB  2026-12-23T07:32Z  this machine
+56c72afc  172.19.0.4:8000         works                   16    3 GiB  2026-12-23T07:36Z
+4e7fb5f9  172.19.0.5:8000         works                    2    3 GiB  2026-12-23T07:38Z
+  (exit 0, 0.4 s)
+made six
+made forty
+=== table six, m3 has 2 CPUs, before any restart
+19 queries
+parquet GETs by source:
+   .3 19
+   m1 is 172.19.0.3
+   m2 is 172.19.0.4
+   m3 is 172.19.0.5
+=== table forty, m3 has 2 CPUs, before any restart
+13 queries
+parquet GETs by source:
+   .3 39
+   .4 39
+   m1 is 172.19.0.3
+   m2 is 172.19.0.4
+   m3 is 172.19.0.5
+[m3]$ kill -INT <server>
+[m3]$ nabedra database serve   (kept running)
+=== table six, after Ctrl-C and serve on m3
+20 queries
+parquet GETs by source:
+   .3 20
+   m1 is 172.19.0.3
+   m2 is 172.19.0.4
+   m3 is 172.19.0.5
+=== table forty, after Ctrl-C and serve on m3
+13 queries
+parquet GETs by source:
+   .3 39
+   .4 39
+   m1 is 172.19.0.3
+   m2 is 172.19.0.4
+   m3 is 172.19.0.5
+[m1]$ nabedra database machines
+ID        ADDRESS                 STATE              THREADS   MEMORY  JOINED
+488c1ab0  172.19.0.3:8000         works                   16    3 GiB  2026-12-23T07:32Z  this machine
+56c72afc  172.19.0.4:8000         works                   16    3 GiB  2026-12-23T07:36Z
+4e7fb5f9  172.19.0.5:8000         works                    2    3 GiB  2026-12-23T07:38Z
+  (exit 0, 0.4 s)
+
+----
+
+== leave of m2 while it and m1 are asked (3 + 4 threads)
+[m2]$ nabedra database leave
+Waiting until the machine has finished its work.
+This machine is no longer part of the database. Its configuration and the tokens of the database are still in /data/nabedra-database.json and /data/nabedra-database.auth.json; delete them if you do not need them.
+  (exit 0, 3.0 s)
+[m1]$ nabedra database machines
+ID        ADDRESS                 STATE              THREADS   MEMORY  JOINED
+488c1ab0  172.19.0.3:8000         works                   16    3 GiB  2026-12-23T07:32Z  this machine
+4e7fb5f9  172.19.0.5:8000         works                    2    3 GiB  2026-12-23T07:38Z
+  (exit 0, 0.3 s)
+on m1: 3 threads 45s: 232 queries, 0 failed, median 0.59s, slowest 1.47s []
+on m2 (the leaving one, asked for 45 s, so also after it left): 4 threads 45s: 705 queries, 646 failed, median 0.79s, slowest 1.78s ['TransportError: Response lost during HTTP I/O']
+
+----
+
+[m2]$ nabedra database serve   (kept running)
+[m1]$ nabedra database machines
+ID        ADDRESS                 STATE              THREADS   MEMORY  JOINED
+488c1ab0  172.19.0.3:8000         works                   16    3 GiB  2026-12-23T07:32Z  this machine
+4e7fb5f9  172.19.0.5:8000         works                    2    3 GiB  2026-12-23T07:38Z
+98622688  172.19.0.4:8000         works                   16    3 GiB  2026-12-23T07:44Z
+  (exit 0, 0.2 s)
+submit of 40 took 8.079262145 s: 40 accepted, 0 not
+[m2]$ nabedra database leave
+Waiting until the machine has finished its work.
+This machine is no longer part of the database. Its configuration and the tokens of the database are still in /data/nabedra-database.json and /data/nabedra-database.auth.json; delete them if you do not need them.
+  (exit 0, 2.8 s)
+[m1]$ nabedra database machines
+ID        ADDRESS                 STATE              THREADS   MEMORY  JOINED
+488c1ab0  172.19.0.3:8000         works                   16    3 GiB  2026-12-23T07:32Z  this machine
+4e7fb5f9  172.19.0.5:8000         works                    2    3 GiB  2026-12-23T07:38Z
+  (exit 0, 0.3 s)
+accepted requests ended: 40 Counter({('succeeded', True, 'None'): 40})
+on m1: 3 threads 45s: 202 queries, 0 failed, median 0.63s, slowest 2.47s []
+on m2: 4 threads 30s: 287 queries, 229 failed, median 1.21s, slowest 2.85s ['TransportError: Response lost during HTTP I/O']
+
+----
+
+[m2]$ nabedra database serve   (kept running)
+(m4 joined and its second line, serve, was never typed)
+[m1]$ nabedra database machines
+ID        ADDRESS                 STATE              THREADS   MEMORY  JOINED
+488c1ab0  172.19.0.3:8000         works                   16    3 GiB  2026-12-23T07:32Z  this machine
+4e7fb5f9  172.19.0.5:8000         works                    2    3 GiB  2026-12-23T07:38Z
+aa3e0d1e  172.19.0.4:8000         works                   16    3 GiB  2026-12-23T07:45Z
+e683c60f  172.19.0.6:8000         does not answer         16    3 GiB  2026-12-23T07:45Z
+  (exit 0, 0.2 s)
+== queries with a machine that does not answer
+3 threads 20s: 108 queries, 0 failed, median 0.44s, slowest 1.65s []
+== leave of m2 under load
+submit of 40 took 9.819200338 s: 40 accepted, 0 not
+[m2]$ nabedra database leave
+Waiting until the machine has finished its work.
+This machine is no longer part of the database. Its configuration and the tokens of the database are still in /data/nabedra-database.json and /data/nabedra-database.auth.json; delete them if you do not need them.
+  (exit 0, 4.4 s)
+[m1]$ nabedra database machines
+ID        ADDRESS                 STATE              THREADS   MEMORY  JOINED
+488c1ab0  172.19.0.3:8000         works                   16    3 GiB  2026-12-23T07:32Z  this machine
+4e7fb5f9  172.19.0.5:8000         works                    2    3 GiB  2026-12-23T07:38Z
+e683c60f  172.19.0.6:8000         does not answer         16    3 GiB  2026-12-23T07:45Z
+  (exit 0, 0.4 s)
+accepted requests ended: 40 Counter({('succeeded', True, 'None'): 40})
+on m1: 3 threads 60s: 237 queries, 0 failed, median 0.63s, slowest 6.32s []
+on m2: 4 threads 30s: 214 queries, 167 failed, median 1.74s, slowest 6.61s ['TransportError: Response lost during HTTP I/O']

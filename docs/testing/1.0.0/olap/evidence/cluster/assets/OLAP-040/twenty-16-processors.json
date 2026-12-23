@@ -1,0 +1,72 @@
+{
+ "run": [
+  {
+   "versions": {
+    "real": "nabedra-db 0.5.1 olap",
+    "other": "nabedra-db 0.5.1 olap",
+    "unchecking": "nabedra-db 0.5.1 olap"
+   },
+   "sha256": {
+    "real": "0de145e2a10f029ae12224f7a4c466f46736399334157c30ec123f234e21d6a1",
+    "other": "0de145e2a10f029ae12224f7a4c466f46736399334157c30ec123f234e21d6a1",
+    "unchecking": "0de145e2a10f029ae12224f7a4c466f46736399334157c30ec123f234e21d6a1"
+   },
+   "docker": "29.1.3",
+   "processors": 16
+  }
+ ],
+ "sentence_3": [
+  {
+   "name": "twenty machines joined with one reusable token and all work",
+   "ok": false,
+   "detail": {
+    "machines": 20,
+    "lines_typed_within_s": 0.0,
+    "machines_before": 5,
+    "queries_in_the_5s_before": {
+     "queries": 6,
+     "failed": 0,
+     "slowest_s": 2.52,
+     "errors": []
+    },
+    "all_joined_s": 3.2,
+    "all_working_s": 8.02,
+    "problem": "all twenty read: not within 180 s",
+    "said_by_those_that_did_not": [],
+    "without_a_read": [
+     "j00",
+     "j06",
+     "j08",
+     "j09",
+     "j10",
+     "j12",
+     "j14",
+     "j17",
+     "j18"
+    ],
+    "listed": 25,
+    "listed_working": 25,
+    "queries": {
+     "queries": 1032,
+     "failed": 1020,
+     "slowest_s": 5.77,
+     "errors": [
+      "NabedraError: coordinator control_memory_reserve_bytes must be at least 606076928 for the advertised worker capacity"
+     ]
+    }
+   }
+  },
+  {
+   "name": "no query failed meanwhile",
+   "ok": false,
+   "detail": {
+    "queries": 1032,
+    "failed": 1020,
+    "slowest_s": 5.77,
+    "errors": [
+     "NabedraError: coordinator control_memory_reserve_bytes must be at least 606076928 for the advertised worker capacity"
+    ]
+   }
+  }
+ ]
+}

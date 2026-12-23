@@ -1,0 +1,1082 @@
+{
+ "sentences": {
+  "1": "From one machine to 5, each with the two printed commands; each new one does part of a query within 30 s",
+  "2": "Every bad token, wrong address, missing bucket access and other version is refused within 10 s, with a reason and what to do, and leaves nothing behind",
+  "3": "20 machines join at once with one reusable token while queries run, and no query fails",
+  "4": "A machine that leaves by command finishes or hands over its work, and no query fails",
+  "5": "A machine that restarts is back by itself without a token",
+  "6": "No token, key or bucket credential in a log, a list of processes or unencrypted between machines",
+  "7": "A removed machine that comes back is refused",
+  "control": "A build that does not check whom it talks to accepts an impostor and fails (2)"
+ },
+ "verdicts": {
+  "1": "held",
+  "2": "held",
+  "3": "held",
+  "4": "held",
+  "5": "held",
+  "6": "held",
+  "7": "held",
+  "control": "held"
+ },
+ "observed": {
+  "1": [
+   {
+    "name": "a database of one machine with a table",
+    "ok": true,
+    "detail": {
+     "rows": 60000,
+     "data_files": 48
+    }
+   },
+   {
+    "name": "m2 joins with the two printed lines and does part of a query within 30 s",
+    "ok": true,
+    "detail": {
+     "machine": "m2",
+     "invited_by": "m1",
+     "lines": 2,
+     "second_line": "nabedra database serve",
+     "joined_s": 1.15,
+     "did_part_of_a_query_s": 1.73,
+     "listed_as_working_s": 1.99
+    }
+   },
+   {
+    "name": "m3 joins with the two printed lines and does part of a query within 30 s",
+    "ok": true,
+    "detail": {
+     "machine": "m3",
+     "invited_by": "m2",
+     "lines": 2,
+     "second_line": "nabedra database serve",
+     "joined_s": 1.16,
+     "did_part_of_a_query_s": 1.87,
+     "listed_as_working_s": 2.07
+    }
+   },
+   {
+    "name": "m4 joins with the two printed lines and does part of a query within 30 s",
+    "ok": true,
+    "detail": {
+     "machine": "m4",
+     "invited_by": "m3",
+     "lines": 2,
+     "second_line": "nabedra database serve",
+     "joined_s": 1.17,
+     "did_part_of_a_query_s": 1.77,
+     "listed_as_working_s": 2.01
+    }
+   },
+   {
+    "name": "m5 joins with the two printed lines and does part of a query within 30 s",
+    "ok": true,
+    "detail": {
+     "machine": "m5",
+     "invited_by": "m4",
+     "lines": 2,
+     "second_line": "nabedra database serve",
+     "joined_s": 1.2,
+     "did_part_of_a_query_s": 1.81,
+     "listed_as_working_s": 2.08
+    }
+   },
+   {
+    "name": "five machines are listed, all working",
+    "ok": true,
+    "detail": [
+     {
+      "address": "10.203.63.2:8000",
+      "id": "7c86a699-4f9d-4f3c-b5d6-92343d71357f",
+      "joined_at": "2026-12-23T08:43Z",
+      "memory_bytes": 3221225472,
+      "state": "works",
+      "this": true,
+      "threads": 2,
+      "version": "0.5.1"
+     },
+     {
+      "address": "10.203.63.3:8000",
+      "id": "e846b0fe-1306-4a07-9a03-6c14f9c31c0c",
+      "joined_at": "2026-12-23T08:43Z",
+      "memory_bytes": 3221225472,
+      "state": "works",
+      "this": false,
+      "threads": 2,
+      "version": "0.5.1"
+     },
+     {
+      "address": "10.203.63.4:8000",
+      "id": "229dc55c-004b-41ad-8622-0d82ef0427b8",
+      "joined_at": "2026-12-23T08:43Z",
+      "memory_bytes": 4026531840,
+      "state": "works",
+      "this": false,
+      "threads": 1,
+      "version": "0.5.1"
+     },
+     {
+      "address": "10.203.63.5:8000",
+      "id": "eacb3fc5-00e2-48ef-b9aa-a11e7f90ead1",
+      "joined_at": "2026-12-23T08:43Z",
+      "memory_bytes": 3221225472,
+      "state": "works",
+      "this": false,
+      "threads": 2,
+      "version": "0.5.1"
+     },
+     {
+      "address": "10.203.63.6:8000",
+      "id": "dcbeb3e0-7193-43c4-828f-6e765cf8d7fd",
+      "joined_at": "2026-12-23T08:43Z",
+      "memory_bytes": 3221225472,
+      "state": "works",
+      "this": false,
+      "threads": 2,
+      "version": "0.5.1"
+     }
+    ]
+   },
+   {
+    "name": "the machine with other limits (1 CPU, 5 GiB) measured itself",
+    "ok": null,
+    "detail": {
+     "threads": 1,
+     "memory_bytes": 4026531840
+    }
+   },
+   {
+    "name": "queries while the four joined (observation)",
+    "ok": null,
+    "detail": {
+     "queries": 15,
+     "failed": 0,
+     "slowest_s": 1.95,
+     "errors": []
+    }
+   },
+   {
+    "name": "a sixth machine, after two left (observation)",
+    "ok": null,
+    "detail": {
+     "machine": "m6",
+     "invited_by": "m2",
+     "lines": 2,
+     "second_line": "nabedra database serve",
+     "joined_s": 1.16,
+     "did_part_of_a_query_s": 1.64,
+     "listed_as_working_s": 1.86
+    }
+   }
+  ],
+  "2": [
+   {
+    "name": "refused: a used token",
+    "ok": true,
+    "detail": {
+     "seconds": 0.19,
+     "exit": 1,
+     "message": "nabedra: This token was already used, and it works for one machine only. Make a new one with nabedra database invite on a machine of the database.",
+     "left_behind": {}
+    }
+   },
+   {
+    "name": "refused: a revoked reusable token",
+    "ok": true,
+    "detail": {
+     "seconds": 0.18,
+     "exit": 1,
+     "message": "nabedra: This token was revoked. Make a new one with nabedra database invite on a machine of the database.",
+     "left_behind": {}
+    }
+   },
+   {
+    "name": "refused: a revoked one-time token",
+    "ok": true,
+    "detail": {
+     "seconds": 0.41,
+     "exit": 1,
+     "message": "nabedra: This token was revoked. Make a new one with nabedra database invite on a machine of the database.",
+     "left_behind": {}
+    }
+   },
+   {
+    "name": "refused: a token with one character changed",
+    "ok": true,
+    "detail": {
+     "seconds": 0.16,
+     "exit": 1,
+     "message": "nabedra: This is not a token as nabedra database invite prints it: it was changed or cut off. Copy the whole line again, or make a new token with nabedra database invite.",
+     "left_behind": {}
+    }
+   },
+   {
+    "name": "refused: a token cut off",
+    "ok": true,
+    "detail": {
+     "seconds": 0.17,
+     "exit": 1,
+     "message": "nabedra: This is not a token as nabedra database invite prints it: it was changed or cut off. Copy the whole line again, or make a new token with nabedra database invite.",
+     "left_behind": {}
+    }
+   },
+   {
+    "name": "refused: a token with another secret and a right checksum",
+    "ok": true,
+    "detail": {
+     "seconds": 0.17,
+     "exit": 1,
+     "message": "nabedra: The database does not know this token. Make a new one with nabedra database invite on a machine of the database.",
+     "left_behind": {}
+    }
+   },
+   {
+    "name": "refused: a token with another fingerprint and a right checksum",
+    "ok": true,
+    "detail": {
+     "seconds": 0.16,
+     "exit": 1,
+     "message": "nabedra: The machine at 10.203.63.2:8000 is not the one that made the token, so it got nothing from this one. The token was made by the machine at 10.203.63.2:8000.",
+     "left_behind": {}
+    }
+   },
+   {
+    "name": "refused: wrong address: nothing there",
+    "ok": true,
+    "detail": {
+     "seconds": 3.17,
+     "exit": 1,
+     "message": "nabedra: No machine of the database answers at 10.203.63.250:8000 (timed out). The token was made by the machine at 10.203.63.2:8000. Check the address, that the machine runs, and that TCP and UDP port 8000 are open between the two.",
+     "left_behind": {}
+    }
+   },
+   {
+    "name": "refused: wrong address: a name that does not exist",
+    "ok": true,
+    "detail": {
+     "seconds": 0.19,
+     "exit": 1,
+     "message": "nabedra: no-such-machine.invalid:8000 is not the address of a machine. It looks like 10.203.63.2:8000.",
+     "left_behind": {}
+    }
+   },
+   {
+    "name": "refused: wrong address: the right host, another port",
+    "ok": true,
+    "detail": {
+     "seconds": 0.16,
+     "exit": 1,
+     "message": "nabedra: No machine of the database answers at 10.203.63.2:8001 (Connection refused (os error 111)). The token was made by the machine at 10.203.63.2:8000. Check the address, that the machine runs, and that TCP and UDP port 8001 are open between the two.",
+     "left_behind": {}
+    }
+   },
+   {
+    "name": "refused: wrong address: another program",
+    "ok": true,
+    "detail": {
+     "seconds": 0.18,
+     "exit": 1,
+     "message": "nabedra: No machine of the database answers at 10.203.63.14:8000 (received corrupt message of type InvalidContentType). The token was made by the machine at 10.203.63.2:8000. Check the address, that the machine runs, and that TCP and UDP port 8000 are open between the two.",
+     "left_behind": {}
+    }
+   },
+   {
+    "name": "refused: wrong address: another machine of the database",
+    "ok": true,
+    "detail": {
+     "seconds": 0.19,
+     "exit": 1,
+     "message": "nabedra: The machine at 10.203.63.3:8000 is not the one that made the token, so it got nothing from this one. The token was made by the machine at 10.203.63.2:8000.",
+     "left_behind": {}
+    }
+   },
+   {
+    "name": "refused: wrong address: packets are dropped",
+    "ok": true,
+    "detail": {
+     "seconds": 3.21,
+     "exit": 1,
+     "message": "nabedra: No machine of the database answers at 10.255.255.1:8000 (timed out). The token was made by the machine at 10.203.63.2:8000. Check the address, that the machine runs, and that TCP and UDP port 8000 are open between the two.",
+     "left_behind": {}
+    }
+   },
+   {
+    "name": "refused: wrong address: no port",
+    "ok": true,
+    "detail": {
+     "seconds": 0.17,
+     "exit": 1,
+     "message": "nabedra: 10.203.63.2 is not the address of a machine. It looks like 10.203.63.2:8000.",
+     "left_behind": {}
+    }
+   },
+   {
+    "name": "refused: no credentials for the bucket",
+    "ok": true,
+    "detail": {
+     "seconds": 0.23,
+     "exit": 1,
+     "message": "nabedra: This machine may not read s3://t40bucket/db (Storage is unavailable). A token never brings access to the bucket: give the machine its own, such as a role that may read, write, list and delete there, and use the same two lines again.",
+     "left_behind": {}
+    }
+   },
+   {
+    "name": "refused: wrong credentials for the bucket",
+    "ok": true,
+    "detail": {
+     "seconds": 0.18,
+     "exit": 1,
+     "message": "nabedra: This machine may not read s3://t40bucket/db (Storage is unavailable). A token never brings access to the bucket: give the machine its own, such as a role that may read, write, list and delete there, and use the same two lines again.",
+     "left_behind": {}
+    }
+   },
+   {
+    "name": "refused: no network to the bucket",
+    "ok": true,
+    "detail": {
+     "seconds": 9.17,
+     "exit": 1,
+     "message": "nabedra: s3://t40bucket/db did not answer this machine in time. Check that the machine has its own access to the bucket, such as a role, and that its network reaches it.",
+     "left_behind": {}
+    }
+   },
+   {
+    "name": "refused: the bucket drops every packet",
+    "ok": true,
+    "detail": {
+     "seconds": 9.17,
+     "exit": 1,
+     "message": "nabedra: s3://t40bucket/db did not answer this machine in time. Check that the machine has its own access to the bucket, such as a role, and that its network reaches it.",
+     "left_behind": {}
+    }
+   },
+   {
+    "name": "refused: may only read the bucket",
+    "ok": true,
+    "detail": {
+     "seconds": 0.18,
+     "exit": 1,
+     "message": "nabedra: This machine may not write to s3://t40bucket/db (Storage is unavailable). A token never brings access to the bucket: give the machine its own, such as a role that may read, write, list and delete there, and use the same two lines again.",
+     "left_behind": {}
+    }
+   },
+   {
+    "name": "refused: may use only another part of the bucket",
+    "ok": true,
+    "detail": {
+     "seconds": 0.2,
+     "exit": 1,
+     "message": "nabedra: This machine may not read s3://t40bucket/db (Storage is unavailable). A token never brings access to the bucket: give the machine its own, such as a role that may read, write, list and delete there, and use the same two lines again.",
+     "left_behind": {}
+    }
+   },
+   {
+    "name": "refused: another version",
+    "ok": true,
+    "detail": {
+     "seconds": 0.47,
+     "exit": 1,
+     "message": "nabedra: The database runs Nabedra 0.5.1 and the new machine has 0.5.2. Install 0.5.1 there and use the same two lines again.",
+     "left_behind": {}
+    }
+   },
+   {
+    "name": "refused: an expired token (--until passed)",
+    "ok": true,
+    "detail": {
+     "seconds": 0.17,
+     "exit": 1,
+     "message": "nabedra: This token has expired. Make a new one with nabedra database invite on a machine of the database.",
+     "left_behind": {}
+    }
+   },
+   {
+    "name": "refused: wrong credentials, then the same one-time token",
+    "ok": true,
+    "detail": {
+     "seconds": 0.17,
+     "exit": 1,
+     "message": "nabedra: This machine may not read s3://t40bucket/db (Storage is unavailable). A token never brings access to the bucket: give the machine its own, such as a role that may read, write, list and delete there, and use the same two lines again.",
+     "left_behind": {}
+    }
+   },
+   {
+    "name": "after the access is fixed, \"use the same two lines again\" works",
+    "ok": null,
+    "detail": {
+     "exit": 0,
+     "said": "This machine is now part of the database in s3://t40bucket/db. Start it with: nabedra database serve"
+    }
+   },
+   {
+    "name": "a role without list and delete (observation)",
+    "ok": null,
+    "detail": {
+     "exit": 0,
+     "said": "This machine is now part of the database in s3://t40bucket/db. Start it with: nabedra database serve"
+    }
+   },
+   {
+    "name": "taking out a machine that joined and was never started (observation)",
+    "ok": null,
+    "detail": {
+     "exit": 0,
+     "said": "Waiting until the machine has finished its work.\n9163237f-280c-4407-90af-b5a440a5b8b9 at 10.203.63.31:8000 is no longer part of the database.",
+     "still_listed": false
+    }
+   },
+   {
+    "name": "the five machines are still the only ones",
+    "ok": null,
+    "detail": 5
+   },
+   {
+    "name": "refused: an impostor at the address of the first machine",
+    "ok": true,
+    "detail": {
+     "seconds": 0.13,
+     "exit": 1,
+     "said": "nabedra: The machine at 10.203.63.53:8000 is not the one that made the token, so it got nothing from this one. The token was made by the machine at 10.203.63.53:8000.",
+     "machines_of_the_impostor": 1,
+     "left_behind": {}
+    }
+   },
+   {
+    "name": "a token without --until still works shortly before 15 minutes",
+    "ok": null,
+    "detail": {
+     "age_min": 13.5,
+     "exit": 0,
+     "said": "This machine is now part of the database in s3://t40bucket/db. Start it with: nabedra database serve"
+    }
+   },
+   {
+    "name": "refused: an expired token (15 minutes, typed after 15.5)",
+    "ok": true,
+    "detail": {
+     "seconds": 0.12,
+     "exit": 1,
+     "message": "nabedra: This token has expired. Make a new one with nabedra database invite on a machine of the database.",
+     "left_behind": {}
+    }
+   }
+  ],
+  "3": [
+   {
+    "name": "twenty machines joined with one reusable token and all work",
+    "ok": true,
+    "detail": {
+     "machines": 20,
+     "lines_typed_within_s": 0.0,
+     "machines_before": 2,
+     "queries_in_the_5s_before": {
+      "queries": 0,
+      "failed": 0,
+      "slowest_s": 0,
+      "errors": []
+     },
+     "all_joined_s": 3.01,
+     "all_working_s": 7.84,
+     "all_did_part_of_a_query_s": 10.53,
+     "without_a_read": [],
+     "listed": 22,
+     "listed_working": 22,
+     "queries": {
+      "queries": 30,
+      "failed": 0,
+      "slowest_s": 15.23,
+      "errors": []
+     }
+    }
+   },
+   {
+    "name": "no query failed meanwhile",
+    "ok": true,
+    "detail": {
+     "queries": 30,
+     "failed": 0,
+     "slowest_s": 15.23,
+     "errors": []
+    }
+   }
+  ],
+  "4": [
+   {
+    "name": "a joined machine: it had work when it was told to leave",
+    "ok": true,
+    "detail": {
+     "own_queries_running": 3,
+     "accepted_requests": 40,
+     "not_finished": 0,
+     "processors_used": 0.25,
+     "data_files_read_in_the_5s_before": 83
+    }
+   },
+   {
+    "name": "a joined machine: it left by the command",
+    "ok": true,
+    "detail": {
+     "leave_s": 4.1,
+     "the_same_load_in_the_10s_before": {
+      "others": {
+       "queries": 7,
+       "failed": 0,
+       "slowest_s": 3.4,
+       "errors": []
+      },
+      "its_own": {
+       "queries": 11,
+       "failed": 0,
+       "slowest_s": 3.56,
+       "errors": []
+      }
+     },
+     "exit": 0,
+     "said": "Waiting until the machine has finished its work.\nThis machine is no longer part of the database. Its configuration and the tokens of the database are still in /data/nabedra-database.json and /data/nabedra-database.auth.json; delete them if you do not need them.",
+     "work_when_it_was_told": {
+      "own_queries_running": 3,
+      "accepted_requests": 40,
+      "not_finished": 0,
+      "processors_used": 0.25,
+      "data_files_read_in_the_5s_before": 83
+     },
+     "queries_on_the_others": {
+      "queries": 16,
+      "failed": 0,
+      "slowest_s": 5.54,
+      "errors": []
+     },
+     "own_queries_running_when_told": {
+      "count": 3,
+      "failed": 0,
+      "errors": [],
+      "slowest_s": 6.57
+     },
+     "own_queries_sent_to_it_afterwards": {
+      "count": 124,
+      "failed": 124,
+      "errors": [
+       "TransportError: Response lost during HTTP I/O"
+      ]
+     },
+     "accepted_requests_ended": {
+      "count": 40,
+      "succeeded_with_the_right_answer": 40,
+      "otherwise": []
+     },
+     "not_accepted": [],
+     "listed_afterwards": false,
+     "processes_left": []
+    }
+   },
+   {
+    "name": "a joined machine: no query failed on the other machines",
+    "ok": true,
+    "detail": {
+     "queries": 16,
+     "failed": 0,
+     "slowest_s": 5.54,
+     "errors": []
+    }
+   },
+   {
+    "name": "a joined machine: no query that it was answering failed",
+    "ok": true,
+    "detail": {
+     "count": 3,
+     "failed": 0,
+     "errors": [],
+     "slowest_s": 6.57
+    }
+   },
+   {
+    "name": "a joined machine: what it had accepted was finished",
+    "ok": true,
+    "detail": {
+     "count": 40,
+     "succeeded_with_the_right_answer": 40,
+     "otherwise": []
+    }
+   },
+   {
+    "name": "a joined machine: queries sent to it after the command (observation)",
+    "ok": null,
+    "detail": {
+     "count": 124,
+     "failed": 124,
+     "errors": [
+      "TransportError: Response lost during HTTP I/O"
+     ]
+    }
+   },
+   {
+    "name": "the first machine: it had work when it was told to leave",
+    "ok": true,
+    "detail": {
+     "own_queries_running": 3,
+     "accepted_requests": 40,
+     "not_finished": 0,
+     "processors_used": 0.32,
+     "data_files_read_in_the_5s_before": 111
+    }
+   },
+   {
+    "name": "the first machine: it left by the command",
+    "ok": true,
+    "detail": {
+     "leave_s": 4.07,
+     "the_same_load_in_the_10s_before": {
+      "others": {
+       "queries": 6,
+       "failed": 0,
+       "slowest_s": 3.37,
+       "errors": []
+      },
+      "its_own": {
+       "queries": 11,
+       "failed": 0,
+       "slowest_s": 4.47,
+       "errors": []
+      }
+     },
+     "exit": 0,
+     "said": "Waiting until the machine has finished its work.\nThis machine is no longer part of the database. Its configuration and the tokens of the database are still in /data/nabedra-database.json and /data/nabedra-database.auth.json; delete them if you do not need them.",
+     "work_when_it_was_told": {
+      "own_queries_running": 3,
+      "accepted_requests": 40,
+      "not_finished": 0,
+      "processors_used": 0.32,
+      "data_files_read_in_the_5s_before": 111
+     },
+     "queries_on_the_others": {
+      "queries": 17,
+      "failed": 0,
+      "slowest_s": 4.16,
+      "errors": []
+     },
+     "own_queries_running_when_told": {
+      "count": 3,
+      "failed": 0,
+      "errors": [],
+      "slowest_s": 5.77
+     },
+     "own_queries_sent_to_it_afterwards": {
+      "count": 125,
+      "failed": 125,
+      "errors": [
+       "TransportError: Response lost during HTTP I/O"
+      ]
+     },
+     "accepted_requests_ended": {
+      "count": 40,
+      "succeeded_with_the_right_answer": 40,
+      "otherwise": []
+     },
+     "not_accepted": [],
+     "listed_afterwards": false,
+     "processes_left": []
+    }
+   },
+   {
+    "name": "the first machine: no query failed on the other machines",
+    "ok": true,
+    "detail": {
+     "queries": 17,
+     "failed": 0,
+     "slowest_s": 4.16,
+     "errors": []
+    }
+   },
+   {
+    "name": "the first machine: no query that it was answering failed",
+    "ok": true,
+    "detail": {
+     "count": 3,
+     "failed": 0,
+     "errors": [],
+     "slowest_s": 5.77
+    }
+   },
+   {
+    "name": "the first machine: what it had accepted was finished",
+    "ok": true,
+    "detail": {
+     "count": 40,
+     "succeeded_with_the_right_answer": 40,
+     "otherwise": []
+    }
+   },
+   {
+    "name": "the first machine: queries sent to it after the command (observation)",
+    "ok": null,
+    "detail": {
+     "count": 125,
+     "failed": 125,
+     "errors": [
+      "TransportError: Response lost during HTTP I/O"
+     ]
+    }
+   }
+  ],
+  "5": [
+   {
+    "name": "Ctrl-C, then serve",
+    "ok": true,
+    "detail": {
+     "how": "ctrl-c",
+     "listening_s": 0.2,
+     "a_query_is_answered_after_s": 1.1,
+     "errors_until_then": [],
+     "first_data_read_after_serve_s": 1.42,
+     "reads_by_machine": {
+      "m1": 12,
+      "m2": 11,
+      "m3": 4,
+      "m4": 8,
+      "m5": 10
+     },
+     "said": "{\"bound_url\":\"http://127.0.0.1:8000\",\"event\":\"nabedra.serve.launched\"}\n"
+    }
+   },
+   {
+    "name": "kill -9, then serve",
+    "ok": true,
+    "detail": {
+     "how": "kill -9",
+     "listening_s": 0.2,
+     "a_query_is_answered_after_s": 1.1,
+     "errors_until_then": [],
+     "first_data_read_after_serve_s": 1.58,
+     "reads_by_machine": {
+      "m1": 12,
+      "m2": 9,
+      "m3": 4,
+      "m4": 9,
+      "m5": 11
+     },
+     "said": "{\"bound_url\":\"http://127.0.0.1:8000\",\"event\":\"nabedra.serve.launched\"}\n"
+    }
+   },
+   {
+    "name": "the machine reboots, then serve",
+    "ok": true,
+    "detail": {
+     "how": "the machine reboots",
+     "listening_s": 0.2,
+     "a_query_is_answered_after_s": 1.09,
+     "errors_until_then": [],
+     "first_data_read_after_serve_s": 2.28,
+     "reads_by_machine": {
+      "m1": 13,
+      "m2": 9,
+      "m3": 4,
+      "m4": 8,
+      "m5": 11
+     },
+     "said": "{\"bound_url\":\"http://127.0.0.1:8000\",\"event\":\"nabedra.serve.launched\"}\n"
+    }
+   },
+   {
+    "name": "the first machine after kill -9",
+    "ok": true,
+    "detail": {
+     "how": "kill -9",
+     "listening_s": 0.2,
+     "a_query_is_answered_after_s": 14.76,
+     "errors_until_then": [],
+     "first_data_read_after_serve_s": 14.95,
+     "reads_by_machine": {
+      "m1": 2,
+      "m2": 12,
+      "m3": 5,
+      "m4": 11,
+      "m5": 15
+     },
+     "said": "{\"bound_url\":\"http://127.0.0.1:8000\",\"event\":\"nabedra.serve.launched\"}\n"
+    }
+   },
+   {
+    "name": "kill -9 and another address",
+    "ok": true,
+    "detail": {
+     "how": "kill -9 and a new IP address",
+     "listening_s": 0.2,
+     "a_query_is_answered_after_s": 1.1,
+     "errors_until_then": [],
+     "first_data_read_after_serve_s": 3.81,
+     "reads_by_machine": {
+      "m1": 9,
+      "m2": 13,
+      "m3": 4,
+      "m4": 11,
+      "m5": 8
+     },
+     "said": "{\"bound_url\":\"http://127.0.0.1:8000\",\"event\":\"nabedra.serve.launched\"}\n"
+    }
+   },
+   {
+    "name": "all five killed at once, then all served again",
+    "ok": true,
+    "detail": {
+     "all_five_listening_s": 10.81,
+     "errors_until_answered": [],
+     "a_query_is_answered_after_s": 12.25,
+     "queries_after": {
+      "queries": 25,
+      "failed": 0,
+      "slowest_s": 1.52,
+      "errors": []
+     },
+     "listed": {
+      "10.203.63.2:8000": "works",
+      "10.203.63.3:8000": "works",
+      "10.203.63.4:8000": "works",
+      "10.203.63.5:8000": "works",
+      "10.203.63.205:8000": "works"
+     },
+     "said": {
+      "m1": "{\"bound_url\":\"http://127.0.0.1:8000\",\"event\":\"nabedra.serve.launched\"}\n",
+      "m2": "nabedra: waiting for 229dc55c-004b-41ad-8622-0d82ef0427b8, 7c86a699-4f9d-4f3c-b5d6-92343d71357f, dcbeb3e0-7193-43c4-828f-6e765cf8d7fd. They had work of the database and do not answer, so nobody knows whether they still do it. Start them. If they are gone for good, take each out with: nabedra database leave --machine ID\n{\"bound_url\":\"http://127.0.0.1:8000\",\"event\":\"nabedra.serve.launched\"}\n",
+      "m3": "nabedra: waiting for 7c86a699-4f9d-4f3c-b5d6-92343d71357f. They had work of the database and do not answer, so nobody knows whether they still do it. Start them. If they are gone for good, take each out with: nabedra database leave --machine ID\n{\"bound_url\":\"http://127.0.0.1:8000\",\"event\":\"nabedra.serve.launched\"}\n",
+      "m4": "nabedra: waiting for 229dc55c-004b-41ad-8622-0d82ef0427b8, 7c86a699-4f9d-4f3c-b5d6-92343d71357f, dcbeb3e0-7193-43c4-828f-6e765cf8d7fd. They had work of the database and do not answer, so nobody knows whether they still do it. Start them. If they are gone for good, take each out with: nabedra database leave --machine ID\n{\"bound_url\":\"http://127.0.0.1:8000\",\"event\":\"nabedra.serve.launched\"}\n",
+      "m5": "nabedra: waiting for 229dc55c-004b-41ad-8622-0d82ef0427b8, 7c86a699-4f9d-4f3c-b5d6-92343d71357f. They had work of the database and do not answer, so nobody knows whether they still do it. Start them. If they are gone for good, take each out with: nabedra database leave --machine ID\n{\"bound_url\":\"http://127.0.0.1:8000\",\"event\":\"nabedra.serve.launched\"}\n"
+     }
+    }
+   }
+  ],
+  "6": [
+   {
+    "name": "no secret in any log or output of a command",
+    "ok": true,
+    "detail": {
+     "searched_bytes": 21298,
+     "outputs": 106,
+     "found": {}
+    }
+   },
+   {
+    "name": "no secret in any command line or environment of a process",
+    "ok": true,
+    "detail": {
+     "processes_seen": 447,
+     "programs": [
+      "",
+      "/sbin/docker-init",
+      "/usr/local/bin/nabedra-db",
+      "/usr/local/bin/python3.11",
+      "bash",
+      "cat",
+      "python3",
+      "runc",
+      "sh",
+      "sleep"
+     ],
+     "found": {}
+    }
+   },
+   {
+    "name": "the search of processes finds a planted value",
+    "ok": true,
+    "detail": [
+     "command line",
+     "environment"
+    ]
+   },
+   {
+    "name": "no secret in the packets between machines",
+    "ok": true,
+    "detail": {
+     "found": [
+      "planted canary"
+     ],
+     "bytes": 2268285853,
+     "packets": 1614972,
+     "tcp_payload_bytes": 2129705272,
+     "udp_datagrams": 68057,
+     "udp_payload_bytes": 7430762,
+     "tcp_directions_with_data": 170316,
+     "tcp_directions_tls": 170305,
+     "udp_first_bytes": {
+      "6e": 415,
+      "ed": 315,
+      "9c": 311,
+      "4f": 308,
+      "e2": 305,
+      "55": 299,
+      "8c": 298,
+      "f8": 298
+     },
+     "tcp_not_tls_other_than_the_canary": []
+    }
+   },
+   {
+    "name": "every TCP connection between machines is TLS",
+    "ok": true,
+    "detail": {
+     "directions_with_data": 170316,
+     "tls": 170305,
+     "not_tls": []
+    }
+   },
+   {
+    "name": "the capture saw both TCP and UDP and the search finds a planted value",
+    "ok": true,
+    "detail": {
+     "udp_datagrams": 68057,
+     "tcp_payload_bytes": 2129705272,
+     "bytes": 2268285853,
+     "udp_first_bytes": {
+      "6e": 415,
+      "ed": 315,
+      "9c": 311,
+      "4f": 308,
+      "e2": 305,
+      "55": 299,
+      "8c": 298,
+      "f8": 298
+     }
+    }
+   }
+  ],
+  "7": [
+   {
+    "name": "a machine that left by command runs serve again",
+    "ok": true,
+    "detail": {
+     "seconds": 0.2,
+     "stopped": true,
+     "said": "nabedra: The database already has machines and this one has no key at /data/nabedra-database.key. Restore the key, or move the configuration away and use the lines that nabedra database invite prints on a machine of the database.\nserve ended with 1",
+     "answers_queries": false,
+     "listed_before_and_after": [
+      4,
+      4
+     ]
+    }
+   },
+   {
+    "name": "the first machine, after it left, runs serve again",
+    "ok": true,
+    "detail": {
+     "seconds": 0.2,
+     "stopped": true,
+     "said": "nabedra: The database already has machines and this one has no key at /data/nabedra-database.key. Restore the key, or move the configuration away and use the lines that nabedra database invite prints on a machine of the database.\nserve ended with 1",
+     "answers_queries": false,
+     "listed_before_and_after": [
+      4,
+      4
+     ]
+    }
+   },
+   {
+    "name": "a machine that left, with its old key restored",
+    "ok": true,
+    "detail": {
+     "seconds": 0.2,
+     "stopped": true,
+     "said": "nabedra: This machine was taken out of the database, so the others refuse it. To add it again, move its three files away and use the lines that nabedra database invite prints on a machine of the database.\nserve ended with 1",
+     "answers_queries": false,
+     "listed_before_and_after": [
+      4,
+      4
+     ]
+    }
+   },
+   {
+    "name": "a machine that is down is taken out from another one",
+    "ok": null,
+    "detail": {
+     "seconds": 0.1,
+     "exit": 0,
+     "said": "Waiting until the machine has finished its work.\neacb3fc5-00e2-48ef-b9aa-a11e7f90ead1 at 10.203.63.5:8000 is no longer part of the database."
+    }
+   },
+   {
+    "name": "taken out while it was down, it runs serve again",
+    "ok": true,
+    "detail": {
+     "seconds": 0.2,
+     "stopped": true,
+     "said": "nabedra: This machine was taken out of the database, so the others refuse it. To add it again, move its three files away and use the lines that nabedra database invite prints on a machine of the database.\nserve ended with 1",
+     "answers_queries": false,
+     "listed_before_and_after": [
+      3,
+      3
+     ]
+    }
+   },
+   {
+    "name": "taken out while frozen, it wakes up",
+    "ok": true,
+    "detail": {
+     "taken_out_s": 3.1,
+     "said_on_the_other": "Waiting until the machine has finished its work.\n466f70d3-6132-4a8f-bca0-1bf0920c7dbb at 10.203.63.6:8000 is no longer part of the database.",
+     "stopped_after_waking_s": 53.4,
+     "said": "nabedra: This machine was taken out of the database, so the others refuse it. To add it again, move its three files away and use the lines that nabedra database invite prints on a machine of the database.\n",
+     "still_listed": false
+    }
+   },
+   {
+    "name": "then it runs serve again",
+    "ok": true,
+    "detail": {
+     "seconds": 0.2,
+     "stopped": true,
+     "said": "nabedra: This machine was taken out of the database, so the others refuse it. To add it again, move its three files away and use the lines that nabedra database invite prints on a machine of the database.\nserve ended with 1",
+     "answers_queries": false,
+     "listed_before_and_after": [
+      2,
+      2
+     ]
+    }
+   },
+   {
+    "name": "the used token of a removed machine lets nobody in",
+    "ok": true,
+    "detail": "nabedra: This token was already used, and it works for one machine only. Make a new one with nabedra database invite on a machine of the database."
+   },
+   {
+    "name": "with every other machine stopped, a removed one is still refused",
+    "ok": true,
+    "detail": "nabedra: This machine was taken out of the database, so the others refuse it. To add it again, move its three files away and use the lines that nabedra database invite prints on a machine of the database.\nserve ended with 1"
+   }
+  ],
+  "control": [
+   {
+    "name": "the same impostor is refused by the build that checks",
+    "ok": true,
+    "detail": {
+     "seconds": 0.13,
+     "exit": 1,
+     "said": "nabedra: The machine at 10.203.63.53:8000 is not the one that made the token, so it got nothing from this one. The token was made by the machine at 10.203.63.53:8000.",
+     "machines_of_the_impostor": 1
+    }
+   },
+   {
+    "name": "the build that does not check accepts it, so it fails (2)",
+    "ok": true,
+    "detail": {
+     "seconds": 1.13,
+     "exit": 0,
+     "said": "This machine is now part of the database in s3://t40bucket/impostor. Start it with: nabedra database serve",
+     "machines_of_the_impostor": 2
+    }
+   }
+  ]
+ },
+ "run": [
+  {
+   "versions": {
+    "real": "nabedra-db 0.5.1 olap",
+    "other": "nabedra-db 0.5.2 olap",
+    "unchecking": "nabedra-db 0.5.1 olap"
+   },
+   "sha256": {
+    "real": "0de145e2a10f029ae12224f7a4c466f46736399334157c30ec123f234e21d6a1",
+    "other": "797002c598edb91b4b8d5a7c960d308896dd6a4609a0559a6e851ade4879c291",
+    "unchecking": "2fd4e5b5e65b48d45bb19e263af819d141201eaa8f84f44b9abce17c7808bbfe"
+   },
+   "docker": "28.0.4",
+   "processors": 4
+  }
+ ]
+}

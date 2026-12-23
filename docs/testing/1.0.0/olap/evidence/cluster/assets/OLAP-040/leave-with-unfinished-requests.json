@@ -1,0 +1,236 @@
+{
+ "run": [
+  {
+   "versions": {
+    "real": "nabedra-db 0.5.1 olap",
+    "other": "nabedra-db 0.5.1 olap",
+    "unchecking": "nabedra-db 0.5.1 olap"
+   },
+   "sha256": {
+    "real": "0de145e2a10f029ae12224f7a4c466f46736399334157c30ec123f234e21d6a1",
+    "other": "0de145e2a10f029ae12224f7a4c466f46736399334157c30ec123f234e21d6a1",
+    "unchecking": "0de145e2a10f029ae12224f7a4c466f46736399334157c30ec123f234e21d6a1"
+   },
+   "docker": "29.1.3",
+   "processors": 16
+  }
+ ],
+ "sentence_4": [
+  {
+   "name": "a joined machine: it had work when it was told to leave",
+   "ok": true,
+   "detail": {
+    "own_queries_running": 4,
+    "accepted_requests": 40,
+    "not_finished": 11,
+    "processors_used": 0.51,
+    "data_files_read_in_the_5s_before": 86
+   }
+  },
+  {
+   "name": "a joined machine: it left by the command",
+   "ok": true,
+   "detail": {
+    "leave_s": 5.12,
+    "the_same_load_in_the_10s_before": {
+     "others": {
+      "queries": 5,
+      "failed": 0,
+      "slowest_s": 4.64,
+      "errors": []
+     },
+     "its_own": {
+      "queries": 9,
+      "failed": 0,
+      "slowest_s": 4.99,
+      "errors": []
+     }
+    },
+    "exit": 0,
+    "said": "Waiting until the machine has finished its work.\nThis machine is no longer part of the database. Its configuration and the tokens of the database are still in /data/nabedra-database.json and /data/nabedra-database.auth.json; delete them if you do not need them.",
+    "work_when_it_was_told": {
+     "own_queries_running": 4,
+     "accepted_requests": 40,
+     "not_finished": 11,
+     "processors_used": 0.51,
+     "data_files_read_in_the_5s_before": 86
+    },
+    "queries_on_the_others": {
+     "queries": 18,
+     "failed": 0,
+     "slowest_s": 12.09,
+     "errors": []
+    },
+    "own_queries_running_when_told": {
+     "count": 4,
+     "failed": 0,
+     "errors": [],
+     "slowest_s": 7.77
+    },
+    "own_queries_sent_to_it_afterwards": {
+     "count": 166,
+     "failed": 166,
+     "errors": [
+      "TransportError: Response lost during HTTP I/O"
+     ]
+    },
+    "accepted_requests_ended": {
+     "count": 40,
+     "succeeded_with_the_right_answer": 40,
+     "otherwise": []
+    },
+    "not_accepted": [],
+    "listed_afterwards": false,
+    "processes_left": []
+   }
+  },
+  {
+   "name": "a joined machine: no query failed on the other machines",
+   "ok": true,
+   "detail": {
+    "queries": 18,
+    "failed": 0,
+    "slowest_s": 12.09,
+    "errors": []
+   }
+  },
+  {
+   "name": "a joined machine: no query that it was answering failed",
+   "ok": true,
+   "detail": {
+    "count": 4,
+    "failed": 0,
+    "errors": [],
+    "slowest_s": 7.77
+   }
+  },
+  {
+   "name": "a joined machine: what it had accepted was finished",
+   "ok": true,
+   "detail": {
+    "count": 40,
+    "succeeded_with_the_right_answer": 40,
+    "otherwise": []
+   }
+  },
+  {
+   "name": "a joined machine: queries sent to it after the command (observation)",
+   "ok": null,
+   "detail": {
+    "count": 166,
+    "failed": 166,
+    "errors": [
+     "TransportError: Response lost during HTTP I/O"
+    ]
+   }
+  },
+  {
+   "name": "the first machine: it had work when it was told to leave",
+   "ok": true,
+   "detail": {
+    "own_queries_running": 4,
+    "accepted_requests": 40,
+    "not_finished": 28,
+    "processors_used": 0.55,
+    "data_files_read_in_the_5s_before": 102
+   }
+  },
+  {
+   "name": "the first machine: it left by the command",
+   "ok": true,
+   "detail": {
+    "leave_s": 5.7,
+    "the_same_load_in_the_10s_before": {
+     "others": {
+      "queries": 4,
+      "failed": 0,
+      "slowest_s": 18.59,
+      "errors": []
+     },
+     "its_own": {
+      "queries": 8,
+      "failed": 0,
+      "slowest_s": 24.04,
+      "errors": []
+     }
+    },
+    "exit": 0,
+    "said": "Waiting until the machine has finished its work.\nThis machine is no longer part of the database. Its configuration and the tokens of the database are still in /data/nabedra-database.json and /data/nabedra-database.auth.json; delete them if you do not need them.",
+    "work_when_it_was_told": {
+     "own_queries_running": 4,
+     "accepted_requests": 40,
+     "not_finished": 28,
+     "processors_used": 0.55,
+     "data_files_read_in_the_5s_before": 102
+    },
+    "queries_on_the_others": {
+     "queries": 20,
+     "failed": 0,
+     "slowest_s": 8.79,
+     "errors": []
+    },
+    "own_queries_running_when_told": {
+     "count": 4,
+     "failed": 0,
+     "errors": [],
+     "slowest_s": 6.28
+    },
+    "own_queries_sent_to_it_afterwards": {
+     "count": 165,
+     "failed": 165,
+     "errors": [
+      "TransportError: Response lost during HTTP I/O"
+     ]
+    },
+    "accepted_requests_ended": {
+     "count": 40,
+     "succeeded_with_the_right_answer": 40,
+     "otherwise": []
+    },
+    "not_accepted": [],
+    "listed_afterwards": false,
+    "processes_left": []
+   }
+  },
+  {
+   "name": "the first machine: no query failed on the other machines",
+   "ok": true,
+   "detail": {
+    "queries": 20,
+    "failed": 0,
+    "slowest_s": 8.79,
+    "errors": []
+   }
+  },
+  {
+   "name": "the first machine: no query that it was answering failed",
+   "ok": true,
+   "detail": {
+    "count": 4,
+    "failed": 0,
+    "errors": [],
+    "slowest_s": 6.28
+   }
+  },
+  {
+   "name": "the first machine: what it had accepted was finished",
+   "ok": true,
+   "detail": {
+    "count": 40,
+    "succeeded_with_the_right_answer": 40,
+    "otherwise": []
+   }
+  },
+  {
+   "name": "the first machine: queries sent to it after the command (observation)",
+   "ok": null,
+   "detail": {
+    "count": 165,
+    "failed": 165,
+    "errors": [
+     "TransportError: Response lost during HTTP I/O"
+    ]
+   }
+  }
+ ]
+}

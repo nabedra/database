@@ -45,6 +45,6 @@ The engine for large questions over tables in a bucket. The references are PySpa
 | OLAP-037 | Three workers are at least twice as quick as one | use-case | PENDING | Not checked on this version. Covers part of OLAP-G10. |
 | OLAP-038 | Loading is as quick as in PySpark | use-case | PENDING | PySpark was quicker at the first load in the comparison on 0.5. |
 | OLAP-039 | A question costs few requests to the bucket | invariant | PENDING | No check has run. Sentence 5 can't hold today: each worker writes a heartbeat to the bucket every 5 s, and the leader renews its lease as often. |
-| OLAP-040 | I add a machine with one command | use-case | PENDING | Not built. A worker needs a file with up to 17 fields. |
+| OLAP-040 | I add a machine with one command | use-case | FAIL | Joining, refusals, leaving, restarts, secrets and removed machines held. When 20 machines of 16 processors and 4 GiB joined 5, 1,020 of 1,032 queries failed (`control_memory_reserve_bytes`). Next: that step again after a fix. [Evidence](evidence/cluster/OLAP-040.md). |
 | OLAP-041 | Being wrong about who is alive never changes an answer | invariant | PENDING | Not built. Liveness comes from heartbeats in the bucket. |
 | OLAP-042 | Accepted work survives the loss of any two machines | liveness | PENDING | Not built. Accepted work is copied to every ready worker, so accepting takes longer with each machine. |
