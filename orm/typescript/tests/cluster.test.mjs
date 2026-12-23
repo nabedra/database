@@ -31,7 +31,7 @@ function state(revision, count) {
     nodes: Array.from({ length: count }, () => ({
       node_id: randomUUID(), incarnation: randomUUID(), resource_id: null, ownership: "external", state: "ready",
       operation_slots: 4, partition_slots: 8, running_operations: 0, running_partitions: 0,
-      queued_operations: 0, queued_partitions: 0, heartbeat_age_seconds: 1,
+      queued_operations: 0, queued_partitions: 0, answers: true,
       resources: { max_threads: 8, memory_limit_bytes: 10_000, task_memory_limit_bytes: 5_000, control_memory_reserve_bytes: 2_000 },
       available_threads: 8, available_memory_bytes: 8_000,
     })),

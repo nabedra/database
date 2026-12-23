@@ -98,7 +98,7 @@ def port():
 
 
 class ShardProbeDoor(FrontDoor):
-    # A worker's scan window, heartbeat and receipt polls share this TCP listener.
+    # A worker's scan window and receipt polls share this TCP listener.
     request_queue_size = 128
 
 

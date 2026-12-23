@@ -219,8 +219,8 @@ def run(binary):
             assert code == 'incompatible_cluster', code
             status, count = cluster.operation('query.count', query)
             assert status == 200 and count['data'] == '1', count
-            assert {k: v for k, v in objects(cluster, 'scheduler/').items() if k in before and 'heartbeats' not in k and not k.endswith('control.json')} == \
-                {k: v for k, v in before.items() if 'heartbeats' not in k and not k.endswith('control.json')}
+            assert {k: v for k, v in objects(cluster, 'scheduler/').items() if k in before and not k.endswith('control.json')} == \
+                {k: v for k, v in before.items() if not k.endswith('control.json')}
             evidence.append('S02: the same cluster UUID with changed credentials is refused as incompatible_cluster')
             impostor.shutdown()
             print(json.dumps({'binary_sha256': evidence.binary_sha256, 'passed': evidence, 'provider_evidence': False}, indent=2))

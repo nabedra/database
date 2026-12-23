@@ -286,7 +286,7 @@ def validate(config):
     _validate_worker_limits(worker)
     _validate_worker_memory(worker)
     if 'lifecycle' in config:
-        fields(config['lifecycle'], (), 'heartbeat_ms expiry_ms readiness_ms drain_ms lease_ms renew_ms stabilization_ms cooldown_ms retry_initial_ms retry_max_ms max_attempts'.split())
+        fields(config['lifecycle'], (), 'readiness_ms drain_ms lease_ms renew_ms stabilization_ms cooldown_ms retry_initial_ms retry_max_ms max_attempts'.split())
         for number in config['lifecycle'].values():
             integer(number, 1, 2**63 - 1)
     return config

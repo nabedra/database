@@ -25,3 +25,23 @@ Changes that break what worked before:
   measures its processors and memory instead of reading them from the configuration. Make a new
   database and load the rows again.
 - Machines of one database need the same version.
+
+## A cluster without work leaves the bucket alone (OLAP)
+
+Machines no longer write a file every few seconds to say that they are alive, and no machine stays
+in charge when there is nothing to do. The machines ask each other who is alive, and the bucket
+decides only when something changes. A machine that was wrongly thought dead costs time, never an
+answer or a file.
+
+A query holds on to the files it reads for one minute and extends that while it runs, however long
+it takes. When it cannot extend, for example because its machine stood still, it fails with a clear
+error and can be sent again.
+
+Changes that break what worked before:
+
+- A cluster that an earlier version made is refused, because the bucket now keeps other facts about
+  its machines. Make a new database and load the rows again.
+- `heartbeat_ms` and `expiry_ms` are gone from `lifecycle` in the configuration, and a configuration
+  that has them is refused.
+- The status of a cluster says for each machine `answers`, true or false, in place of
+  `heartbeat_age_seconds`. `controller.active` is false while the cluster has nothing to do.

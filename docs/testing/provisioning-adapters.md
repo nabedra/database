@@ -9,7 +9,7 @@ flowchart TD
     R --> B[Fresh loopback authorization]
     B --> P[Configured provider callback]
     C --> S[Seal admission and copy to survivors]
-    S --> D[Signed drain barrier and fresh idle heartbeat]
+    S --> D[The worker signs that it takes no more work and has finished]
     D --> T[Commit stop claim and consume live proof]
     T --> B
     P --> I[Complete provider inventory]
@@ -48,7 +48,7 @@ serve(
 
 `nodes=3` maintains three provider workers. `nodes=(1, 4)` allows a desired count between those bounds. Sustained outstanding request age raises desired capacity by one; an empty queue must remain idle for the configured stabilization interval before it lowers desired capacity by one. Cooldown and provider failure backoff suppress repeated actions. Queue age is conservatively measured from the current queue holder's first observation, so recovery can delay a scale-up. Explicit fixed/manual operation has no callback bridge and rejects autoscaling without an adapter, preserving A01.
 
-Scale-down that leaves workers running retains the scheduler and at least one ready holder. It seals admission during membership removal and re-establishes request copies on survivors before releasing the seal. It then waits for a signed worker drain barrier and a fresh authenticated heartbeat with no active or queued dependent work. Its stop invocation consumes that exact proof again at bridge authorization. Neither an HTTP delete acknowledgement nor an absent inventory record alone proves termination. A provider outage changes retry metadata and preserves accepted work. Autoscaling retains its final scheduler worker. An explicit `Cluster.scale(0)` waits for outstanding requests and coordination tasks to settle, seals admission, fences the final scheduler, and drains it before termination. Fresh provider evidence that every member stopped permits a new empty request run; a later `scale(1)` retains committed rows. A heartbeat timeout never authorizes that transition.
+Scale-down that leaves workers running retains the scheduler and at least one ready holder. It seals admission during membership removal and re-establishes request copies on survivors before releasing the seal. It then waits until the worker signs that it takes no more work, for good, and that it has none left. That answer cannot become wrong later, so it needs no freshness. Its stop invocation consumes that exact proof again at bridge authorization. Neither an HTTP delete acknowledgement nor an absent inventory record alone proves termination. A provider outage changes retry metadata and preserves accepted work. Autoscaling retains its final scheduler worker. An explicit `Cluster.scale(0)` waits for outstanding requests and coordination tasks to settle, seals admission, fences the final scheduler, and drains it before termination. Fresh provider evidence that every member stopped permits a new empty request run; a later `scale(1)` retains committed rows. A worker that does not answer never authorizes that transition.
 
 The Kubernetes adapter uses a deterministic Pod and Secret name for each launch UUID. It validates namespace, cluster, node and launch labels before removing anything. Deletion carries the recorded Pod UID as a precondition, so a replacement Pod cannot be removed under the previous resource identity. The adapter retains bootstrap Secrets and terminated UID evidence across API restarts; operators must manage their retention after removing corresponding control history. It does not automatically delete those Secrets. Kubernetes documents the [UID deletion precondition](https://kubernetes.io/docs/reference/kubernetes-api/definitions/preconditions-v1-meta/) and [Secret volume semantics](https://kubernetes.io/docs/concepts/configuration/secret/).
 
@@ -64,7 +64,7 @@ cluster.scale(3, wait=True)
 cluster.autoscale(min_nodes=1, max_nodes=4)
 ```
 
-The admin endpoint stores exact request identities and policy decisions through the existing conditional control history. Replaying the same identity and bytes returns its original policy acceptance; another body conflicts. Status reports fresh authenticated heartbeat age, validated resource ceilings and available capacity. Standalone local workers reject provisioning explicitly without accepting queued work.
+The admin endpoint stores exact request identities and policy decisions through the existing conditional control history. Replaying the same identity and bytes returns its original policy acceptance; another body conflicts. Status asks every worker, and reports whether it answered, its validated resource ceilings and its available capacity. Standalone local workers reject provisioning explicitly without accepting queued work.
 
 Run local protocol and lifecycle evidence with:
 

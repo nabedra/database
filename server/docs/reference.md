@@ -39,8 +39,9 @@ that run `nabedra database serve` ask each other whether that is so, and then
 begin the new run themselves. An old
 mutation receipt can reconcile a durable success or failure, or report
 abandonment after fencing and proving there was no publication. Storage
-failure can prevent that check temporarily. Heartbeat expiry
-can fence a failed incarnation but never authorizes an automatic cold start.
+failure can prevent that check temporarily. A worker that does not answer is
+fenced and enrolls again when it comes back, but that never authorizes an
+automatic cold start.
 A configured provider can establish a new empty run only after fresh inventory
 proves that every retained member stopped, as described in
 [provider configuration](../../docs/testing/provisioning-adapters.md).

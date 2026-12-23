@@ -33,7 +33,8 @@ export interface ClusterNode {
   running_partitions: number
   queued_operations: number
   queued_partitions: number
-  heartbeat_age_seconds: ControlInteger | null
+  /** Whether the worker answered this question itself. */
+  answers: boolean
   resources?: WorkerResources | null
   available_threads?: number | null
   available_memory_bytes?: ControlInteger | null
@@ -83,7 +84,7 @@ const statusKeys = [
 ]
 const nodeKeys = [
   "node_id", "incarnation", "resource_id", "ownership", "state", "operation_slots", "partition_slots",
-  "running_operations", "running_partitions", "queued_operations", "queued_partitions", "heartbeat_age_seconds",
+  "running_operations", "running_partitions", "queued_operations", "queued_partitions", "answers",
 ]
 const nodeOptionalKeys = ["resources", "available_threads", "available_memory_bytes"]
 const intentKeys = ["request_id", "node_id", "resource_id", "action", "state", "attempts", "error_code"]
@@ -194,11 +195,7 @@ function node(value: unknown): ClusterNode {
       data.available_memory_bytes = integer(memory, "Available worker memory", 0, working)
     }
   }
-  const age = data.heartbeat_age_seconds
-  if (age !== null && (typeof age === "bigint" ? age < 0n : typeof age !== "number" || !Number.isFinite(age) || age < 0)) {
-    throw new ValidationError("Heartbeat age must be finite nonnegative seconds or null")
-  }
-  if (typeof age === "bigint" && age <= Number.MAX_SAFE_INTEGER) data.heartbeat_age_seconds = Number(age)
+  boolean(data.answers, "Whether the worker answers")
   return data as unknown as ClusterNode
 }
 

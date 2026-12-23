@@ -70,8 +70,8 @@ def summarize(pool_path, http_path, output):
                 assert all(request['oracle_result_sha256'] == request['terminal_result_sha256'] for request in accepted)
                 assert all(request['queue_wait_lower_seconds'] <= request['queue_wait_upper_seconds'] for request in accepted)
                 metrics = run['metrics']
-                assert len(metrics['heartbeat_metrics']) == len(metrics['peak_sampled_rss_bytes']) == 3
-                assert all(sample['samples'] > 0 and sample['peak_charged_bytes'] > 0 for sample in metrics['heartbeat_metrics'].values())
+                assert len(metrics['occupancy_metrics']) == len(metrics['peak_sampled_rss_bytes']) == 3
+                assert all(sample['samples'] > 0 and sample['peak_charged_bytes'] > 0 for sample in metrics['occupancy_metrics'].values())
                 assert metrics['worker_transport_request_bytes'] > 0 and metrics['storage_transport_response_bytes'] > 0
                 assert metrics['partition_count'] > 0
                 assert metrics['replica_payloads']['per_worker']
@@ -90,11 +90,11 @@ def summarize(pool_path, http_path, output):
         pool_measurements=pool_summary, http_measurements=http_summary,
         scopes=dict(pool='exact logical scheduler release events, actual WorkerPool occupied time, logical charged peaks and scheduler queue wait',
                     http='real API/worker/object-store TCP, serial result oracles, accepted-ID conservation, client latency and receipt queue-wait bounds',
-                    sampled='persisted heartbeat CPU/byte reservations and OS RSS/CPU, with configured 250ms sample/publication intervals',
+                    sampled='CPU/byte reservations from the cluster status and OS RSS/CPU, sampled every 250ms',
                     queue_payloads='actual successful signed Record wire request/pin/result bytes; excludes allocator metadata and unobserved local transitions'),
         limitations=['unoptimized dev profile, not release throughput',
                      'local conditional SQLite storage, not AWS S3 or a cloud provider benchmark',
-                     'heartbeat samples do not prove continuous HTTP compute occupancy',
+                     'status samples do not prove continuous HTTP compute occupancy',
                      'HTTP server queue wait is bounded by receipt observations; exact scheduler wait is measured in the pool benchmark'])
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(summary, indent=2) + '\n')

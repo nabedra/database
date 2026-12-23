@@ -19,7 +19,6 @@ import resource
 import select
 import socket
 import socketserver
-import sqlite3
 import struct
 import subprocess
 import sys
@@ -291,7 +290,7 @@ class LoadCluster(Cluster):
             self.backend['options']['base_url'] = self.store_door.url
             config = json.loads((self.root / 'api.json').read_text())
             config['storage'] = self.backend
-            config['lifecycle'] = dict(heartbeat_ms=250, expiry_ms=5000, readiness_ms=15000, drain_ms=15000,
+            config['lifecycle'] = dict(readiness_ms=15000, drain_ms=15000,
                 lease_ms=10000, renew_ms=2000, stabilization_ms=1500, cooldown_ms=500,
                 retry_initial_ms=100, retry_max_ms=1000, max_attempts=8)
             write(self.root / 'api.json', config)
@@ -310,11 +309,11 @@ class LoadCluster(Cluster):
 
 
 class Observer:
-    """Independent control thread samples process RSS/CPU via the OS ps tool."""
+    """Independent control thread samples process RSS/CPU via the OS ps tool, and asks the
+    cluster's status what every worker has reserved."""
     def __init__(self, cluster):
         self.cluster, self.samples, self.errors = cluster, [], []
-        self.heartbeats = []
-        self.sequences = {}
+        self.occupancy = []
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self.run, name='load-os-observer')
         self.thread.start()
@@ -334,24 +333,22 @@ class Observer:
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 self.errors.append(type(error).__name__)
             try:
-                with sqlite3.connect(self.cluster.database, timeout=1) as database:
-                    persisted = database.execute("SELECT body FROM objects WHERE key LIKE 'scheduler/cluster/heartbeats/%'").fetchall()
-                for (body,) in persisted:
-                    heartbeat = json.loads(body)
-                    node = heartbeat['node_id']
-                    if node not in self.cluster.workers or self.sequences.get(heartbeat['incarnation'], 0) >= heartbeat['sequence']:
+                status, reply = request(self.cluster.api_door.url, 'POST', '/v1/cluster/operations', self.cluster.auth['admin_token'],
+                                        dict(request_id=str(uuid.uuid4()), operation='cluster.status', payload={}), timeout=5)
+                assert status == 200, status
+                for node in reply['data']['nodes']:
+                    if node['node_id'] not in self.cluster.workers or not node['answers']:
                         continue
-                    resources = heartbeat['resources']
-                    used_threads = resources['max_threads'] - heartbeat['available_threads']
-                    charged = resources['memory_limit_bytes'] - resources['control_memory_reserve_bytes'] - heartbeat['available_memory_bytes']
-                    assert 0 <= used_threads <= resources['max_threads'] and charged >= 0, heartbeat
-                    self.heartbeats.append(dict(time=time.monotonic(), node=node, incarnation=heartbeat['incarnation'],
-                        sequence=heartbeat['sequence'], used_threads=used_threads, max_threads=resources['max_threads'],
-                        charged_bytes=charged, running_partitions=heartbeat['running_partitions'],
-                        queued_partitions=heartbeat['queued_partitions'], running_operations=heartbeat['running_operations']))
-                    self.sequences[heartbeat['incarnation']] = heartbeat['sequence']
-            except (sqlite3.Error, ValueError, KeyError, AssertionError) as error:
-                self.errors.append('heartbeat:' + type(error).__name__)
+                    resources = node['resources']
+                    used_threads = resources['max_threads'] - node['available_threads']
+                    charged = resources['memory_limit_bytes'] - resources['control_memory_reserve_bytes'] - node['available_memory_bytes']
+                    assert 0 <= used_threads <= resources['max_threads'] and charged >= 0, node
+                    self.occupancy.append(dict(time=time.monotonic(), node=node['node_id'], incarnation=node['incarnation'],
+                        used_threads=used_threads, max_threads=resources['max_threads'],
+                        charged_bytes=charged, running_partitions=node['running_partitions'],
+                        queued_partitions=node['queued_partitions'], running_operations=node['running_operations']))
+            except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, AssertionError) as error:
+                self.errors.append('status:' + type(error).__name__)
             self.stop.wait(.25)
 
     def close(self):
@@ -740,21 +737,20 @@ def metrics(cluster, observer, since=0):
     opens = collections.Counter((r['operation_id'], r['node'], r.get('permit_id')) for r in traces if r['path'].endswith('/dependencies/open'))
     closes = collections.Counter((r['operation_id'], r['node'], r.get('permit_id')) for r in traces if r['path'].endswith('/dependencies/close'))
     partition_attempts = collections.Counter((r['operation_id'], r['job_id']) for r in jobs if 'file' in r)
-    rss, cpu, heartbeat = {}, {}, collections.defaultdict(list)
+    rss, cpu, occupancy = {}, {}, collections.defaultdict(list)
     for sample in observer.samples:
         if sample['time'] < since:
             continue
         node = sample['node']
         rss[node] = max(rss.get(node, 0), sample['rss_bytes'])
         cpu.setdefault(node, []).append(sample['cpu_seconds'])
-    for sample in observer.heartbeats:
+    for sample in observer.occupancy:
         if sample['time'] >= since:
-            heartbeat[sample['node']].append(sample)
-    heartbeat_summary = {node: dict(samples=len(samples),
+            occupancy[sample['node']].append(sample)
+    occupancy_summary = {node: dict(samples=len(samples),
         peak_occupied_threads=max(sample['used_threads'] for sample in samples),
         mean_sampled_slot_occupancy=sum(sample['used_threads'] / sample['max_threads'] for sample in samples) / len(samples),
-        peak_charged_bytes=max(sample['charged_bytes'] for sample in samples),
-        sequences=[sample['sequence'] for sample in samples]) for node, samples in heartbeat.items()}
+        peak_charged_bytes=max(sample['charged_bytes'] for sample in samples)) for node, samples in occupancy.items()}
     partitions = {record['file']: record for record in jobs if 'file' in record}
     return dict(partition_count=len(partitions),
                 partition_encoded_bytes=distribution([record['encoded_bytes'] for record in partitions.values()]),
@@ -762,7 +758,7 @@ def metrics(cluster, observer, since=0):
                 partition_rows=distribution([record['rows'] for record in partitions.values()]),
                 peak_sampled_rss_bytes=rss, cpu_seconds={n: max(v) - min(v) for n, v in cpu.items()},
                 os_sample_count=sum(sample['time'] >= since for sample in observer.samples), os_observer_errors=observer.errors,
-                heartbeat_metrics=heartbeat_summary, heartbeat_scope='actual persisted worker CPU/byte reservation samples; 250ms configured publication and observer intervals',
+                occupancy_metrics=occupancy_summary, occupancy_scope='CPU/byte reservations that each worker reports in the cluster status, asked every 250ms',
                 worker_transport_request_bytes=sum(r['request_bytes'] for r in traces),
                 worker_transport_response_bytes=sum(r['response_bytes'] for r in traces),
                 storage_transport_request_bytes=sum(r['request_bytes'] for r in storage),
@@ -996,7 +992,7 @@ def run(args):
                         evidence.setdefault('traces', []).extend(cluster.traces())
                         evidence.setdefault('storage_traces', []).extend(cluster.storage_traces())
                         if observer:
-                            evidence.setdefault('heartbeat_samples', []).extend(observer.heartbeats)
+                            evidence.setdefault('occupancy_samples', []).extend(observer.occupancy)
                         cluster.close()
                         save()
         if args.suite in ('all', 'load', 'conservation'):
@@ -1015,7 +1011,7 @@ def run(args):
                     if observer:
                         observer.close()
                         evidence['measurements'].append(dict(case='conservation', metrics=metrics(cluster, observer)))
-                        evidence.setdefault('heartbeat_samples', []).extend(observer.heartbeats)
+                        evidence.setdefault('occupancy_samples', []).extend(observer.occupancy)
                     evidence.setdefault('traces', []).extend(cluster.traces())
                     evidence.setdefault('storage_traces', []).extend(cluster.storage_traces())
                     cluster.close()
@@ -1039,7 +1035,7 @@ def run(args):
         raise
     finally:
         save()
-    print(json.dumps({k: v for k, v in evidence.items() if k not in ('traces', 'storage_traces', 'heartbeat_samples', 'diagnostics_tail')}, indent=2))
+    print(json.dumps({k: v for k, v in evidence.items() if k not in ('traces', 'storage_traces', 'occupancy_samples', 'diagnostics_tail')}, indent=2))
 
 
 if __name__ == '__main__':
