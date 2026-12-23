@@ -113,9 +113,9 @@ pub(crate) fn decode(name: &str, raw: &RawValue) -> Result<Operation, ProtocolEr
                 part: None,
             };
             Ok(match name {
-                "query.collect" => Operation::CollectPlan(payload),
-                "query.count" => Operation::CountPlan(payload),
-                _ => Operation::ExplainPlan(payload),
+                "query.collect" => Operation::Collect(payload),
+                "query.count" => Operation::Count(payload),
+                _ => Operation::Explain(payload),
             })
         }
         _ => Err(takes()),

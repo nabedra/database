@@ -1,7 +1,7 @@
 """Questions. Each step returns a new query, and nothing runs until you ask for rows."""
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from typing import TYPE_CHECKING, Any, Generic, Literal, Self, TypeAlias, TypeVar, cast, overload
 
 from ._functions import FUNCTIONS, check, suggest
@@ -441,12 +441,21 @@ class Query(Generic[R]):
         return {"from": source, "steps": steps}, known
 
     def _ask(self, operation: str, decode: object, **more: object) -> object:
-        """Send the plan. A table that was created again since the last time gets one more try."""
+        """Send the plan. A table that another program made again or changed gets one more try."""
         tree, known = self._tree()
+        changed = False
+
+        def part(data: object) -> object:
+            # A table with a column more than when this program asked for it answers with that column too.
+            nonlocal changed
+            heads = data.get("columns") if type(data) is dict and operation == "query.collect" else None
+            changed = type(heads) is list and len(heads) != len(self._scope.slots)
+            return cast("Callable[[object], object]", decode)(data)
+
         try:
-            return self._db._send(operation, {"plan": {"version": 2, **tree}, **more}, decode)
-        except NotFoundError:
-            if not known:
+            return self._db._send(operation, {"plan": {"version": 2, **tree}, **more}, part)
+        except (NotFoundError, ProtocolError) as error:
+            if not known or isinstance(error, ProtocolError) and not changed:
                 raise
             self._db._forget()
         tree, _ = self._tree()

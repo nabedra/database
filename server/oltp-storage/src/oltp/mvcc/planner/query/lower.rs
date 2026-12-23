@@ -557,7 +557,7 @@ impl Lowering<'_> {
             Value::Timestamp(_) => (Scalar::Null, ColumnType::Timestamp),
             Value::Bytes(_) => (Scalar::Null, ColumnType::Bytes),
         };
-        if ty.legacy_name().is_none() && !ty.is_number() {
+        if !ty.is_plain() && !ty.is_number() {
             self.foreign.get_or_insert_with(|| ty.clone());
         }
         (Literal::Plain(scalar), ty)

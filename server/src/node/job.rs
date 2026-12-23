@@ -6,9 +6,9 @@ use crate::{
         MAX_DECODED_PARTITION_BYTES, MAX_PARTITION_BYTES, MAX_PARTITION_ROWS, MAX_PAYLOAD_BYTES,
     },
     protocol::{
-        self, BatchPayload, ColumnsPayload, ErrorCode, Key, KeyPayload, MAX_BATCH_ROWS,
-        MAX_BODY_BYTES, MAX_TABLE_ROWS, Operation, ProtocolError, Request, Row, RowPayload,
-        TableDescriptor, UpdatePayload,
+        self, ColumnsPayload, ErrorCode, Key, KeyPayload, MAX_BATCH_ROWS, MAX_BODY_BYTES,
+        MAX_TABLE_ROWS, Operation, ProtocolError, Request, Row, RowPayload, TableDescriptor,
+        UpdatePayload,
     },
     snapshot::MAX_ENCODED_SNAPSHOT_BYTES,
     storage::{IndexedShard, KeyRange, ObjectHash, ObjectKey, PartitionFile},
@@ -208,8 +208,7 @@ tagged!(FileInput {
 #[serde(tag = "kind", content = "payload", rename_all = "snake_case")]
 pub enum RowMutation {
     Insert(RowPayload),
-    InsertMany(BatchPayload),
-    InsertColumns(ColumnsMutation),
+    InsertMany(ColumnsMutation),
     Update(UpdatePayload),
     Upsert(RowPayload),
     Delete(KeyPayload),
@@ -227,8 +226,7 @@ impl RowMutation {
     fn validate(&self, table: &TableDescriptor) -> Result<Operation, ProtocolError> {
         let operation = match self {
             Self::Insert(p) => Operation::Insert(p.clone()),
-            Self::InsertMany(p) => Operation::InsertMany(p.clone()),
-            Self::InsertColumns(p) => Operation::InsertColumns(p.insert.clone()),
+            Self::InsertMany(p) => Operation::InsertMany(p.insert.clone()),
             Self::Update(p) => Operation::Update(p.clone()),
             Self::Upsert(p) => Operation::Upsert(p.clone()),
             Self::Delete(p) => Operation::Delete(p.clone()),
@@ -239,7 +237,7 @@ impl RowMutation {
 
     pub(crate) fn change(&self, table: &TableDescriptor) -> Result<Change, ProtocolError> {
         Ok(match self.validate(table)? {
-            Operation::InsertColumns(p) => {
+            Operation::InsertMany(p) => {
                 Change::Columns(crate::columns::read_rows_by_column(table, &p)?.batch)
             }
             operation => Change::Rows(operation),
@@ -251,8 +249,7 @@ impl RowMutation {
             Self::Insert(p) | Self::Upsert(p) => {
                 ChangeSize::of_rows(std::slice::from_ref(&p.row), None)
             }
-            Self::InsertMany(p) => ChangeSize::of_rows(&p.rows, None),
-            Self::InsertColumns(p) => {
+            Self::InsertMany(p) => {
                 ChangeSize::of_columns(table, p.rows as usize, p.payload_bytes as usize)
             }
             Self::Update(p) => ChangeSize::of_rows(std::slice::from_ref(&p.values), Some(&p.key)),
@@ -281,7 +278,6 @@ impl<'de> Deserialize<'de> for RowMutation {
         match t.kind.as_str() {
             "insert" => decode!(Insert),
             "insert_many" => decode!(InsertMany),
-            "insert_columns" => decode!(InsertColumns),
             "update" => decode!(Update),
             "upsert" => decode!(Upsert),
             "delete" => decode!(Delete),
@@ -689,7 +685,7 @@ impl JobEnvelope {
                     }
                 }
                 let op = mutation.validate(&self.table).map_err(|_| invalid())?;
-                if let RowMutation::InsertColumns(columns) = mutation {
+                if let RowMutation::InsertMany(columns) = mutation {
                     check(
                         columns.rows > 0
                             && columns.rows <= protocol::MAX_BATCH_ROWS as u64
@@ -818,9 +814,6 @@ impl ResultEnvelope {
             ) => {
                 match (mutation, effect) {
                     (RowMutation::InsertMany(p), Effect::Count { value }) => {
-                        check(*value == p.rows.len() as u64)?
-                    }
-                    (RowMutation::InsertColumns(p), Effect::Count { value }) => {
                         check(*value == p.rows)?
                     }
                     (RowMutation::Update(_) | RowMutation::Delete(_), Effect::Found { .. }) => {}
@@ -1197,7 +1190,7 @@ mod queue_binding_tests {
         let record = queue
             .acknowledge_version(id, proposed.version, member)
             .unwrap();
-        let table:TableDescriptor=serde_json::from_value(serde_json::json!({"id":Uuid::from_u128(4),"name":"items","schema":{"id":"int64"},"key":"id","format":"parquet"})).unwrap();
+        let table:TableDescriptor=serde_json::from_value(serde_json::json!({"id":Uuid::from_u128(4),"name":"items","columns":[["id", "int"]],"key":"id","format":"parquet"})).unwrap();
         let job = JobEnvelope {
             queue_binding: Some(QueueBinding {
                 storage_digest: None,

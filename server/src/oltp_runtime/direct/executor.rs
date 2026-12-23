@@ -327,7 +327,7 @@ impl DirectExecutor {
             Operation::Get(p) | Operation::Delete(p) => Some(p.table_id),
             Operation::Insert(p) | Operation::Upsert(p) => Some(p.table_id),
             Operation::Update(p) => Some(p.table_id),
-            Operation::InsertMany(p) if !p.rows.is_empty() => Some(p.table_id),
+            Operation::InsertRows(p) if !p.rows.is_empty() => Some(p.table_id),
             _ => None,
         };
         match table {
@@ -837,7 +837,7 @@ impl DirectExecutor {
             Operation::Insert(p) | Operation::Upsert(p) => {
                 vec![key(primary_key_of(&table.descriptor.key, &p.row))]
             }
-            Operation::InsertMany(p) => p
+            Operation::InsertRows(p) => p
                 .rows
                 .iter()
                 .map(|row| key(primary_key_of(&table.descriptor.key, row)))
@@ -1406,7 +1406,7 @@ impl DirectExecutor {
                 changes.push((keys[0].clone(), version, old, Some(p.row.clone())));
                 serde_json::Value::Null
             }
-            Operation::InsertMany(p) => {
+            Operation::InsertRows(p) => {
                 let mut rows: HashMap<Vec<u8>, &Row> = HashMap::with_capacity(p.rows.len());
                 for row in &p.rows {
                     let key = MvccKey::Row {

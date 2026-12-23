@@ -374,22 +374,6 @@ async fn c07_f03_o23_read_grant_copy_keeps_transport_outcomes_distinct() {
     assert_eq!(lost.outcome, Outcome::Unknown);
 }
 
-#[test]
-fn m02_nested_raw_predicate_bytes_are_charged_without_a_wide_row_multiplier() {
-    let text = "}".repeat(64 << 10);
-    let shallow = serde_json::json!({"row":{"text":text}}).to_string();
-    let shallow_bound = request_raw_clone_bytes(shallow.as_bytes()).unwrap();
-    assert!(shallow_bound < 3 * shallow.len());
-    let mut predicate = serde_json::json!({"op":"eq","column":"id","value":text});
-    for _ in 1..crate::protocol::MAX_PREDICATE_DEPTH {
-        predicate = serde_json::json!({"op":"and","args":[predicate]});
-    }
-    let deep = serde_json::json!({"payload":{"query":{"filter":predicate}}}).to_string();
-    let deep_bound = request_raw_clone_bytes(deep.as_bytes()).unwrap();
-    assert!(deep_bound >= text.len() * crate::protocol::MAX_PREDICATE_DEPTH);
-    assert!(deep_bound < 40 * deep.len());
-}
-
 #[tokio::test]
 async fn o16_r02_r03_queued_get_copy_waits_for_receiver_membership() {
     use sha2::{Digest as _, Sha256};

@@ -586,8 +586,7 @@ pub(crate) async fn insert_after<B: ObjectStore + 'static, S: Store<B>>(
     };
     let (batch, result) = match operation {
         Operation::Insert(p) => (rows(std::slice::from_ref(&p.row))?, MutationResult::Null),
-        Operation::InsertMany(p) => (rows(&p.rows)?, MutationResult::Count(p.rows.len())),
-        Operation::InsertColumns(p) => {
+        Operation::InsertMany(p) => {
             let batch = columns::read_rows_by_column(table, p)?.batch;
             let count = MutationResult::Count(batch.num_rows());
             (batch, count)
@@ -670,13 +669,15 @@ fn new_table(
             ));
         }
     }
-    let typed = columns.iter().map(|one| (one.name.clone(), one.ty.clone()));
-    let schema = Schema::declared(typed.collect()).ok_or_else(|| {
-        failed(
-            ErrorCode::ValidationError,
-            "two columns of the query have the same name",
-        )
-    })?;
+    let mut schema = Schema::default();
+    for one in columns {
+        if schema.insert(one.name.clone(), one.ty.clone()).is_some() {
+            return Err(failed(
+                ErrorCode::ValidationError,
+                "two columns of the query have the same name",
+            ));
+        }
+    }
     let first = base.map_or(0, |base| base.last_column_id) + 1;
     let key = base
         .map(|base| &base.descriptor)

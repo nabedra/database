@@ -340,7 +340,7 @@ class Oltp(Rf3Cluster):
         self.volume_markers[claim] = dict(format_version=1, volume_name=claim, volume_marker=marker)
         return dict(profile={'docker': {'volume_marker': marker}},
                     worker={field: enrollment[field] for field in IDENTITY_FIELDS}, generation=1,
-                    identity=dict(engine='oltp', pool_format_version=2, cluster_id=self.cluster_id,
+                    identity=dict(engine='oltp', pool_format_version=3, cluster_id=self.cluster_id,
                                   worker_id=enrollment['worker_id'], pool_id=pool_id),
                     mount_path=path, provider_volume_id='docker-volume:' + claim, filesystem_uuid='')
 

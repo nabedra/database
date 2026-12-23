@@ -13,7 +13,7 @@ Pool identity and resource ownership
 An explicitly selected development directory has a physical pool-format-2
 manifest (`NABEDRA_OLTP_POOL.json`) containing engine, cluster, worker and pool
 UUIDs, and the store lives in `kv/`. A foreign engine, a changed identity or
-an unidentified nonempty database is rejected. A format 1 pool, the previous
+an unidentified nonempty database is rejected. A pool of an older format, the previous
 engine's files and a legacy standalone directory are refused with the path
 named and left unchanged (NS22). Typed group-format-1 is a different
 namespace/version from the physical pool format.

@@ -1,9 +1,10 @@
 use nabedra_database_server::{
     columns::{files::FileReader, unpack},
     engine::count_text,
-    protocol::{MAX_BODY_BYTES, Predicate, parse_request},
+    protocol::{MAX_BODY_BYTES, parse_request},
     storage::{ClusterCatalog, StorageError},
 };
+use nabedra_protocol::plan_query::PlanText;
 use std::io::Read;
 
 /// Returns `accept` or `reject`.
@@ -21,14 +22,18 @@ pub fn fuzz_olap_operation(data: &[u8]) -> String {
 }
 
 /// Returns `accept` or `reject`.
-pub fn fuzz_olap_predicate(data: &[u8]) -> String {
-    let Ok(predicate) = serde_json::from_slice::<Predicate>(data) else {
+pub fn fuzz_olap_plan(data: &[u8]) -> String {
+    let Some(plan) = std::str::from_utf8(data)
+        .ok()
+        .and_then(|text| PlanText::parse(text).ok())
+    else {
         return "reject".to_owned();
     };
-    let encoded = serde_json::to_vec(&predicate).expect("decoded predicate serializes");
-    let round_trip =
-        serde_json::from_slice::<Predicate>(&encoded).expect("encoded predicate decodes");
-    assert_eq!(predicate, round_trip);
+    let _ = plan.plan().check_oltp();
+    let passed_on = serde_json::to_string(&plan).expect("a plan is its own text");
+    let again = PlanText::parse(&passed_on).expect("the text of a plan is a plan");
+    // As text, because a NaN in a plan is not equal to itself.
+    assert_eq!(format!("{:?}", again.plan()), format!("{:?}", plan.plan()));
     "accept".to_owned()
 }
 
@@ -168,9 +173,9 @@ mod tests {
             .is_err()
         );
 
-        let predicate = |bytes: &[u8]| serde_json::from_slice::<Predicate>(bytes);
-        assert!(predicate(include_bytes!("../corpus/olap_predicate/comparison.json")).is_ok());
-        assert!(predicate(include_bytes!("../corpus/olap_predicate/too-deep.json")).is_err());
+        let plan = |bytes: &[u8]| PlanText::parse(std::str::from_utf8(bytes).unwrap());
+        assert!(plan(include_bytes!("../corpus/olap_plan/comparison.json")).is_ok());
+        assert!(plan(include_bytes!("../corpus/olap_plan/too-deep.json")).is_err());
 
         // Format 6 is the only catalog format; older roots are refused.
         let catalog =

@@ -1,10 +1,10 @@
 # name: dml/get
 
 statement ok
-{"op":"table.create","name":"t","schema":{"id":"int64","v":"utf8","f":"float64","b":"bool"},"key":"id","format":"parquet"}
+{"op":"table.create","name":"t","columns":[["id","int"],["v","text"],["f","float"],["b","bool"]],"key":"id","format":"parquet"}
 
 statement ok
-{"op":"table.insert_many","table":"t","rows":[{"id":-1,"v":"neg","f":-1.25,"b":false},{"id":0,"v":"zero","f":0.0,"b":true}]}
+{"op":"table.insert_many","table":"t","columns":["id","v","f","b"],"values":[[-1,0],["neg","zero"],[-1.25,0.0],[false,true]]}
 
 query nosort
 {"op":"table.get","table":"t","key":-1}

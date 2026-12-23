@@ -30,7 +30,6 @@ pub(crate) use kept_files::KeptFiles;
 pub use mutation::MutationResult;
 pub(crate) use mutation::{
     Change, ChangeSize, Equal, Merged, create_descriptor, evolve_snapshot, staged_part_memory,
-    validate_row_mutation,
 };
 pub(crate) use partition::row_key;
 pub(crate) use partition::validate_partition_rows;
@@ -186,7 +185,7 @@ impl<B: ObjectStore> Engine<B> {
     }
 
     /// Keeps the files that queries read, in the memory that the partition cache leaves.
-    #[cfg(any(test, feature = "s3"))]
+    #[cfg(feature = "s3")]
     fn install_kept_files(
         &mut self,
         execution: &crate::config::ExecutionConfig,

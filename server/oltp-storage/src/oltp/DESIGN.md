@@ -18,7 +18,7 @@ and damage rules, and memory charges are specified in the
 pool's glue (shared resources, store options, key scopes, error mapping) is in
 [`pool/storage.rs`](pool/storage.rs).
 
-Pool format 2 is the only supported format. A format 1 pool, a directory with
+Pool format 3 is the only supported format. A pool of an older format, a directory with
 the previous engine's files or a legacy standalone store is refused with
 `StorageUnavailable` naming the path, and is left unchanged (NS22). Start such
 workers on empty volumes.

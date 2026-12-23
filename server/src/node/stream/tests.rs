@@ -105,19 +105,18 @@ async fn seeded() -> (Engine<Store>, WorkerThreads, Uuid, Uuid) {
         &engine,
         "table.create",
         json!({
-            "name": "items", "schema": {"id": "int64", "text": "utf8"},
+            "name": "items", "columns": [["id", "int"], ["text", "text"]],
             "key": "id", "format": "parquet"
         }),
     )
     .await;
     let id = serde_json::from_value(table["id"].clone()).unwrap();
-    let data: Vec<_> = (0..16)
-        .map(|id| json!({"id": id, "text": format!("row-{id}")}))
-        .collect();
+    let ids: Vec<_> = (0..16).collect();
+    let texts: Vec<_> = ids.iter().map(|id| format!("row-{id}")).collect();
     operation(
         &engine,
         "table.insert_many",
-        json!({"table_id": id, "rows": data}),
+        json!({"table_id": id, "columns": ["id", "text"], "values": [ids, texts]}),
     )
     .await;
     (engine, threads, run, id)

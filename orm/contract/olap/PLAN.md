@@ -164,8 +164,8 @@ keys, can be empty only when one of them could be before the join.
   the forms below.
 - A column whose type has no `?` refuses an empty value, and the message names it.
 - An OLTP table takes `text`, `int`, `float` and `bool`, and refuses the others by name.
-- These replace `schema`, `rows`, `utf8`, `int64` and `float64`. The server takes both forms until both ORMs
-  send the new one.
+- These replaced `schema`, `rows`, `utf8`, `int64` and `float64`. Both engines refuse those with a message that
+  says the new form.
 
 ## Results
 

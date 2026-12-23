@@ -4,13 +4,11 @@ kinds = ["R"]
 guarantees = ["OLAP-G11"]
 scenarios = ["R05", "U01"]
 tiers = ["T1"]
-# The second build has test-hooks: told to trust any machine, it is the negative control.
+# With test-hooks a small table goes to every machine, and a server told to trust any machine is the negative control.
 command = ["bash", "-euc", '''
 target=${CARGO_TARGET_DIR:-server/target}
-cargo build --locked --release --manifest-path server/Cargo.toml --bin nabedra-db
-cp "$target/release/nabedra-db" "$target/release/nabedra-db-machines"
 cargo build --locked --release --manifest-path server/Cargo.toml --features test-hooks --bin nabedra-db
-python3 scripts/testing/olap_machines.py --binary "$target/release/nabedra-db-machines" --trusting "$target/release/nabedra-db"
+python3 scripts/testing/olap_machines.py --binary "$target/release/nabedra-db"
 ''']
 cwd = "."
 timeout_s = 3600

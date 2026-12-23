@@ -43,11 +43,11 @@ pub struct Typed {
 }
 
 /// The types a primary key can have.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum KeyType {
-    #[serde(rename = "utf8")]
+    #[serde(rename = "text")]
     Utf8,
-    #[serde(rename = "int64")]
+    #[serde(rename = "int")]
     Int64,
 }
 
@@ -69,25 +69,9 @@ impl ColumnType {
         }
     }
 
-    /// The name in the `schema` form, which has four types.
-    pub fn legacy_name(&self) -> Option<&'static str> {
-        match self {
-            Self::Utf8 => Some("utf8"),
-            Self::Int64 => Some("int64"),
-            Self::Float64 => Some("float64"),
-            Self::Bool => Some("bool"),
-            _ => None,
-        }
-    }
-
-    pub fn from_legacy_name(name: &str) -> Option<Self> {
-        Some(match name {
-            "utf8" => Self::Utf8,
-            "int64" => Self::Int64,
-            "float64" => Self::Float64,
-            "bool" => Self::Bool,
-            _ => return None,
-        })
+    /// Whether it is one of the four types that an OLTP table takes.
+    pub fn is_plain(&self) -> bool {
+        matches!(self, Self::Utf8 | Self::Int64 | Self::Float64 | Self::Bool)
     }
 
     pub fn is_integer(&self) -> bool {
@@ -187,15 +171,6 @@ impl Serialize for Typed {
 impl<'de> Deserialize<'de> for Typed {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         Self::parse(&String::deserialize(d)?).map_err(serde::de::Error::custom)
-    }
-}
-impl<'de> Deserialize<'de> for KeyType {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        match String::deserialize(d)?.as_str() {
-            "utf8" => Ok(Self::Utf8),
-            "int64" => Ok(Self::Int64),
-            other => Err(serde::de::Error::unknown_variant(other, &["utf8", "int64"])),
-        }
     }
 }
 

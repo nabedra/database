@@ -1,12 +1,10 @@
-//! Tables and rows on the wire, in the two forms of `orm/contract/olap/PLAN.md`.
-//!
-//! The older form has an unordered `schema` of four types, a list of `nullable_columns` and `rows`. The
-//! newer one has ordered `columns` with every type, and values by column. A table answers in the form it
-//! was created with, because the clients of the older form refuse fields they don't know.
+//! Tables and rows on the wire, as `orm/contract/olap/PLAN.md` describes them: ordered `columns` with
+//! their types, and values by column.
 use crate::{
     protocol::{
-        AddColumnPayload, BatchPayload, ColumnId, CreatePayload, MAX_BATCH_ROWS, ProtocolError,
-        Row, Scalar, TableDescriptor, TableFormat, invalid, limit,
+        AddColumnPayload, BatchPayload, ColumnId, CreatePayload, MAX_BATCH_ROWS,
+        MAX_SCHEMA_COLUMNS, ProtocolError, Row, Scalar, TableDescriptor, TableFormat, invalid,
+        limit,
     },
     schema::Schema,
     types::Typed,
@@ -17,58 +15,28 @@ use serde_json::value::RawValue;
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
+/// Ordered names and types, as in `[["id", "text"], ["price", "decimal(10,2)?"]]`.
 type Columns = Vec<(String, String)>;
 
-/// What `schema` and `nullable_columns`, or `columns`, say about a table.
-struct Shape {
-    schema: Schema,
-    nullable_columns: BTreeSet<String>,
-}
-
-fn shape(
-    schema: Option<Schema>,
-    nullable_columns: BTreeSet<String>,
-    columns: Option<Columns>,
-) -> Result<Shape, ProtocolError> {
-    match (schema, columns) {
-        (Some(schema), None) => Ok(Shape {
-            schema,
-            nullable_columns,
-        }),
-        (None, Some(columns)) if nullable_columns.is_empty() => {
-            if columns.len() > crate::protocol::MAX_SCHEMA_COLUMNS {
-                return Err(invalid(format!(
-                    "a table has {} columns at most, and this one has {}",
-                    crate::protocol::MAX_SCHEMA_COLUMNS,
-                    columns.len()
-                )));
-            }
-            let mut names = BTreeSet::new();
-            let mut nullable_columns = BTreeSet::new();
-            let mut typed = Vec::with_capacity(columns.len());
-            for (name, ty) in columns {
-                let column = column_type(&name, &ty)?;
-                if !names.insert(name.clone()) {
-                    return Err(invalid(format!("the table has two columns \"{name}\"")));
-                }
-                if column.nullable {
-                    nullable_columns.insert(name.clone());
-                }
-                typed.push((name, column.ty));
-            }
-            Ok(Shape {
-                schema: Schema::declared(typed).expect("names that differ"),
-                nullable_columns,
-            })
-        }
-        _ => Err(columns_form()),
+fn columns_from(columns: Columns) -> Result<(Schema, BTreeSet<String>), ProtocolError> {
+    if columns.len() > MAX_SCHEMA_COLUMNS {
+        return Err(invalid(format!(
+            "a table has {MAX_SCHEMA_COLUMNS} columns at most, and this one has {}",
+            columns.len()
+        )));
     }
-}
-
-fn columns_form() -> ProtocolError {
-    invalid(
-        "a table is described by its columns, as in [[\"id\", \"text\"], [\"price\", \"decimal(10,2)?\"]]",
-    )
+    let mut schema = Schema::default();
+    let mut nullable_columns = BTreeSet::new();
+    for (name, ty) in columns {
+        let column = column_type(&name, &ty)?;
+        if column.nullable {
+            nullable_columns.insert(name.clone());
+        }
+        if schema.insert(name.clone(), column.ty).is_some() {
+            return Err(invalid(format!("the table has two columns \"{name}\"")));
+        }
+    }
+    Ok((schema, nullable_columns))
 }
 
 fn column_type(name: &str, ty: &str) -> Result<Typed, ProtocolError> {
@@ -80,7 +48,6 @@ fn column_type(name: &str, ty: &str) -> Result<Typed, ProtocolError> {
     })
 }
 
-/// `[["id", "text"], ["price", "decimal(10,2)?"]]`
 fn columns_of(schema: &Schema, nullable: &BTreeSet<String>) -> Vec<(String, Typed)> {
     schema
         .iter()
@@ -92,34 +59,20 @@ fn columns_of(schema: &Schema, nullable: &BTreeSet<String>) -> Vec<(String, Type
 #[serde(deny_unknown_fields)]
 pub(crate) struct CreateWire {
     name: String,
-    #[serde(default)]
-    schema: Option<Schema>,
-    #[serde(default)]
-    columns: Option<Columns>,
+    columns: Columns,
     key: String,
     format: TableFormat,
-    #[serde(default)]
-    nullable_columns: BTreeSet<String>,
-}
-impl CreateWire {
-    /// An OLTP table is described by its columns.
-    pub(crate) fn refuse_older(&self) -> Result<(), ProtocolError> {
-        match self.schema {
-            None => Ok(()),
-            Some(_) => Err(columns_form()),
-        }
-    }
 }
 impl TryFrom<CreateWire> for CreatePayload {
     type Error = ProtocolError;
     fn try_from(wire: CreateWire) -> Result<Self, ProtocolError> {
-        let shape = shape(wire.schema, wire.nullable_columns, wire.columns)?;
+        let (schema, nullable_columns) = columns_from(wire.columns)?;
         Ok(Self {
             name: wire.name,
-            schema: shape.schema,
+            schema,
             key: wire.key,
             format: wire.format,
-            nullable_columns: shape.nullable_columns,
+            nullable_columns,
         })
     }
 }
@@ -136,31 +89,22 @@ struct Described<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     id: Option<Uuid>,
     name: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    schema: Option<&'a Schema>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    columns: Option<Vec<(String, Typed)>>,
+    columns: Vec<(String, Typed)>,
     /// Nothing for a table without one.
     key: Option<&'a str>,
     format: TableFormat,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    nullable_columns: Option<&'a BTreeSet<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     column_ids: Option<&'a BTreeMap<String, ColumnId>>,
 }
 
 impl Serialize for CreatePayload {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let declared = self.schema.is_declared();
         Described {
             id: None,
             name: &self.name,
-            schema: (!declared).then_some(&self.schema),
-            columns: declared.then(|| columns_of(&self.schema, &self.nullable_columns)),
+            columns: columns_of(&self.schema, &self.nullable_columns),
             key: Some(&self.key),
             format: self.format,
-            nullable_columns: (!declared && !self.nullable_columns.is_empty())
-                .then_some(&self.nullable_columns),
             column_ids: None,
         }
         .serialize(s)
@@ -169,16 +113,12 @@ impl Serialize for CreatePayload {
 
 impl Serialize for TableDescriptor {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let declared = self.schema.is_declared();
         Described {
             id: Some(self.id),
             name: &self.name,
-            schema: (!declared).then_some(&self.schema),
-            columns: declared.then(|| columns_of(&self.schema, &self.nullable_columns)),
+            columns: columns_of(&self.schema, &self.nullable_columns),
             key: (!self.key.is_empty()).then_some(&*self.key),
             format: self.format,
-            nullable_columns: (!declared && !self.nullable_columns.is_empty())
-                .then_some(&self.nullable_columns),
             column_ids: (!self.column_ids.is_empty()).then_some(&self.column_ids),
         }
         .serialize(s)
@@ -191,27 +131,22 @@ impl<'de> Deserialize<'de> for TableDescriptor {
         struct Wire {
             id: Uuid,
             name: String,
-            #[serde(default)]
-            schema: Option<Schema>,
-            #[serde(default)]
-            columns: Option<Columns>,
+            columns: Columns,
             key: Option<String>,
             format: TableFormat,
-            #[serde(default)]
-            nullable_columns: BTreeSet<String>,
             #[serde(default)]
             column_ids: BTreeMap<String, ColumnId>,
         }
         let wire = Wire::deserialize(d)?;
-        let shape = shape(wire.schema, wire.nullable_columns, wire.columns)
-            .map_err(serde::de::Error::custom)?;
+        let (schema, nullable_columns) =
+            columns_from(wire.columns).map_err(serde::de::Error::custom)?;
         Ok(Self {
             id: wire.id,
             name: wire.name,
-            schema: shape.schema,
+            schema,
             key: wire.key.unwrap_or_default(),
             format: wire.format,
-            nullable_columns: shape.nullable_columns,
+            nullable_columns,
             column_ids: wire.column_ids,
         })
     }
@@ -221,53 +156,24 @@ impl<'de> Deserialize<'de> for TableDescriptor {
 #[serde(deny_unknown_fields)]
 pub(crate) struct AddColumnWire {
     table_id: Uuid,
-    column: NamedColumn,
-    #[serde(default, rename = "type")]
-    ty: Option<String>,
-}
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum NamedColumn {
-    Typed((String, String)),
-    Name(String),
-}
-impl AddColumnWire {
-    pub(crate) fn refuse_older(&self) -> Result<(), ProtocolError> {
-        match self.ty {
-            None => Ok(()),
-            Some(_) => Err(add_column_form()),
-        }
-    }
-}
-fn add_column_form() -> ProtocolError {
-    invalid("\"column\" is the name and the type, as in [\"price\", \"decimal(10,2)?\"]")
+    column: (String, String),
 }
 impl TryFrom<AddColumnWire> for AddColumnPayload {
     type Error = ProtocolError;
     fn try_from(wire: AddColumnWire) -> Result<Self, ProtocolError> {
-        let (column, column_type) = match (wire.column, wire.ty) {
-            (NamedColumn::Typed((name, ty)), None) => {
-                let typed = column_type(&name, &ty)?;
-                if !typed.nullable {
-                    return Err(invalid(format!(
-                        "column \"{name}\": the rows that are there have no value for it, so its type \
-                         ends with ?, as in {}?",
-                        typed.ty
-                    )));
-                }
-                (name, typed.ty)
-            }
-            (NamedColumn::Name(name), Some(ty)) => {
-                let ty = crate::types::ColumnType::from_legacy_name(&ty)
-                    .ok_or_else(|| invalid("malformed operation payload"))?;
-                (name, ty)
-            }
-            _ => return Err(add_column_form()),
-        };
+        let (name, ty) = wire.column;
+        let typed = column_type(&name, &ty)?;
+        if !typed.nullable {
+            return Err(invalid(format!(
+                "column \"{name}\": the rows that are there have no value for it, so its type ends \
+                 with ?, as in {}?",
+                typed.ty
+            )));
+        }
         Ok(Self {
             table_id: wire.table_id,
-            column,
-            column_type,
+            column: name,
+            column_type: typed.ty,
         })
     }
 }
@@ -281,34 +187,19 @@ impl<'de> Deserialize<'de> for AddColumnPayload {
 impl Serialize for AddColumnPayload {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         #[derive(Serialize)]
-        struct Older<'a> {
-            table_id: Uuid,
-            column: &'a str,
-            #[serde(rename = "type")]
-            ty: &'a str,
-        }
-        #[derive(Serialize)]
-        struct Newer<'a> {
+        struct Wire<'a> {
             table_id: Uuid,
             column: (&'a str, Typed),
         }
-        match self.column_type.legacy_name() {
-            Some(ty) => Older {
-                table_id: self.table_id,
-                column: &self.column,
-                ty,
-            }
-            .serialize(s),
-            None => Newer {
-                table_id: self.table_id,
-                column: (&self.column, self.column_type.clone().with(true)),
-            }
-            .serialize(s),
+        Wire {
+            table_id: self.table_id,
+            column: (&self.column, self.column_type.clone().with(true)),
         }
+        .serialize(s)
     }
 }
 
-/// `table.insert_many` by column. The values stay the text they arrived as until an array takes them.
+/// `table.insert_many`. The values stay the text they arrived as until an array takes them.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ColumnsPayload {

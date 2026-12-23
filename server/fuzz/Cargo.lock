@@ -1588,6 +1588,7 @@ dependencies = [
  "libfuzzer-sys",
  "nabedra-database",
  "nabedra-events",
+ "nabedra-protocol",
  "serde_json",
  "tokio",
  "tower",

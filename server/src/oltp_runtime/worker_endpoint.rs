@@ -1065,13 +1065,6 @@ fn prepare_queue_record(
         decode = decode
             .checked_add(section.checked_mul(4).ok_or_else(unavailable)?)
             .ok_or_else(unavailable)?;
-        if index == 0 {
-            // Predicate decoding retains a RawValue for each nested
-            // logical node. Charge those actual subtree bytes too.
-            decode = decode
-                .checked_add(request_raw_clone_bytes(bytes.as_ref())?)
-                .ok_or_else(unavailable)?;
-        }
     }
     if decode as u64 > task_limit {
         return Err(decode_capacity());
@@ -1835,37 +1828,6 @@ fn decode_capacity() -> ProtocolError {
         "queue decode working memory exceeds task capacity",
         Outcome::NotApplied,
     )
-}
-/// An allocation-free upper bound for recursive request RawValue copies.
-/// Object depth counts the predicate nodes whose raw subtree can remain live;
-/// ordinary wide rows stay shallow. Braces inside strings never change depth.
-pub(crate) fn request_raw_clone_bytes(bytes: &[u8]) -> Result<usize, ProtocolError> {
-    let (mut depth, mut quoted, mut escaped, mut total) = (0usize, false, false, 0usize);
-    for byte in bytes {
-        if !quoted && *byte == b'{' {
-            depth = depth.checked_add(1).ok_or_else(decode_capacity)?;
-        }
-        total = total.checked_add(depth).ok_or_else(decode_capacity)?;
-        if quoted {
-            if escaped {
-                escaped = false;
-            } else if *byte == b'\\' {
-                escaped = true;
-            } else if *byte == b'"' {
-                quoted = false;
-            }
-        } else {
-            if *byte == b'}' {
-                depth = depth
-                    .checked_sub(1)
-                    .ok_or_else(|| malformed("unbalanced request object"))?;
-            }
-            if *byte == b'"' {
-                quoted = true;
-            }
-        }
-    }
-    Ok(total)
 }
 fn now_ms() -> u64 {
     nabedra_rt::time::wall_now()

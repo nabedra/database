@@ -316,7 +316,7 @@ def run(binary):
             from_110 = {"do": "where", "all": [["ge", ["col", 0], ["int", "110"]]]}
             def check_count(expected, *steps):
                 status, value = call(api_door.url, "query.count", plan(table, *steps), auth["data_token"])
-                assert status == 200 and value["data"] == str(expected), value
+                assert status == 200 and value["data"] == expected, value
 
             check_count(0)
             rows = [{"id": n, "text": "row-%04d" % n + "x" * 90} for n in range(120)]

@@ -314,17 +314,8 @@ impl TableRequestBinding {
                 Operation::Insert(p) | Operation::Upsert(p) => {
                     complete() && p.row.keys().all(|name| same(name))
                 }
-                Operation::InsertMany(p) => {
-                    complete()
-                        && p.rows
-                            .iter()
-                            .flat_map(|row| row.keys())
-                            .all(|name| same(name))
-                }
+                Operation::InsertMany(p) => complete() && p.columns.iter().all(|name| same(name)),
                 Operation::Load(_) => complete(),
-                Operation::InsertColumns(p) => {
-                    complete() && p.columns.iter().all(|name| same(name))
-                }
                 _ => true,
             };
         if stable { Ok(()) } else { Err(conflict) }
@@ -371,7 +362,6 @@ fn table_target(operation: &Operation) -> Result<Option<Uuid>, StorageError> {
         Operation::DropColumn(p) => p.table_id,
         Operation::Insert(p) | Operation::Upsert(p) => p.table_id,
         Operation::InsertMany(p) => p.table_id,
-        Operation::InsertColumns(p) => p.table_id,
         Operation::Update(p) => p.table_id,
         Operation::Delete(p) => p.table_id,
         _ => return Err(StorageError::InvalidCatalog),

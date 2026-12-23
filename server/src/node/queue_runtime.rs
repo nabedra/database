@@ -995,9 +995,9 @@ pub(crate) fn reader_tables(operation: &crate::protocol::Operation) -> Vec<Uuid>
     match operation {
         Operation::Get(payload) => vec![payload.table_id],
         Operation::Export(payload) => vec![payload.table_id],
-        Operation::CollectPlan(payload)
-        | Operation::CountPlan(payload)
-        | Operation::ExplainPlan(payload) => plan_tables(payload.plan.plan()),
+        Operation::Collect(payload) | Operation::Count(payload) | Operation::Explain(payload) => {
+            plan_tables(payload.plan.plan())
+        }
         _ => Vec::new(),
     }
 }
@@ -3482,7 +3482,7 @@ impl Worker {
                             .as_ref()
                             .map_or(true, |request| request.operation.is_mutation());
                         let count = parsed.is_ok_and(|request| {
-                            matches!(request.operation, crate::protocol::Operation::CountPlan(_))
+                            matches!(request.operation, crate::protocol::Operation::Count(_))
                         });
                         // Keep dispatch state out of the pump's retry task.
                         if let Err(mut error) =
@@ -4171,12 +4171,13 @@ mod join_tests {
         let (mut owner, _) = queues();
         let mut writes = Vec::new();
         for request in 1..=4 {
-            let rows = (0..1024)
-                .map(|key| serde_json::json!({"id": key, "payload": "x".repeat(1024)}))
-                .collect::<Vec<_>>();
+            let keys: Vec<_> = (0..1024).collect();
+            let texts = vec!["x".repeat(1024); 1024];
             let body = serde_json::to_vec(&serde_json::json!({
                 "request_id": id(request), "operation": "table.insert_many",
-                "payload": {"table_id": id(90), "rows": rows},
+                "payload": {
+                    "table_id": id(90), "columns": ["id", "payload"], "values": [keys, texts],
+                },
             }))
             .unwrap();
             assert!(body.len() > SNAPSHOT_PAGE_BYTES);

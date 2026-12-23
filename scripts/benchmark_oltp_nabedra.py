@@ -1319,8 +1319,8 @@ def main():
                         help='set direct_oltp on every worker and the API (omit for b29a178, which predates it)')
     parser.add_argument('--orm-source', type=Path, default=ROOT / 'orm' / 'python' / 'src',
                         help='Python ORM source tree for the API CLI (use the baseline revision\'s tree for b29a178)')
-    parser.add_argument('--pool-format-version', type=int, choices=(1, 2), default=2,
-                        help='mount identity pool format: 2 for nabedra-kv pools, 1 for b29a178 (RocksDB)')
+    parser.add_argument('--pool-format-version', type=int, choices=(1, 2, 3), default=3,
+                        help='mount identity pool format: 3 for this version, 2 for 0.4 and 0.5, 1 for b29a178 (RocksDB)')
     parser.add_argument('--strace', action='store_true',
                         help=f'run each worker under strace -f -e trace={STRACE_CALLS} (fsync counts; distorts latency)')
     parser.add_argument('--kill-worker', choices=WORKERS, help='after the workload, SIGKILL this worker and time its restart')

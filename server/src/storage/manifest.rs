@@ -25,7 +25,7 @@ pub struct Catalog {
 #[serde(deny_unknown_fields)]
 pub struct CatalogEntry {
     pub id: Uuid,
-    #[serde(deserialize_with = "unique_schema")]
+    #[serde(with = "stored_schema")]
     pub schema: Schema,
     pub key: String,
     pub format: TableFormat,
@@ -163,16 +163,45 @@ impl Catalog {
     }
 }
 
-fn unique_schema<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Schema, D::Error> {
-    let columns: BTreeMap<String, String> = unique_map(deserializer)?;
-    columns
-        .into_iter()
-        .map(|(name, ty)| {
-            crate::protocol::ColumnType::from_legacy_name(&ty)
-                .map(|ty| (name, ty))
-                .ok_or_else(|| serde::de::Error::custom("unknown column type"))
-        })
-        .collect()
+/// The columns of a table in this catalog, which only `export` still reads. Its types keep the names
+/// that it was written with.
+mod stored_schema {
+    use super::{BTreeMap, Schema, unique_map};
+    use crate::protocol::ColumnType;
+    use serde::{Deserializer, Serializer, de::Error as _, ser::Error as _};
+
+    const NAMES: [(&str, ColumnType); 4] = [
+        ("utf8", ColumnType::Utf8),
+        ("int64", ColumnType::Int64),
+        ("float64", ColumnType::Float64),
+        ("bool", ColumnType::Bool),
+    ];
+
+    pub fn serialize<S: Serializer>(schema: &Schema, serializer: S) -> Result<S::Ok, S::Error> {
+        let columns = schema
+            .iter()
+            .map(|(name, ty)| {
+                let known = NAMES.iter().find(|(_, known)| known == ty);
+                known
+                    .map(|(stored, _)| (name, *stored))
+                    .ok_or_else(|| S::Error::custom("unknown column type"))
+            })
+            .collect::<Result<BTreeMap<_, _>, _>>()?;
+        serializer.collect_map(columns)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Schema, D::Error> {
+        let columns: BTreeMap<String, String> = unique_map(deserializer)?;
+        columns
+            .into_iter()
+            .map(|(name, stored)| {
+                let known = NAMES.iter().find(|(known, _)| *known == stored);
+                known
+                    .map(|(_, ty)| (name, ty.clone()))
+                    .ok_or_else(|| D::Error::custom("unknown column type"))
+            })
+            .collect()
+    }
 }
 
 // Reject duplicate names rather than silently replacing metadata during decoding.
@@ -493,7 +522,7 @@ struct WireCatalog<T> {
 #[serde(deny_unknown_fields)]
 struct LegacyEntry {
     id: Uuid,
-    #[serde(deserialize_with = "unique_schema")]
+    #[serde(with = "stored_schema")]
     schema: Schema,
     key: String,
     format: TableFormat,

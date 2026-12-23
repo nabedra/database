@@ -77,6 +77,12 @@ async fn captured_reads_complete_input_and_validate_before_io() {
 #[tokio::test]
 async fn captured_prepare_null_empty_split_and_range_atomicity() {
     use serde_json::json;
+    let insert_many = |table: uuid::Uuid, ids: serde_json::Value| {
+        let rows = ids.as_array().unwrap().len();
+        json!({"kind":"insert_many","payload":{"rows":rows,"payload_bytes":64 * rows,"insert":{
+            "table_id":table,"columns":["id","v"],"values":[ids,vec![true; rows]]
+        }}})
+    };
     let f = LocalFixture::new().await;
     for (mutation, input, count, effect) in [
         (
@@ -92,7 +98,7 @@ async fn captured_prepare_null_empty_split_and_range_atomicity() {
             crate::node::job::Effect::Found { value: false },
         ),
         (
-            json!({"kind":"insert_many","payload":{"table_id":f.job.table.id,"rows":[{"id":1,"v":true},{"id":2,"v":true},{"id":3,"v":true}]}}),
+            insert_many(f.job.table.id, json!([1, 2, 3])),
             false,
             Some(3),
             crate::node::job::Effect::Count { value: 3 },
@@ -129,11 +135,7 @@ async fn captured_prepare_null_empty_split_and_range_atomicity() {
         }
     ));
     lease.dispose().await.unwrap();
-    let mut j = prepare(
-        &f.job,
-        json!({"kind":"insert_many","payload":{"table_id":f.job.table.id,"rows":[{"id":1,"v":true},{"id":9,"v":true}]}}),
-        false,
-    );
+    let mut j = prepare(&f.job, insert_many(f.job.table.id, json!([1, 9])), false);
     let Task::Prepare { range, .. } = &mut j.task else {
         unreachable!()
     };
@@ -143,11 +145,7 @@ async fn captured_prepare_null_empty_split_and_range_atomicity() {
     assert_eq!(f.store.backend().state.lock().unwrap().gets, gets);
     f.finish().await;
     let f = LocalFixture::with_files(2).await;
-    let j = prepare(
-        &f.job,
-        json!({"kind":"insert_many","payload":{"table_id":f.job.table.id,"rows":[{"id":1,"v":true},{"id":2,"v":true},{"id":3,"v":true}]}}),
-        false,
-    );
+    let j = prepare(&f.job, insert_many(f.job.table.id, json!([1, 2, 3])), false);
     assert!(f.run(j).await.is_err());
     assert_eq!(quota_charged(&f).await, Ok(false));
     f.finish().await;

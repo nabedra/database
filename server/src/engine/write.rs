@@ -2,10 +2,10 @@
 use super::{
     Engine, ExecuteResult, evolve_snapshot, failure,
     mutation::{self, Change, ChangeSize},
-    open_accounted_index, partition, validate_row_mutation,
+    open_accounted_index, partition,
 };
 use crate::{
-    protocol::{BatchPayload, ErrorCode, Operation, ProtocolError, TableDescriptor},
+    protocol::{ErrorCode, Operation, ProtocolError, TableDescriptor},
     scheduling::{MemoryCharge, check_task_memory, with_task_limit},
     snapshot::{self, EncodedPartition},
     storage::{
@@ -46,7 +46,6 @@ impl<B: ObjectStore + 'static> Engine<B> {
             operation,
             Operation::Insert(_)
                 | Operation::InsertMany(_)
-                | Operation::InsertColumns(_)
                 | Operation::Update(_)
                 | Operation::Upsert(_)
                 | Operation::Delete(_)
@@ -99,7 +98,7 @@ impl<B: ObjectStore + 'static> Engine<B> {
         let table = &base.descriptor;
         let table_id = table.id;
         let store = self.storage();
-        validate_row_mutation(table, operation)?;
+        operation.validate_for_table(table)?;
         let pool = self.worker_pool();
         if !table.is_keyed() {
             let (index, result) = super::insert_after(
@@ -118,44 +117,7 @@ impl<B: ObjectStore + 'static> Engine<B> {
         let mut prefetched = None;
         let mut result = mutation::MutationResult::Null;
         match operation {
-            Operation::InsertMany(batch) => {
-                result = mutation::MutationResult::Count(batch.rows.len());
-                let mut rows: Vec<_> = batch.rows.iter().collect();
-                rows.sort_unstable_by(|a, b| {
-                    crate::query_semantics::compare(&a[&table.key], &b[&table.key])
-                });
-                let mut upper = None;
-                for row in rows {
-                    let key = partition::row_key(table, row);
-                    if jobs.is_empty()
-                        || !index
-                            .below_upper_bound(&key, upper.as_ref())
-                            .await
-                            .map_err(partition::storage_failure)?
-                    {
-                        let (position, end) = index
-                            .route_bounds(&key)
-                            .await
-                            .map_err(partition::storage_failure)?
-                            .unwrap_or_else(|| (RangeIndexPosition::first(), None));
-                        upper = end;
-                        jobs.push((
-                            position,
-                            Change::Rows(Operation::InsertMany(BatchPayload {
-                                table_id,
-                                rows: Vec::new(),
-                            })),
-                        ));
-                    }
-                    let (_, Change::Rows(Operation::InsertMany(batch))) =
-                        jobs.last_mut().expect("routed shard")
-                    else {
-                        unreachable!()
-                    };
-                    batch.rows.push(row.clone());
-                }
-            }
-            Operation::InsertColumns(payload) => {
+            Operation::InsertMany(payload) => {
                 let batch = crate::columns::read_rows_by_column(table, payload)?.batch;
                 result = mutation::MutationResult::Count(batch.num_rows());
                 // The rows are in key order, so every shard gets one piece of them.
@@ -277,10 +239,7 @@ impl<B: ObjectStore + 'static> Engine<B> {
                     output = running.next(), if !running.is_empty() => {
                         let (position, prepared): (RangeIndexPosition, PreparedShard) =
                             output.expect("admitted shard")?;
-                        if !matches!(
-                            operation,
-                            Operation::InsertMany(_) | Operation::InsertColumns(_)
-                        ) {
+                        if !matches!(operation, Operation::InsertMany(_)) {
                             result = prepared.applied;
                         }
                         if prepared.changed {

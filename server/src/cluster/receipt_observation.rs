@@ -272,7 +272,7 @@ mod tests {
         let id = ids::uuid_v4();
         let member = ids::uuid_v4();
         let context:RequestContext=serde_json::from_value(serde_json::json!({"version":1,"bucket":"tenant-data","region":"eu-west-1","prefix":"db/","credentials":{"access_key_id":"accepted","secret_access_key":"fixture-secret","session_token":null,"expires_at":null}})).unwrap();
-        let body=serde_json::to_vec(&serde_json::json!({"request_id":id,"operation":"table.create","payload":{"name":"original","schema":{"id":"int64"},"key":"id","format":"parquet"}})).unwrap();
+        let body=serde_json::to_vec(&serde_json::json!({"request_id":id,"operation":"table.create","payload":{"name":"original","columns":[["id","int"]],"key":"id","format":"parquet"}})).unwrap();
         let body = if mutation {
             body
         } else {

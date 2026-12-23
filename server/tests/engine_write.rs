@@ -43,6 +43,7 @@ async fn fixture() -> (Engine<Fake>, TableDescriptor, WorkerThreads) {
         nullable_columns: Default::default(),
     };
     let table = engine.create(payload).await.unwrap();
+    let table = sharded::stored(&engine, &table).await;
     (engine, table, workers)
 }
 async fn utf8_fence_fixture(
@@ -273,10 +274,7 @@ fn insert(table: &TableDescriptor, row: Row) -> Operation {
     })
 }
 fn batch(table: &TableDescriptor, rows: Vec<Row>) -> Operation {
-    Operation::InsertMany(BatchPayload {
-        table_id: table.id,
-        rows,
-    })
+    sharded::insert_many(table, &rows)
 }
 fn upsert(table: &TableDescriptor, row: Row) -> Operation {
     Operation::Upsert(RowPayload {
@@ -1272,6 +1270,7 @@ async fn alter_keeps_an_old_wide_shard_readable_and_rewritable() {
             Count(10_000)
         );
     }
+    let before_alter = sharded::stored(&engine, &table).await;
     let old = manifest(&engine, &table).await;
     assert_eq!(old.len(), 1);
     assert_eq!(old[0].row_count, 40_000);
@@ -1290,7 +1289,7 @@ async fn alter_keeps_an_old_wide_shard_readable_and_rewritable() {
     assert_eq!(engine.get(key(&table, 39_999)).await.unwrap(), Some(last));
 
     // With the new column its file has more values than are decoded at once, so read it without.
-    assert_eq!(rows_of(&engine, &table).await.len(), 40_000);
+    assert_eq!(rows_of(&engine, &before_alter).await.len(), 40_000);
 
     // The conflict is discovered after earlier segments could have staged.
     let before = table_head(&engine, &table).await;

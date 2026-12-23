@@ -1517,13 +1517,13 @@ async fn answer<D: Driver>(
     others: Option<&dyn Others>,
 ) -> Result<EncodedResponse, ProtocolError> {
     let (plan, format) = match operation {
-        Operation::CollectPlan(payload) => (payload.plan, Some(payload.format)),
-        Operation::CountPlan(payload) => {
+        Operation::Collect(payload) => (payload.plan, Some(payload.format)),
+        Operation::Count(payload) => {
             let asked = ask(driver, context, payload.plan, pins, others).await?;
             let count = asked.count().await?;
             return Ok(encode_success(id, &count, false));
         }
-        Operation::ExplainPlan(payload) => {
+        Operation::Explain(payload) => {
             let asked = ask(driver, context, payload.plan, pins, None).await?;
             let text = asked.explain()?;
             return Ok(encode_success(id, &ExecuteResult::Explain(text), false));

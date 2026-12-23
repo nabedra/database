@@ -188,8 +188,12 @@ impl Outside {
             columns.push(("bad_row".into(), ColumnType::Utf8));
             nullable.insert("bad_row".into());
         }
-        let schema = Schema::declared(columns)
-            .ok_or_else(|| invalid("two columns of the files have the same name"))?;
+        let mut schema = Schema::default();
+        for (name, ty) in columns {
+            if schema.insert(name, ty).is_some() {
+                return Err(invalid("two columns of the files have the same name"));
+            }
+        }
         Ok(TableDescriptor {
             id: id_of(&self.spec),
             name: self.spec.path.clone(),

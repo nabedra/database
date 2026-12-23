@@ -285,12 +285,9 @@ impl Worker {
                 if !matches!(
                     parsed.operation,
                     nabedra_database_server::protocol::Operation::List(_)
-                        | nabedra_database_server::protocol::Operation::Count(_)
                         | nabedra_database_server::protocol::Operation::Collect(_)
+                        | nabedra_database_server::protocol::Operation::Count(_)
                         | nabedra_database_server::protocol::Operation::Explain(_)
-                        | nabedra_database_server::protocol::Operation::CollectPlan(_)
-                        | nabedra_database_server::protocol::Operation::CountPlan(_)
-                        | nabedra_database_server::protocol::Operation::ExplainPlan(_)
                 ) {
                     return Err(error("fixture admission accepts read requests only"));
                 }

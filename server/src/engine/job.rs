@@ -55,13 +55,8 @@ pub(crate) fn run_captured<B: ObjectStore>(
                 RowMutation::Insert(p) | RowMutation::Upsert(p) => {
                     contains(&partition::row_key(&job.table, &p.row))?
                 }
-                RowMutation::InsertMany(p) => {
-                    for row in &p.rows {
-                        contains(&partition::row_key(&job.table, row))?;
-                    }
-                }
                 // Read once, into arrays, and checked against the range when they are written.
-                RowMutation::InsertColumns(_) => {}
+                RowMutation::InsertMany(_) => {}
                 RowMutation::Update(p) => contains(&p.key)?,
                 RowMutation::Delete(p) => contains(&p.key)?,
             }
@@ -277,11 +272,7 @@ pub(crate) fn run_prepared(
             RowMutation::Insert(p) | RowMutation::Upsert(p) => {
                 contains(&partition::row_key(&job.table, &p.row))
             }
-            RowMutation::InsertMany(p) => p
-                .rows
-                .iter()
-                .all(|r| contains(&partition::row_key(&job.table, r))),
-            RowMutation::InsertColumns(_) => true,
+            RowMutation::InsertMany(_) => true,
             RowMutation::Update(p) => contains(&p.key),
             RowMutation::Delete(p) => contains(&p.key),
         };

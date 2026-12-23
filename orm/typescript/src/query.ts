@@ -480,15 +480,22 @@ async function ask<T>(
   state: State, operation: string, options: Record<string, unknown>, decode: (data: unknown) => T, parse?: (body: Buffer) => unknown,
 ): Promise<T> {
   const { transport } = checked(state).connection
-  return retryMissing(async again => transport.request(operation, { plan: await planOf(state, again), ...options }, decode, parse))
+  let changed = false
+  const part = (data: unknown): T => {
+    // A table with a column more than when this program asked for it answers with that column too.
+    const heads = operation === "query.collect" ? (data as { columns?: unknown } | null)?.columns : undefined
+    changed = Array.isArray(heads) && heads.length !== state.step.columns.length
+    return decode(data)
+  }
+  return retryMissing(async again => transport.request(operation, { plan: await planOf(state, again), ...options }, part, parse), () => changed)
 }
 
-/** A table that was dropped and made again has another ID, so ask for it once more before giving up. */
-export async function retryMissing<T>(run: (again: boolean) => Promise<T>): Promise<T> {
+/** A table that was dropped and made again has another ID, and one that changed other columns, so ask for it once more before giving up. */
+export async function retryMissing<T>(run: (again: boolean) => Promise<T>, changed = () => false): Promise<T> {
   try {
     return await run(false)
   } catch (error) {
-    if ((error as { code?: unknown }).code !== "not_found") throw error
+    if ((error as { code?: unknown }).code !== "not_found" && !changed()) throw error
     return run(true)
   }
 }

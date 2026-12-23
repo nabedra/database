@@ -472,7 +472,7 @@ def caps_and_overlap(cluster, table, rows, query, cap):
     ga.release.set()
     gb.release.set()
     terminal_ok(cluster, ra, answer(ITEMS, rows))
-    terminal_ok(cluster, rb, str(len(rows)))
+    terminal_ok(cluster, rb, len(rows))
     return dict(cap=cap, allocation_trace=cap_result, overlap=dict(small_result=rows[17]['id'],
                 large_states_at_small_completion=states, causal_release_rounds=releases))
 
@@ -835,7 +835,7 @@ def benchmark(cluster, observer, table, rows, requests_per_run=16, rates=(2, 8, 
                 if index % 4 == 0:
                     operation, payload, oracle = 'query.collect', query, collected
                 elif index % 4 == 1:
-                    operation, payload, oracle = 'query.count', query, str(len(rows))
+                    operation, payload, oracle = 'query.count', query, len(rows)
                 elif index % 4 == 2:
                     operation, payload, oracle = 'table.get', dict(table_id=table, key=index % len(rows)), rows[index % len(rows)]
                 else:

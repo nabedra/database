@@ -3,7 +3,7 @@ use crate::protocol;
 use protocol::*;
 
 fn table() -> TableDescriptor {
-    serde_json::from_str(r#"{"id":"00000000-0000-0000-0000-000000000001","name":"items","schema":{"id":"int64","name":"utf8","score":"float64","active":"bool"},"key":"id","format":"parquet"}"#).unwrap()
+    serde_json::from_str(r#"{"id":"00000000-0000-0000-0000-000000000001","name":"items","columns":[["id", "int"], ["name", "text"], ["score", "float"], ["active", "bool"]],"key":"id","format":"parquet"}"#).unwrap()
 }
 fn row(id: i64) -> Row {
     Row::from([
@@ -17,12 +17,6 @@ fn insert(t: &TableDescriptor, row: Row) -> Operation {
     Operation::Insert(RowPayload {
         table_id: t.id,
         row,
-    })
-}
-fn batch(t: &TableDescriptor, rows: Vec<Row>) -> Operation {
-    Operation::InsertMany(BatchPayload {
-        table_id: t.id,
-        rows,
     })
 }
 fn update(t: &TableDescriptor, key: Key, values: Row) -> Operation {
@@ -61,10 +55,9 @@ fn public_mutations_preserve_types_and_return_wire_results() {
         serde_json::Value::Null
     );
     assert_eq!(first.rows, vec![row(1)]);
-    let many = apply(&t, &batch(&t, vec![row(2), row(3)]), first.rows).unwrap();
-    assert!(many.changed);
-    assert_eq!(many.result, MutationResult::Count(2));
-    assert_eq!(serde_json::to_value(&many.result).unwrap(), 2);
+    assert_eq!(serde_json::to_value(MutationResult::Count(2)).unwrap(), 2);
+    let many = apply(&t, &insert(&t, row(2)), first.rows).unwrap();
+    let many = apply(&t, &insert(&t, row(3)), many.rows).unwrap();
     let values = Row::from([
         ("score".into(), Scalar::Float64(1.23456789012345)),
         ("active".into(), Scalar::Bool(true)),
@@ -84,16 +77,15 @@ fn public_mutations_preserve_types_and_return_wire_results() {
 }
 
 #[test]
-fn duplicate_rejection_is_atomic_including_a_late_conflict() {
+fn duplicate_rejection_is_atomic() {
     let t = table();
     let original = vec![row(1)];
-    for op in [
-        insert(&t, row(1)),
-        batch(&t, vec![row(2), row(2)]),
-        batch(&t, vec![row(2), row(1)]),
-    ] {
-        rejects(&t, &op, original.clone(), ErrorCode::Conflict);
-    }
+    rejects(
+        &t,
+        &insert(&t, row(1)),
+        original.clone(),
+        ErrorCode::Conflict,
+    );
     // Failed attempts produce no candidate rows and cannot affect caller data.
     assert_eq!(
         apply(&t, &insert(&t, row(2)), original).unwrap().rows,
@@ -105,7 +97,6 @@ fn duplicate_rejection_is_atomic_including_a_late_conflict() {
 fn missing_and_noop_mutations_report_found_separately_from_changed() {
     let t = table();
     for (op, result) in [
-        (batch(&t, vec![]), MutationResult::Count(0)),
         (
             update(&t, Key::Int64(9), Row::new()),
             MutationResult::Found(false),
@@ -196,7 +187,7 @@ fn validates_public_operations_before_lookup_or_changes() {
     invalid_table.key = "missing".into();
     rejects(
         &invalid_table,
-        &batch(&t, vec![]),
+        &insert(&t, row(1)),
         vec![],
         ErrorCode::ValidationError,
     );
@@ -230,30 +221,11 @@ fn validates_public_operations_before_lookup_or_changes() {
         vec![row(1)],
         ErrorCode::ValidationError,
     );
-    let mut duplicate = row(2);
-    duplicate.insert("name".into(), row(1)["name"].clone());
-    rejects(
-        &strings,
-        &batch(&strings, vec![row(1), duplicate]),
-        vec![],
-        ErrorCode::Conflict,
-    );
 }
 
 #[test]
-fn batch_limit_is_separate_from_table_growth() {
+fn a_table_grows_past_its_former_limit() {
     let t = table();
-    let rows: Vec<_> = (0..MAX_BATCH_ROWS as i64).map(row).collect();
-    assert_eq!(
-        apply(&t, &batch(&t, rows.clone()), vec![])
-            .unwrap()
-            .rows
-            .len(),
-        MAX_BATCH_ROWS
-    );
-    let mut excess = rows;
-    excess.push(row(MAX_BATCH_ROWS as i64));
-    rejects(&t, &batch(&t, excess), vec![], ErrorCode::LimitExceeded);
     const FORMER_TABLE_LIMIT: usize = 100_000;
     let full: Vec<_> = (0..FORMER_TABLE_LIMIT as i64).map(row).collect();
     let applied = apply(&t, &insert(&t, row(-1)), full).unwrap();

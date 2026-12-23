@@ -374,7 +374,7 @@ fn guard<R: BufRead>(
     let nested = |ty: &ColumnType| matches!(ty, ColumnType::List(_) | ColumnType::Record(_));
     let budget = if table.schema.values().any(nested) {
         MAX_INTERNAL_ROW_BYTES
-    } else if table.schema.values().any(|ty| ty.legacy_name().is_none()) {
+    } else if !table.schema.values().all(ColumnType::is_plain) {
         budget.saturating_mul(16)
     } else {
         budget
@@ -492,8 +492,8 @@ mod tests {
         let table: TableDescriptor = serde_json::from_str(
             r#"{
             "id":"00000000-0000-0000-0000-000000000006","name":"items",
-            "schema":{"id":"int64","score":"int64","text":"utf8"},"key":"id",
-            "format":"parquet","nullable_columns":["score","text"]
+            "columns":[["id", "int"], ["score", "int?"], ["text", "text?"]],"key":"id",
+            "format":"parquet"
         }"#,
         )
         .unwrap();

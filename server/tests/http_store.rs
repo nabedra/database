@@ -222,19 +222,18 @@ async fn api_reopens_persisted_partitions_and_preserves_query_and_batch_atomicit
     let (status, created) = request(
         &app,
         "table.create",
-        json!({"name":"items","schema":{"id":"int64","rank":"int64","label":"utf8"},"key":"id","format":"parquet"}),
+        json!({"name":"items","columns":[["id", "int"], ["rank", "int"], ["label", "text"]],"key":"id","format":"parquet"}),
     )
     .await;
     assert_eq!(status, 200);
     let table_id: uuid::Uuid = serde_json::from_value(created["data"]["id"].clone()).unwrap();
-    let rows: Vec<_> = (0..12)
-        .rev()
-        .map(|id| json!({"id":id,"rank":id % 3,"label":format!("row{id}")}))
-        .collect();
+    let ids: Vec<_> = (0..12).rev().collect();
+    let ranks: Vec<_> = ids.iter().map(|id| id % 3).collect();
+    let labels: Vec<_> = ids.iter().map(|id| format!("row{id}")).collect();
     let (insert_status, inserted) = request(
         &app,
         "table.insert_many",
-        json!({"table_id":table_id,"rows":rows}),
+        json!({"table_id":table_id,"columns":["id","rank","label"],"values":[ids,ranks,labels]}),
     )
     .await;
     assert_eq!(insert_status, 200);
@@ -270,12 +269,11 @@ async fn api_reopens_persisted_partitions_and_preserves_query_and_batch_atomicit
         true,
     )
     .unwrap();
-    // The columns are id, label and rank.
     let plan = json!({"version":2,"from":{"table":table_id},"steps":[
-        {"do":"where","all":[["ge",["col",2],["int","1"]]]},
-        {"do":"sort","by":[["desc",["col",2]],["asc",["col",0]]]},
+        {"do":"where","all":[["ge",["col",1],["int","1"]]]},
+        {"do":"sort","by":[["desc",["col",1]],["asc",["col",0]]]},
         {"do":"limit","rows":3},
-        {"do":"select","columns":[["label",["col",1]]]}
+        {"do":"select","columns":[["label",["col",2]]]}
     ]});
     let (status, result) = request(&app, "query.collect", json!({"plan":plan})).await;
     assert_eq!(status, 200);
@@ -285,7 +283,7 @@ async fn api_reopens_persisted_partitions_and_preserves_query_and_batch_atomicit
     let (status, result) = request(
         &app,
         "table.insert_many",
-        json!({"table_id":table_id,"rows":[{"id":12,"rank":2,"label":"must not persist"},{"id":8,"rank":2,"label":"duplicate"}]}),
+        json!({"table_id":table_id,"columns": ["id", "rank", "label"], "values": [[12, 8], [2, 2], ["must not persist", "duplicate"]]}),
     )
     .await;
     assert_eq!(status, 409);

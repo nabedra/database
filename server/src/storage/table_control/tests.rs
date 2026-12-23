@@ -317,7 +317,7 @@ async fn create_candidate(
         None,
         "table.create",
         json!({
-            "name": name, "schema": {"id": "int64"}, "key": "id", "format": "parquet",
+            "name": name, "columns": [["id", "int"]], "key": "id", "format": "parquet",
         }),
     );
     decision.response_body =
@@ -697,7 +697,7 @@ async fn delayed_drop_column_cannot_remove_a_readded_column() {
             request,
             Some(head),
             "table.add_column",
-            json!({"table_id": table, "column": "v", "type": "int64"}),
+            json!({"table_id": table, "column": ["v", "int?"]}),
         )
     };
     let drop = |head, commit, request| {

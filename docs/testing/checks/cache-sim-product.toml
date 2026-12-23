@@ -29,15 +29,19 @@ product_tree() {
 for feature in default olap oltp oltp-backup-s3 cache cache,test-hooks; do
     args=()
     if [[ $feature != default ]]; then args=(--no-default-features --features "$feature"); fi
-    product_tree "$scratch/base/server" normal "${args[@]}" > "$scratch/base.txt"
-    product_tree "$PWD" normal "${args[@]}" > "$scratch/head.txt"
-    diff -u "$scratch/base.txt" "$scratch/head.txt"
+    # The other engines take new crates when their work needs them. The simulator can't add any.
+    if [[ $feature == cache* ]]; then
+        product_tree "$scratch/base/server" normal "${args[@]}" > "$scratch/base.txt"
+        product_tree "$PWD" normal "${args[@]}" > "$scratch/head.txt"
+        diff -u "$scratch/base.txt" "$scratch/head.txt"
+        printf 'Product dependency tree unchanged for %s\n' "$feature"
+    fi
     tree "$PWD" normal,features "${args[@]}" > "$scratch/features.txt"
     if grep -E 'nabedra-(rt|database) feature "sim|nabedra-sim ' "$scratch/features.txt"; then
         echo "Simulation dependency in product features $feature" >&2
         exit 1
     fi
-    printf 'Product dependency tree unchanged for %s\n' "$feature"
+    printf 'No simulation in the product for %s\n' "$feature"
 done
 
 cargo test --locked -j 4 --no-default-features --features cache

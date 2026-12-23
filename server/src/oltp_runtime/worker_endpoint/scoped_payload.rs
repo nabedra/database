@@ -1305,7 +1305,7 @@ impl QueueEndpoint {
         let current = self
             .scoped_payload_placement(session, scope, record.payload_header())
             .await?;
-        scoped_store::validate_terminal_repair(&record, &current).map_err(QueueError::protocol)?;
+        scoped_store::validate_terminal_repair(record, &current).map_err(QueueError::protocol)?;
         let (_, _, section_lengths) = record.terminal_claim().map_err(QueueError::protocol)?;
         Ok(ReceivePlan {
             class: TrafficClass::QueueData,
@@ -1588,12 +1588,10 @@ fn decode_route_key(
     }
     let body_decode = request_decode_budget(body)?;
     let context_decode = json_decode_budget(context)?;
-    let raw_clone = request_raw_clone_bytes(body)?;
     let working = body_decode
         .checked_add(context_decode)
         .and_then(|n| n.checked_mul(4))
         .and_then(|n| n.checked_add(64 << 10))
-        .and_then(|n| n.checked_add(raw_clone))
         .ok_or_else(decode_capacity)?;
     let prepare_working = body_decode
         .checked_mul(4)

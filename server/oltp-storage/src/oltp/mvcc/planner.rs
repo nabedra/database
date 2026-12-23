@@ -3,8 +3,8 @@
 use super::{
     CanonicalJson, Change, MvccKey, PreparedWrite,
     catalog::{
-        CatalogHandle, CatalogRead, IntentRef, NameRecord, OwnedRecord, PinnedCatalog, PointCatalog, RouteRead,
-        RoutingPage, RoutingRoot, ShardRoute, TableRecord, decode_record,
+        CatalogHandle, CatalogRead, IntentRef, NameRecord, OwnedRecord, PinnedCatalog,
+        PointCatalog, RouteRead, RoutingPage, RoutingRoot, ShardRoute, TableRecord, decode_record,
     },
     store::{
         ParticipantHandle,
@@ -40,8 +40,7 @@ use query::schedule::QueryScheduler;
 mod query_metrics;
 #[doc(hidden)]
 pub mod split;
-pub type ResolveFuture<'a, T> =
-    Pin<Box<dyn Future<Output = Result<T, ProtocolError>> + Send + 'a>>;
+pub type ResolveFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, ProtocolError>> + Send + 'a>>;
 pub trait ParticipantResolver: Send + Sync {
     fn participant<'a>(
         &'a self,
@@ -223,21 +222,15 @@ impl NativePlanner {
         owner: Arc<crate::oltp::pool::ScratchLease>,
         point: Option<&PointCatalog>,
     ) -> Result<PlannedOperation, PlanError> {
-        let operation = self
+        let (operation, encoded) = self
             .cpu(owner.clone(), move || {
                 operation.validate_oltp()?;
                 operation.validate()?;
-                Ok(operation)
-            })
-            .await?;
-        let encoded_operation = self
-            .cpu(owner.clone(), move || {
                 let bytes =
                     crate::oltp::query::check_body(&operation, super::MAX_FIXED_COMMAND_BYTES)?;
                 Ok((operation, bytes))
             })
             .await?;
-        let (operation, encoded) = encoded_operation;
         let owner = self.catalog.resources().ensure_scratch_budget(
             owner,
             encoded
@@ -255,29 +248,30 @@ impl NativePlanner {
             Operation::Describe(payload) => {
                 let (_, table) = value(self.catalog.describe_name(pin, &payload.name).await?)?;
                 let table = table.ok_or_else(not_found)?;
-                return Ok(PlannedOperation::Read(self.catalog.resources().encode(
-                    &*described(&table.descriptor),
-                    protocol::MAX_BODY_BYTES - 128,
-                )?));
+                return Ok(PlannedOperation::Read(
+                    self.catalog
+                        .resources()
+                        .encode(&table.descriptor, protocol::MAX_BODY_BYTES - 128)?,
+                ));
             }
             Operation::List(_) => return self.list(pin, owner).await.map(PlannedOperation::Read),
             _ => {}
         }
         let id = table_id(&operation).ok_or_else(not_found)?;
         let operation = match operation {
-            Operation::CollectPlan(query) => {
+            Operation::Collect(query) => {
                 return self
                     .collect(self.reading(pin, id, &query, request).await?, query, owner)
                     .await
                     .map(PlannedOperation::Read);
             }
-            Operation::CountPlan(query) => {
+            Operation::Count(query) => {
                 return self
                     .count(self.reading(pin, id, &query, request).await?, query, owner)
                     .await
                     .map(PlannedOperation::Read);
             }
-            Operation::ExplainPlan(query) => {
+            Operation::Explain(query) => {
                 return self
                     .explain(self.reading(pin, id, &query, request).await?, query, owner)
                     .await
@@ -350,7 +344,7 @@ impl NativePlanner {
             let rows = match operation {
                 Operation::Insert(p) => vec![(p.row, true)],
                 Operation::Upsert(p) => vec![(p.row, false)],
-                Operation::InsertMany(p) => {
+                Operation::InsertRows(p) => {
                     result = serde_json::json!(p.rows.len());
                     p.rows.into_iter().map(|r| (r, true)).collect()
                 }
@@ -416,8 +410,9 @@ impl NativePlanner {
                     Vec::new()
                 }
                 Operation::Delete(p) => {
-                    let (participant, group) =
-                        self.mutation_route(pin, id, &p.key, &mut metadata, None).await?;
+                    let (participant, group) = self
+                        .mutation_route(pin, id, &p.key, &mut metadata, None)
+                        .await?;
                     let (expected, row) = self.row_on(pin, id, &p.key, &participant).await?;
                     let found = row.is_some();
                     result = serde_json::Value::Bool(found);
@@ -483,8 +478,9 @@ impl NativePlanner {
                         failure(ErrorCode::Conflict, "duplicate primary key in batch").into(),
                     );
                 }
-                let (participant, group) =
-                    self.mutation_route(pin, id, &key, &mut metadata, None).await?;
+                let (participant, group) = self
+                    .mutation_route(pin, id, &key, &mut metadata, None)
+                    .await?;
                 // Bound both native request ownership and its escaped JSON wire
                 // encoding. Oversized individual keys retain the scalar path.
                 let cost = match &key {
@@ -640,7 +636,7 @@ impl NativePlanner {
         let descriptor = TableDescriptor {
             id,
             name: payload.name,
-            schema: payload.schema.into_declared(),
+            schema: payload.schema,
             key: payload.key,
             format: payload.format,
             nullable_columns: payload.nullable_columns,
@@ -705,7 +701,6 @@ impl NativePlanner {
         let planned = async {
             // A new lifecycle, so a request that captured the old columns can't commit with them.
             let mut record = table.with_lifecycle(txn.request_id);
-            record.descriptor = described(&table.descriptor).into_owned();
             record
                 .descriptor
                 .schema
@@ -781,9 +776,8 @@ impl NativePlanner {
             .await?;
         let planned = async {
             let epochs = self.catalog.participant().epochs().await?;
-            let name =
-                nabedra_oltp_types::types::Text::try_from(table.descriptor.name.as_str())
-                    .map_err(|_| not_found())?;
+            let name = nabedra_oltp_types::types::Text::try_from(table.descriptor.name.as_str())
+                .map_err(|_| not_found())?;
             let (name_version, name_record) = value(
                 self.catalog
                     .read::<NameRecord>(pin, MvccKey::CatalogName { name: name.clone() })
@@ -901,8 +895,17 @@ impl NativePlanner {
             )
             .into());
         }
-        self.guard_at(pin, txn, request, table_id, lifecycle_version, schema_epoch, mode, current)
-            .await
+        self.guard_at(
+            pin,
+            txn,
+            request,
+            table_id,
+            lifecycle_version,
+            schema_epoch,
+            mode,
+            current,
+        )
+        .await
     }
 
     async fn guard_at(
@@ -916,7 +919,15 @@ impl NativePlanner {
         mode: GuardMode,
         authority: nabedra_oltp_types::types::Authority,
     ) -> Result<VerifiedLifecycleGuard, PlanError> {
-        let binding = self.lifecycle_binding(pin, txn, request, table_id, lifecycle_version, schema_epoch, authority);
+        let binding = self.lifecycle_binding(
+            pin,
+            txn,
+            request,
+            table_id,
+            lifecycle_version,
+            schema_epoch,
+            authority,
+        );
         #[cfg(any(test, feature = "test-hooks"))]
         crate::oltp::test_hooks::index_faults::observe_lifecycle(&binding);
         self.catalog
@@ -977,7 +988,10 @@ impl NativePlanner {
                     && point.table.descriptor.id == table_id
                     && page.shards[*index].contains_key(key)
                 {
-                    return Ok(RouteRead::Route { page: page.clone(), index: *index });
+                    return Ok(RouteRead::Route {
+                        page: page.clone(),
+                        index: *index,
+                    });
                 }
                 self.catalog
                     .route_pages(pin, table_id, key, point.first_page)
@@ -1222,16 +1236,6 @@ fn value<T>(
 pub fn primary_key_of(column: &str, row: &Row) -> Key {
     crate::oltp::codec::scalar_key(&row[column])
 }
-/// A table as clients see it. One from before the `columns` form is stored without an order, and it
-/// answers in that form too.
-pub(super) fn described(table: &TableDescriptor) -> Cow<'_, TableDescriptor> {
-    if table.schema.is_declared() {
-        return Cow::Borrowed(table);
-    }
-    let mut table = table.clone();
-    table.schema = std::mem::take(&mut table.schema).into_declared();
-    Cow::Owned(table)
-}
 /// A row with every column of its table. A stored one can lack those that are empty.
 pub fn whole_row<'a>(table: &TableDescriptor, row: &'a Row) -> Cow<'a, Row> {
     if row.len() == table.schema.len() {
@@ -1257,12 +1261,10 @@ fn table_id(op: &Operation) -> Option<Uuid> {
         Operation::Drop(p) => Some(p.table_id),
         Operation::AddColumn(p) => Some(p.table_id),
         Operation::Insert(p) | Operation::Upsert(p) => Some(p.table_id),
-        Operation::InsertMany(p) => Some(p.table_id),
+        Operation::InsertRows(p) => Some(p.table_id),
         Operation::Get(p) | Operation::Delete(p) => Some(p.table_id),
         Operation::Update(p) => Some(p.table_id),
-        Operation::CollectPlan(p)
-        | Operation::CountPlan(p)
-        | Operation::ExplainPlan(p) => p.table(),
+        Operation::Collect(p) | Operation::Count(p) | Operation::Explain(p) => p.table(),
         // The rest names no table, or `validate_oltp` refused it.
         _ => None,
     }

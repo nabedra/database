@@ -179,11 +179,11 @@ test("values that don't fit are refused before anything is sent", async t => {
     [{ price: 1.555 }, /"price" is decimal\(12,2\), and 1.555 in row 1 doesn't fit/], [{ price: true }, /"price" is a decimal, and row 1 has true/],
     [{ country: null }, /"country" can't be empty in row 1/], [{ at: "yesterday" }, /"at" is a timestamp, and row 1 has "yesterday"/],
     [{ tags: "new" }, /"tags" is a list/], [{ contry: "ES" }, /orders has no column "contry", which row 1 has. Did you mean "country"\?/],
-  ]) await assert.rejects(made.insert({ ...one, ...change }), { name: "QueryError", message })
+  ]) await assert.rejects(made.insert({ ...one, ...change }), { name: "ValidationError", message })
   await assert.rejects(made.insertMany(Array(10_001).fill(one)), LimitExceededError)
   assert.equal(await made.insertMany([]), 0)
-  await assert.rejects(made.insert(), { name: "QueryError", message: "insert() needs a row. Write insert({ ... })." })
-  await assert.rejects(made.insert([one]), { name: "QueryError", message: "insert() takes rows, not a list. Write insertMany(rows)." })
+  await assert.rejects(made.insert(), { name: "ValidationError", message: "insert() needs a row. Write insert({ ... })." })
+  await assert.rejects(made.insert([one]), { name: "ValidationError", message: "insert() takes rows, not a list. Write insertMany(rows)." })
   assert.equal(seen.length, 1)
   answers["table.insert_many"] = 5n
   await assert.rejects(made.insert(one), UnknownOutcomeError)

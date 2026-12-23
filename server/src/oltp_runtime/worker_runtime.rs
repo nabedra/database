@@ -1298,11 +1298,6 @@ impl WorkerRuntime {
                 let budget = crate::oltp::mvcc::request_decode_budget(body.as_ref())?
                     .checked_mul(4)
                     .and_then(|n| n.checked_add(64 << 10))
-                    .and_then(|n| {
-                        super::worker_endpoint::request_raw_clone_bytes(body.as_ref())
-                            .ok()
-                            .and_then(|extra| n.checked_add(extra))
-                    })
                     .ok_or_else(unknown)?;
                 let owner = Arc::new(resources.reserve_scratch(ByteClass::Data, budget)?);
                 let request = protocol::parse_oltp_request(body.as_ref())?;

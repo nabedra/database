@@ -83,9 +83,6 @@ class BenchmarkCluster(LoadCluster):
             return self.read_object('catalog.json')['commit_id']
         return self.read_object(f'table-control/heads/{table.describe().id}.json')['decision_head']
 
-    def wire_count(self, rows):
-        return str(rows) if self.catalog_format >= 8 else rows
-
     def partitions(self, table, row_count):
         if self.catalog_format < 7:
             catalog = self.read_object('catalog.json')
@@ -95,7 +92,7 @@ class BenchmarkCluster(LoadCluster):
         # can remain in storage after a write.
         identity = str(uuid.uuid4())
         status, reply = self.operation('query.count', plan(table.describe().id), identity)
-        assert status == 200 and reply['data'] == self.wire_count(row_count), (status, reply)
+        assert status == 200 and reply['data'] == row_count, (status, reply)
         files = {}
         for record in self.traces(identity):
             if record.get('task') == 'count' and record.get('status') == 200:
@@ -164,7 +161,7 @@ def ordinary_work(cluster, table, rows, rate, first_batch, stop):
             expected = vars(rows[index])
         else:
             payload = plan(table_id)
-            expected = cluster.wire_count(len(rows))
+            expected = len(rows)
         submitted = time.monotonic()
         identity = str(uuid.uuid4())
         envelope = {'request_id': identity, 'operation': operation, 'payload': payload}

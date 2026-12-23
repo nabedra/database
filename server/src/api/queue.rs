@@ -321,9 +321,9 @@ impl LocalQueue {
                     .await?
             } else {
                 match crate::protocol::parse_request(&bytes)?.operation {
-                    operation @ (Operation::CollectPlan(_)
-                    | Operation::CountPlan(_)
-                    | Operation::ExplainPlan(_)) => {
+                    operation @ (Operation::Collect(_)
+                    | Operation::Count(_)
+                    | Operation::Explain(_)) => {
                         let answer = || {
                             let operation = operation.clone();
                             self.streams
@@ -798,7 +798,7 @@ mod tests {
                     "table.create",
                     json!({
                         "name": "events", "key": "id", "format": "parquet",
-                        "schema": {"id": "int64", "country": "utf8"}
+                        "columns": [["id", "int"], ["country", "text"]]
                     }),
                 ),
                 fence,
@@ -816,7 +816,7 @@ mod tests {
                     "table.insert_many",
                     json!({
                         "table_id": table_id,
-                        "rows": [{"id": 1, "country": "ES"}, {"id": 2, "country": "ES"}]
+                        "columns": ["id", "country"], "values": [[1, 2], ["ES", "ES"]]
                     }),
                 ),
                 fence,
@@ -828,11 +828,11 @@ mod tests {
 
         let plan = |steps| json!({"version": 2, "from": {"table": table_id}, "steps": steps});
         let projection = plan(json!([
-            {"do": "select", "columns": [["id", ["col", 1]]]},
+            {"do": "select", "columns": [["id", ["col", 0]]]},
             {"do": "sort", "by": [["asc", ["col", 0]]]}
         ]));
         let grouped = plan(json!([
-            {"do": "select", "columns": [["country", ["col", 0]], ["events", ["count_rows"]]]}
+            {"do": "select", "columns": [["country", ["col", 1]], ["events", ["count_rows"]]]}
         ]));
         // All admissions complete on this runtime turn, before the queued
         // actors can start and release their initial receipt reservations.
@@ -1159,7 +1159,7 @@ mod tests {
         let create = |request_id, name| {
             serde_json::to_vec(&serde_json::json!({
                 "request_id": request_id, "operation": "table.create",
-                "payload": {"name": name, "schema": {"id": "int64"}, "key": "id", "format": "parquet"}
+                "payload": {"name": name, "columns": [["id", "int"]], "key": "id", "format": "parquet"}
             }))
             .unwrap()
         };
@@ -1246,7 +1246,7 @@ mod tests {
         let create = engine.execute_table_request(
             &request(
                 nabedra_rt::ids::uuid_v4(), "table.create",
-                serde_json::json!({"name":"retired", "key":"id", "format":"parquet", "schema":{"id":"int64"}}),
+                serde_json::json!({"name":"retired", "key":"id", "format":"parquet", "columns":[["id", "int"]]}),
             ), fence, None,
         ).await.unwrap();
         assert_eq!(create.status, 200);

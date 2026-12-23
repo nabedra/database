@@ -11,7 +11,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
-#[cfg(any(test, feature = "s3"))]
+#[cfg(feature = "s3")]
 const CEILING: u64 = 64 << 20;
 /// What one part of a file takes besides its bytes.
 const EACH: usize = 512;
@@ -46,12 +46,12 @@ fn size(name: &str, bytes: &Bytes) -> usize {
 }
 
 impl KeptFiles {
-    #[cfg(any(test, feature = "s3"))]
+    #[cfg(feature = "s3")]
     pub fn envelope(total: u64, headroom: u64) -> u64 {
         CEILING.min(total / 8).min(headroom)
     }
 
-    #[cfg(any(test, feature = "s3"))]
+    #[cfg(feature = "s3")]
     pub fn new(charge: MemoryCharge) -> Arc<Self> {
         Arc::new(Self {
             limit: usize::try_from(charge.bytes()).unwrap_or(usize::MAX),

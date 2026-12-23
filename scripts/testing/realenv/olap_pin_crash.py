@@ -93,12 +93,14 @@ def exercise(cluster):
     table_handle = db.create_table(MidRead)
     table = table_handle.describe().id
     rng = random.Random(1701)
-    rows = [MidRead(id=key, text=base64.b64encode(rng.randbytes(8192)).decode('ascii'))
+    # Two rows go in each file of 4 KiB. The first batch ends inside the first file. The second one looks
+    # whether more rows come after it, and for that it needs the second file.
+    rows = [MidRead(id=key, text=base64.b64encode(rng.randbytes(1200)).decode('ascii'))
             for key in range(4)]
     assert table_handle.insert_many(rows) == len(rows)
     prefix = f'customer/tables/{table}/'
     parquet_keys = {key for key in cluster.objects(prefix) if key.endswith('.parquet')}
-    assert len(parquet_keys) == len(rows)
+    assert len(parquet_keys) == len(rows) // 2, parquet_keys
 
     def fetch(method, path, body=None):
         return request(cluster.url, method, path, TOKEN, body)

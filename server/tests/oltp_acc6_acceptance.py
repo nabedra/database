@@ -74,7 +74,7 @@ def o02(binary, test_executable):
         original = json.loads(manifest.read_text())
         for field, foreign, diagnostic in (
                 ('engine', 'olap', 'identity mismatch'),
-                ('pool_format_version', 1, 'pool_format_version 1')):
+                ('pool_format_version', 2, 'pool_format_version 2')):
             changed = json.dumps({**original, field: foreign})
             manifest.write_text(changed)
             refused = subprocess.run(
@@ -100,7 +100,13 @@ def o02(binary, test_executable):
                   'Manifest checks ran. Cross-engine worker startup needs the installed OLAP binary.', 'not-run')
         return
     with OlapServer(olap_binary) as olap, cluster_process(binary, test_executable, 'o02-enrollment') as cluster:
-        olap_bootstrap, = [path for path in olap.root.glob('nabedra-*/*.json') if path.name != 'api.json']
+        # `serve` runs an OLAP machine without a file like this, but the worker command still takes one.
+        olap_bootstrap = olap.root / 'worker.json'
+        write_json(olap_bootstrap, {
+            'version': 1, 'cluster_id': uid(), 'node_id': uid(), 'request_id': None, 'listen': '127.0.0.1:0',
+            'operation_slots': 2, 'partition_slots': 2, 'queue_size': 4, 'partition_size': '4 KiB',
+            'api_urls': [olap.url], 'advertise_url': 'http://127.0.0.1:1', 'tls': None, 'enrollment_token': uid(),
+            'storage': {**olap.storage, 'options': {**olap.storage['options'], 'namespace': olap.namespace}}}, mode=0o600)
         oltp_bootstrap = cluster.root / f'{WORKERS[0]}.json'
         for engine_binary, foreign_bootstrap, diagnostic in (
                 (binary, olap_bootstrap, 'registered worker configuration invalid'),

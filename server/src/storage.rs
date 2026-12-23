@@ -594,7 +594,7 @@ impl<B: ObjectStore> Storage<B> {
                 format_version: u32,
             }
             if decision::object::<Version>(&object.bytes, MAX_CATALOG_BYTES)
-                .is_ok_and(|version| matches!(version.format_version, 7 | TABLE_NAMESPACE_FORMAT))
+                .is_ok_and(|version| (7..=TABLE_NAMESPACE_FORMAT).contains(&version.format_version))
             {
                 Err(StorageError::UnsupportedCatalog)
             } else {

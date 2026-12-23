@@ -6,8 +6,8 @@ use crate::{
     types::{Digest, Page, Text},
 };
 use nabedra_protocol::protocol::{
-    ColumnType, ErrorCode, ErrorResponse, Outcome, ProtocolError, Schema, SuccessResponse,
-    TableDescriptor, TableFormat,
+    ErrorCode, ErrorResponse, Outcome, ProtocolError, SuccessResponse, TableDescriptor,
+    TableFormat, Typed,
 };
 use nabedra_resources::memory::ScratchLease;
 use serde::{Deserialize, Serialize};
@@ -31,29 +31,15 @@ impl Eq for ReplyOwner {}
 #[serde(deny_unknown_fields)]
 pub struct OutcomeColumn {
     name: Text<64>,
-    #[serde(
-        serialize_with = "column_type_name",
-        deserialize_with = "bounded_column_type"
-    )]
-    ty: ColumnType,
-    /// Whether it can be empty.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    nullable: bool,
+    #[serde(deserialize_with = "bounded_column_type")]
+    ty: Typed,
 }
-fn column_type_name<S: serde::Serializer>(
-    ty: &ColumnType,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    ty.legacy_name()
-        .ok_or_else(|| serde::ser::Error::custom("invalid bounded column type"))?
-        .serialize(serializer)
-}
+/// The longest type that a table of this engine can have is `float?`.
 fn bounded_column_type<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
-) -> Result<ColumnType, D::Error> {
-    let ty = Text::<7>::deserialize(deserializer)?;
-    ColumnType::from_legacy_name(ty.as_str())
-        .ok_or_else(|| serde::de::Error::custom("invalid bounded column type"))
+) -> Result<Typed, D::Error> {
+    let ty = Text::<6>::deserialize(deserializer)?;
+    Typed::parse(ty.as_str()).map_err(|_| serde::de::Error::custom("invalid bounded column type"))
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -61,10 +47,7 @@ pub struct OutcomeTable {
     id: uuid::Uuid,
     name: Text<64>,
     key: Text<64>,
-    schema: Page<OutcomeColumn>,
-    /// Whether the table was created with `columns`, which have an order.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    declared: bool,
+    columns: Page<OutcomeColumn>,
     #[serde(skip)]
     owner: ReplyOwner,
 }
@@ -143,18 +126,16 @@ impl MutationOutcome {
                 let created = OutcomeTable {
                     owner: ReplyOwner::default(),
                     id: table.id,
-                    name: Text::new(table.name).map_err(|_| invalid())?,
-                    key: Text::new(table.key).map_err(|_| invalid())?,
-                    declared: table.schema.is_declared(),
-                    schema: Page::new(
+                    name: Text::new(table.name.clone()).map_err(|_| invalid())?,
+                    key: Text::new(table.key.clone()).map_err(|_| invalid())?,
+                    columns: Page::new(
                         table
                             .schema
                             .iter()
                             .map(|(name, ty)| {
                                 Ok(OutcomeColumn {
                                     name: Text::new(name.clone()).map_err(|_| invalid())?,
-                                    ty: ty.clone(),
-                                    nullable: table.nullable_columns.contains(name),
+                                    ty: ty.clone().with(table.is_nullable(name)),
                                 })
                             })
                             .collect::<Result<_, ProtocolError>>()?,
@@ -181,9 +162,9 @@ impl MutationOutcome {
             Self::Success(MutationValue::Created(table)) => {
                 table.name.capacity_bytes()
                     + table.key.capacity_bytes()
-                    + table.schema.capacity() * std::mem::size_of::<OutcomeColumn>()
+                    + table.columns.capacity() * std::mem::size_of::<OutcomeColumn>()
                     + table
-                        .schema
+                        .columns
                         .iter()
                         .map(|column| column.name.capacity_bytes())
                         .sum::<usize>()
@@ -212,37 +193,29 @@ impl MutationOutcome {
 }
 impl OutcomeTable {
     fn descriptor(&self) -> Result<TableDescriptor, ProtocolError> {
-        let columns = self
-            .schema
-            .iter()
-            .map(|column| (column.name.as_str().to_owned(), column.ty.clone()));
-        let schema = if self.declared {
-            Schema::declared(columns.collect()).ok_or_else(invalid)?
-        } else {
-            if !self
-                .schema
-                .iter()
-                .is_sorted_by(|a, b| a.name.as_str() < b.name.as_str())
-            {
-                return Err(invalid());
-            }
-            columns.collect()
-        };
         let descriptor = TableDescriptor {
             id: self.id,
             name: self.name.as_str().to_owned(),
             key: self.key.as_str().to_owned(),
             format: TableFormat::Parquet,
-            schema,
-            nullable_columns: self
-                .schema
+            schema: self
+                .columns
                 .iter()
-                .filter(|column| column.nullable)
+                .map(|column| (column.name.as_str().to_owned(), column.ty.ty.clone()))
+                .collect(),
+            nullable_columns: self
+                .columns
+                .iter()
+                .filter(|column| column.ty.nullable)
                 .map(|column| column.name.as_str().to_owned())
                 .collect(),
             column_ids: BTreeMap::new(),
         };
         descriptor.validate()?;
+        // A column named twice would leave fewer than are stored.
+        if descriptor.schema.len() != self.columns.len() {
+            return Err(invalid());
+        }
         Ok(descriptor)
     }
 }

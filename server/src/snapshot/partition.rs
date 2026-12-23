@@ -122,7 +122,7 @@ fn encode_range(
         .validate(table.key_type())
         .map_err(|_| invalid_range())?;
     // The estimates for rows know the four types that rows were made for.
-    let plain = table.schema.values().all(|ty| ty.legacy_name().is_some());
+    let plain = table.schema.values().all(protocol::ColumnType::is_plain);
     for row in &rows {
         protocol::validate_row(row, table, RowMode::Complete)?;
         payload = row_values_bytes(table, payload, row)?;

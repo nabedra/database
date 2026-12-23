@@ -1,19 +1,19 @@
 # name: empty/empty_results
 
 statement ok
-{"op":"table.create","name":"t","schema":{"id":"int64","v":"utf8"},"key":"id","format":"parquet"}
+{"op":"table.create","name":"t","columns":[["id","int"],["v","text"]],"key":"id","format":"parquet"}
 
 query nosort
-{"op":"query.collect","table":"t"}
+{"op":"query.collect","table":"t","steps":[{"do":"sort","by":[["asc",["col",0]]]}]}
 ----
 
 query nosort
-{"op":"query.count","table":"t"}
+{"op":"query.count","table":"t","steps":[]}
 ----
 0
 
 query rowsort hash
-{"op":"query.collect","table":"t"}
+{"op":"query.collect","table":"t","steps":[]}
 ----
 0 values hashing to e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
 
@@ -31,25 +31,14 @@ query nosort
 ----
 false
 
-skipif standalone and fixed-cluster OLAP explain disagree on the partition footer
-explain
-{"op":"query.explain","table":"t"}
-----
-scan t (<uuid>)
-filter none
-sort id ASC (primary key)
-limit none
-projection all
-partitions 0; worker execution
-
 statement ok
 {"op":"table.insert","table":"t","row":{"id":1,"v":"only"}}
 
 query nosort
-{"op":"query.collect","table":"t","filter":{"op":"ne","column":"v","value":"only"}}
+{"op":"query.collect","table":"t","steps":[{"do":"where","all":[["ne",["col",1],["text","only"]]]},{"do":"sort","by":[["asc",["col",0]]]}]}
 ----
 
 query nosort
-{"op":"query.count","table":"t","filter":{"op":"gt","column":"id","value":1}}
+{"op":"query.count","table":"t","steps":[{"do":"where","all":[["gt",["col",0],["int","1"]]]}]}
 ----
 0

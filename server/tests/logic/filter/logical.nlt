@@ -1,38 +1,38 @@
 # name: filter/logical
 
 statement ok
-{"op":"table.create","name":"n","schema":{"id":"int64","x":"int64","s":"utf8","f":"float64","b":"bool"},"key":"id","format":"parquet"}
+{"op":"table.create","name":"n","columns":[["id","int"],["x","int"],["s","text"],["f","float"],["b","bool"]],"key":"id","format":"parquet"}
 
 statement ok
-{"op":"table.insert_many","table":"n","rows":[{"id":1,"x":-5,"s":"apple","f":-0.0,"b":true},{"id":2,"x":0,"s":"Banana","f":0.0,"b":false},{"id":3,"x":5,"s":"cherry","f":2.5,"b":true},{"id":4,"x":5,"s":"apple pie","f":-3.75,"b":false},{"id":5,"x":9223372036854775807,"s":"","f":1e-7,"b":true},{"id":6,"x":-9223372036854775808,"s":"Ünïcode","f":1e300,"b":false}]}
+{"op":"table.insert_many","table":"n","columns":["id","x","s","f","b"],"values":[[1,2,3,4,5,6],[-5,0,5,5,9223372036854775807,-9223372036854775808],["apple","Banana","cherry","apple pie","","Ünïcode"],[-0.0,0.0,2.5,-3.75,1e-7,1e300],[true,false,true,false,true,false]]}
 
 query rowsort
-{"op":"query.collect","table":"n","select":["id"],"filter":{"op":"and","args":[{"op":"eq","column":"b","value":true},{"op":"gt","column":"x","value":0}]}}
+{"op":"query.collect","table":"n","steps":[{"do":"where","all":[["and",["eq",["col",4],["bool",true]],["gt",["col",1],["int","0"]]]]},{"do":"select","columns":[["id",["col",0]]]}]}
 ----
 3
 5
 
 query rowsort
-{"op":"query.collect","table":"n","select":["id"],"filter":{"op":"or","args":[{"op":"eq","column":"s","value":"apple"},{"op":"eq","column":"s","value":"cherry"}]}}
+{"op":"query.collect","table":"n","steps":[{"do":"where","all":[["or",["eq",["col",2],["text","apple"]],["eq",["col",2],["text","cherry"]]]]},{"do":"select","columns":[["id",["col",0]]]}]}
 ----
 1
 3
 
 query rowsort
-{"op":"query.collect","table":"n","select":["id"],"filter":{"op":"not","arg":{"op":"eq","column":"b","value":true}}}
+{"op":"query.collect","table":"n","steps":[{"do":"where","all":[["not",["eq",["col",4],["bool",true]]]]},{"do":"select","columns":[["id",["col",0]]]}]}
 ----
 2
 4
 6
 
 query rowsort
-{"op":"query.collect","table":"n","select":["id"],"filter":{"op":"and","args":[{"op":"eq","column":"x","value":5}]}}
+{"op":"query.collect","table":"n","steps":[{"do":"where","all":[["eq",["col",1],["int","5"]]]},{"do":"select","columns":[["id",["col",0]]]}]}
 ----
 3
 4
 
 query rowsort
-{"op":"query.collect","table":"n","select":["id"],"filter":{"op":"or","args":[{"op":"and","args":[{"op":"ge","column":"x","value":0},{"op":"le","column":"x","value":5}]},{"op":"not","arg":{"op":"ne","column":"id","value":6}}]}}
+{"op":"query.collect","table":"n","steps":[{"do":"where","all":[["or",["and",["ge",["col",1],["int","0"]],["le",["col",1],["int","5"]]],["not",["ne",["col",0],["int","6"]]]]]},{"do":"select","columns":[["id",["col",0]]]}]}
 ----
 2
 3
@@ -40,16 +40,16 @@ query rowsort
 6
 
 query rowsort
-{"op":"query.collect","table":"n","select":["id"],"filter":{"op":"not","arg":{"op":"not","arg":{"op":"lt","column":"f","value":0.0}}}}
+{"op":"query.collect","table":"n","steps":[{"do":"where","all":[["not",["not",["lt",["col",3],["float",0.0]]]]]},{"do":"select","columns":[["id",["col",0]]]}]}
 ----
 4
 
 query rowsort
-{"op":"query.collect","table":"n","select":["id"],"filter":{"op":"and","args":[{"op":"eq","column":"x","value":5},{"op":"ne","column":"x","value":5}]}}
+{"op":"query.collect","table":"n","steps":[{"do":"where","all":[["and",["eq",["col",1],["int","5"]],["ne",["col",1],["int","5"]]]]},{"do":"select","columns":[["id",["col",0]]]}]}
 ----
 
 statement error validation_error
-{"op":"query.collect","table":"n","filter":{"op":"xor","args":[{"op":"eq","column":"x","value":5}]}}
+{"op":"query.collect","table":"n","steps":[{"do":"where","all":[["xor",["eq",["col",1],["int","5"]]]]}]}
 
 statement error validation_error
-{"op":"query.collect","table":"n","filter":{"op":"not","args":[{"op":"eq","column":"x","value":5}]}}
+{"op":"query.collect","table":"n","steps":[{"do":"where","all":[["not"]]}]}

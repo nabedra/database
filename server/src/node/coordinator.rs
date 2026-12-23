@@ -552,7 +552,7 @@ pub(super) async fn execute(
             .max_workers_per_request as usize,
         mutation,
     };
-    let count = matches!(&request.operation, Operation::CountPlan(_));
+    let count = matches!(&request.operation, Operation::Count(_));
     let result = execute_inner(&peers, record, request, &bytes, lease).await;
     if count && let Err(error) = &result {
         super::count_failure(record.request_id, None, "coordinator_execute", error.code);
@@ -622,7 +622,7 @@ async fn execute_inner(
             let exported = engine::export(store, pool, &p, pin, target, Some(&scans));
             ExecuteResult::Exported(Box::pin(exported).await?)
         }
-        op @ (Operation::CollectPlan(_) | Operation::CountPlan(_) | Operation::ExplainPlan(_)) => {
+        op @ (Operation::Collect(_) | Operation::Count(_) | Operation::Explain(_)) => {
             let pins = super::queue_runtime::request_reader_pins(record, &storage).await?;
             let scans = Scans {
                 peers,
@@ -650,9 +650,6 @@ async fn execute_inner(
                 .pop()
                 .ok_or_else(unavailable)?;
             return get(peers, &storage, &pin, id, payload, lease).await;
-        }
-        Operation::Collect(_) | Operation::Count(_) | Operation::Explain(_) => {
-            return Err(engine::plan::expected_plan());
         }
         _ => return Err(invalid()),
     };
@@ -1284,7 +1281,7 @@ async fn write_shards(
     lease: &mut PayloadLease,
 ) -> Result<(RangeIndexHead, engine::MutationResult)> {
     let table = &snapshot.descriptor;
-    engine::validate_row_mutation(table, &operation)?;
+    operation.validate_for_table(table)?;
     if !table.is_keyed() {
         let pool = &peers.worker.cpu;
         let target = partition_size(peers)?;
@@ -1455,51 +1452,6 @@ async fn plan_write(
     let mut tasks = Vec::new();
     let batch_len = match operation {
         Operation::InsertMany(p) => {
-            let n = p.rows.len();
-            let mut rows: Vec<_> = p
-                .rows
-                .into_iter()
-                .map(|row| (engine::row_key(table, &row), row))
-                .collect();
-            rows.sort_unstable_by(|(a, _), (b, _)| match (a, b) {
-                (protocol::Key::Int64(a), protocol::Key::Int64(b)) => a.cmp(b),
-                (protocol::Key::Utf8(a), protocol::Key::Utf8(b)) => a.cmp(b),
-                _ => unreachable!("validated primary key type"),
-            });
-            let mut located: Option<LocatedShard> = None;
-            let mut batch = Vec::new();
-            for (key, row) in rows {
-                let routed = located.as_ref().is_some_and(|shard| {
-                    shard.shard.file.range.contains(&key, index.head().key_type) == Ok(true)
-                });
-                if !routed && !index.head().is_empty() {
-                    if !batch.is_empty() {
-                        let mutation = RowMutation::InsertMany(protocol::BatchPayload {
-                            table_id: table.id,
-                            rows: std::mem::take(&mut batch),
-                        });
-                        tasks.push(task(located.take(), mutation)?);
-                    }
-                    located = Some(
-                        index
-                            .route(&key)
-                            .await
-                            .map_err(storage_error)?
-                            .ok_or_else(unavailable)?,
-                    );
-                }
-                batch.push(row);
-            }
-            if !batch.is_empty() {
-                let mutation = RowMutation::InsertMany(protocol::BatchPayload {
-                    table_id: table.id,
-                    rows: batch,
-                });
-                tasks.push(task(located, mutation)?);
-            }
-            Some(n)
-        }
-        Operation::InsertColumns(p) => {
             let rows = crate::columns::read_rows_by_column(table, &p)?;
             let count = rows.batch.num_rows();
             let mut start = 0;
@@ -1530,7 +1482,7 @@ async fn plan_write(
             let pieces = rows.pieces(&p, tasks_of.iter().map(|(_, rows)| rows.clone()))?;
             for ((located, range), insert) in tasks_of.into_iter().zip(pieces) {
                 let payload = snapshot::batch_payload(table, &rows.batch, range.start, range.end)?;
-                let mutation = RowMutation::InsertColumns(job::ColumnsMutation {
+                let mutation = RowMutation::InsertMany(job::ColumnsMutation {
                     rows: range.len() as u64,
                     payload_bytes: payload as u64,
                     insert,

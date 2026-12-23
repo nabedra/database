@@ -355,7 +355,7 @@ impl ValidatedResponse {
 fn initial_read_reservation(operation: &protocol::Operation) -> Option<usize> {
     use protocol::Operation;
     match operation {
-        Operation::CountPlan(_) | Operation::ExplainPlan(_) => Some(SMALL_RESULT_BYTES),
+        Operation::Count(_) | Operation::Explain(_) => Some(SMALL_RESULT_BYTES),
         operation if !operation.is_mutation() => Some(MIN_VARIABLE_RESULT_BYTES),
         _ => None,
     }

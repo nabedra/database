@@ -215,13 +215,12 @@ fn descriptor(table: Uuid) -> TableDescriptor {
     TableDescriptor {
         id: table,
         name: "items".into(),
-        schema: Schema::declared(vec![
+        schema: Schema::from_iter(vec![
             ("id".to_string(), ColumnType::Int64),
             ("value".to_string(), ColumnType::Int64),
             ("tag".to_string(), ColumnType::Utf8),
             ("score".to_string(), ColumnType::Float64),
-        ])
-        .unwrap(),
+        ]),
         key: "id".into(),
         format: TableFormat::Parquet,
         nullable_columns: Default::default(),
@@ -315,7 +314,7 @@ impl Cluster {
                 dir.0.join(format!("pool{node}")),
                 PoolIdentity {
                     engine: "oltp".into(),
-                    pool_format_version: 2,
+                    pool_format_version: crate::oltp::pool::POOL_FORMAT_VERSION,
                     cluster_id,
                     worker_id: worker.worker_id,
                     pool_id: members[&node].pool_id,

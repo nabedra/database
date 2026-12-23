@@ -209,7 +209,7 @@ impl Measure {
                         dir.join(format!("pool{node}")),
                         PoolIdentity {
                             engine: "oltp".into(),
-                            pool_format_version: 2,
+                            pool_format_version: crate::oltp::pool::POOL_FORMAT_VERSION,
                             cluster_id,
                             worker_id: worker.worker_id,
                             pool_id: members[&node].pool_id,

@@ -18,7 +18,11 @@ pub fn count_text(
     json: bool,
     parts: u64,
 ) -> Result<Option<(usize, usize)>, ProtocolError> {
-    let format = if json { FileFormat::Json } else { FileFormat::Csv };
+    let format = if json {
+        FileFormat::Json
+    } else {
+        FileFormat::Csv
+    };
     let bytes = Bytes::copy_from_slice(bytes);
     let columns = columns_of(&bytes, format)?;
     let packed = Packed::of(&bytes)?;
@@ -30,7 +34,11 @@ pub fn count_text(
     };
     let file = source.open(&sample, all, packed)?;
     let size = bytes.len() as u64;
-    let parts = if file.whole { 1 } else { parts.clamp(1, size.max(1)) };
+    let parts = if file.whole {
+        1
+    } else {
+        parts.clamp(1, size.max(1))
+    };
     let (mut rows, mut bad) = (0, 0);
     for part in 0..parts {
         let own = bytes.clone();

@@ -117,7 +117,7 @@ where
                 Err(error) => encode_error(Some(id), error).into(),
             })
         }
-        Operation::CollectPlan(payload) if payload.format == ResultFormat::Arrow => {
+        Operation::Collect(payload) if payload.format == ResultFormat::Arrow => {
             let encoded = submit(body, context).await?;
             if encoded.status == 200 {
                 as_arrow(&encoded.body)

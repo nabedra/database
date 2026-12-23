@@ -207,7 +207,7 @@ async fn engine() -> (Engine<Fake>, WorkerThreads) {
     (engine, threads)
 }
 fn create_items() -> Value {
-    json!({"name":"items","schema":{"id":"int64","text":"utf8"},"key":"id","format":"parquet"})
+    json!({"name":"items","columns":[["id", "int"], ["text", "text"]],"key":"id","format":"parquet"})
 }
 
 async fn run(e: &Engine<Fake>, n: u128, op: &str, payload: Value) -> (u16, Value) {
@@ -220,13 +220,12 @@ async fn run(e: &Engine<Fake>, n: u128, op: &str, payload: Value) -> (u16, Value
 #[tokio::test]
 async fn t03_t06_local_identified_workflow_replay_noops_and_atomic_batch() {
     let (e, threads) = engine().await;
-    let create =
-        json!({"name":"items","schema":{"id":"int64","text":"utf8"},"key":"id","format":"parquet"});
+    let create = json!({"name":"items","columns":[["id", "int"], ["text", "text"]],"key":"id","format":"parquet"});
     let (_, created) = run(&e, 100, "table.create", create.clone()).await;
     let table = created["data"]["id"].clone();
     let (_, replayed) = run(&e, 100, "table.create", create).await;
     assert_eq!(created, replayed);
-    let batch = json!({"table_id":table,"rows":[{"id":1,"text":"a"},{"id":2,"text":"b"}]});
+    let batch = json!({"table_id":table,"columns": ["id", "text"], "values": [[1, 2], ["a", "b"]]});
     assert_eq!(
         run(&e, 101, "table.insert_many", batch.clone()).await.0,
         200
@@ -235,7 +234,7 @@ async fn t03_t06_local_identified_workflow_replay_noops_and_atomic_batch() {
     let id: Uuid = serde_json::from_value(table.clone()).unwrap();
     let before = e.storage().load_table_head(id).await.unwrap();
     let conflict =
-        json!({"table_id":table,"rows":[{"id":3,"text":"c"},{"id":1,"text":"duplicate"}]});
+        json!({"table_id":table,"columns": ["id", "text"], "values": [[3, 1], ["c", "duplicate"]]});
     assert_eq!(
         run(&e, 102, "table.insert_many", conflict.clone()).await.0,
         409
@@ -249,7 +248,7 @@ async fn t03_t06_local_identified_workflow_replay_noops_and_atomic_batch() {
             &e,
             103,
             "table.insert_many",
-            json!({"table_id":table,"rows":[]})
+            json!({"table_id":table,"columns":["id","text"],"values":[[],[]]})
         )
         .await
         .1["data"],
@@ -305,8 +304,8 @@ async fn t03_t06_local_identified_workflow_replay_noops_and_atomic_batch() {
 #[tokio::test]
 async fn t03_concurrent_local_creates_recompute_cas_loser() {
     let (e, threads) = engine().await;
-    let first = json!({"name":"alpha","schema":{"id":"int64"},"key":"id","format":"parquet"});
-    let second = json!({"name":"beta","schema":{"id":"int64"},"key":"id","format":"parquet"});
+    let first = json!({"name":"alpha","columns":[["id", "int"]],"key":"id","format":"parquet"});
+    let second = json!({"name":"beta","columns":[["id", "int"]],"key":"id","format":"parquet"});
     let (a, b) = tokio::join!(
         run(&e, 100, "table.create", first),
         run(&e, 101, "table.create", second)
@@ -347,7 +346,7 @@ async fn t01_t02_local_upload_failure_leaves_entire_prior_catalog_visible() {
         e.initialize_standalone_namespace(fence(1, 1), false)
             .await
             .unwrap();
-        let created=e.execute_identified(body(100,"table.create",json!({"name":"items","schema":{"id":"int64","text":"utf8"},"key":"id","format":"parquet"})),fence(1,1),None).await.unwrap();
+        let created=e.execute_identified(body(100,"table.create",json!({"name":"items","columns":[["id", "int"], ["text", "text"]],"key":"id","format":"parquet"})),fence(1,1),None).await.unwrap();
         let table = serde_json::from_slice::<Value>(&created.body).unwrap()["data"]["id"].clone();
         let id: Uuid = serde_json::from_value(table.clone()).unwrap();
         let before = e.storage().load_table_head(id).await.unwrap();
@@ -356,15 +355,17 @@ async fn t01_t02_local_upload_failure_leaves_entire_prior_catalog_visible() {
             .backend()
             .fail_table_at
             .store(failed_upload, Ordering::SeqCst);
-        let rows = (0..100)
-            .map(|n| json!({"id":n,"text":format!("row{n:04}{}","x".repeat(500))}))
+        let ids = (0..100).collect::<Vec<_>>();
+        let texts = ids
+            .iter()
+            .map(|n| format!("row{n:04}{}", "x".repeat(500)))
             .collect::<Vec<_>>();
         assert!(
             e.execute_identified(
                 body(
                     101,
                     "table.insert_many",
-                    json!({"table_id":table,"rows":rows})
+                    json!({"table_id":table,"columns":["id","text"],"values":[ids,texts]})
                 ),
                 fence(1, 1),
                 None
@@ -474,7 +475,7 @@ async fn olap_1_older_catalog_formats_are_refused() {
 #[tokio::test]
 async fn membership_page_keeps_the_captured_generation_across_drop_and_recreate() {
     let (e, threads) = engine().await;
-    let table = |name| json!({"name":name,"schema":{"id":"int64"},"key":"id","format":"parquet"});
+    let table = |name| json!({"name":name,"columns":[["id", "int"]],"key":"id","format":"parquet"});
     let (_, a) = run(&e, 1, "table.create", table("alpha")).await;
     let (_, original) = run(&e, 2, "table.create", table("beta")).await;
     let (status, page) = run(&e, 3, "table.list_page", json!({"limit":1})).await;

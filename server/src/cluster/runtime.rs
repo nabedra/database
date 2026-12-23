@@ -2578,7 +2578,7 @@ mod queue_response_tests {
         let read =
             serde_json::to_vec(&json!({"request_id":id,"operation":"table.list","payload":{}}))
                 .unwrap();
-        let write = serde_json::to_vec(&json!({"request_id":id,"operation":"table.create","payload":{"name":"table","schema":{"id":"int64"},"key":"id","format":"parquet"}})).unwrap();
+        let write = serde_json::to_vec(&json!({"request_id":id,"operation":"table.create","payload":{"name":"table","columns":[["id","int"]],"key":"id","format":"parquet"}})).unwrap();
         let read_overload = error(
             operations(
                 State(api.clone()),

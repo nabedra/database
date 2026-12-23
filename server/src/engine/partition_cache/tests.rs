@@ -113,10 +113,10 @@ fn nullable_arrays_survive_an_independent_cache_copy() {
         "units".into(),
     ]);
     let batch = arrow_array::record_batch!(
-        ("active", Boolean, [None, Some(false)]),
         ("id", Int64, [1, 2]),
-        ("score", Float64, [Some(-0.0), None]),
         ("text", Utf8, [None, Some("")]),
+        ("active", Boolean, [None, Some(false)]),
+        ("score", Float64, [Some(-0.0), None]),
         ("units", Int64, [None, Some(0)])
     )
     .unwrap();
@@ -124,7 +124,7 @@ fn nullable_arrays_survive_an_independent_cache_copy() {
     builder.push(&batch).unwrap();
     let cached = builder.finish().unwrap();
     let (copied, _) = cached.find(&Key::Int64(1)).unwrap();
-    assert_eq!(copied.column(0).null_count(), 1);
+    assert_eq!(copied.column(1).null_count(), 1);
     assert_eq!(copied.column(2).null_count(), 1);
     assert_eq!(copied.column(3).null_count(), 1);
     assert_eq!(copied.column(4).null_count(), 1);
@@ -431,7 +431,7 @@ async fn u01_u02_captured_get_bypasses_object_read_and_isolates_replacement() {
                 "table.create",
                 json!({
                     "name": "items", "key": "id", "format": "parquet",
-                    "schema": {"id": "int64", "text": "utf8"}
+                    "columns": [["id", "int"], ["text", "text"]]
                 }),
             ),
             fence,
