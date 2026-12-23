@@ -217,6 +217,7 @@ class Run:
         self.failures, self.found, self.unshrunk, self.varies = 0, [], [], []
         self.notes = collections.defaultdict(list)
         self.datasets = []
+        self.broken = []
         self.asked = 0
         self.spent = collections.Counter()
         self.shrunk = 0
@@ -373,7 +374,7 @@ class Run:
                 "failures": self.failures, "verdicts": dict(self.verdicts), "ops": dict(self.ops),
                 "types": dict(self.types), "pairs": dict(self.pairs), "findings": self.found,
                 "unshrunk": self.unshrunk, "varies": self.varies, "notes": dict(self.notes),
-                "datasets": self.datasets, "seconds": round(time.time() - self.began),
+                "datasets": self.datasets, "broken": self.broken, "seconds": round(time.time() - self.began),
                 "spent": {k: round(v) for k, v in self.spent.items()}, "server_starts": self.alone.starts}
 
     def save(self):
@@ -447,14 +448,18 @@ def main():
                 run.asked = 1
         else:
             for number in chosen_sets(args):
-                run.one_set(number, args.per_set)
+                try:
+                    run.one_set(number, args.per_set)
+                except Exception:  # noqa: BLE001 - the other sets of the job are still worth their run
+                    traceback.print_exc()
+                    run.broken.append({"dataset": number, "trace": traceback.format_exc()[-2000:]})
                 run.save()
     finally:
         run.save()
         run.close()
     print(f"Ran {run.asked} tests in {time.time() - started:.1f}s")
-    if run.failures:
-        print(f"FAILED (failures={min(run.failures, run.asked)})")
+    if run.failures or run.broken:
+        print(f"FAILED (failures={min(run.failures, run.asked) + len(run.broken)})")
         sys.exit(1)
     print("OK")
 

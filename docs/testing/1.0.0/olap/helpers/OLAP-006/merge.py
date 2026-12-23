@@ -43,7 +43,7 @@ def main():
     args = parser.parse_args()
     total = collections.Counter()
     verdicts, ops, types, pairs = (collections.Counter() for _ in range(4))
-    sets, varies, causes, others, listed = {}, [], collections.defaultdict(list), [], 0
+    sets, varies, causes, others, listed, broken = {}, [], collections.defaultdict(list), [], 0, []
     for path in args.summaries:
         with open(path, encoding="utf-8") as file:
             summary = json.load(file)
@@ -54,6 +54,7 @@ def main():
         types.update(summary["types"])
         pairs.update(summary["pairs"])
         varies += summary["varies"]
+        broken += summary.get("broken", [])
         for one in summary["datasets"]:
             sets[one["dataset"]] = one
         for failure in failures_of(summary):
@@ -72,7 +73,7 @@ def main():
         **total, "datasets": len(sets), "datasets_missing": sorted(set(range(data.SETS)) - set(sets)),
         "rows": [min(rows), max(rows), sum(rows)], "empty_sets": rows.count(0),
         "verdicts": dict(verdicts), "coverage": coverage, "varies": len(varies), "first_varies": varies[:20],
-        "failures_listed": listed,
+        "failures_listed": listed, "broken_sets": broken,
         "causes": {name: {"queries": len(found), "first": min(found, key=lambda f: len(f["orm"]))}
                    for name, found in sorted(causes.items())},
         "not_traced": len(others), "not_traced_cases": sorted(others, key=lambda f: len(f["orm"]))[:60],
