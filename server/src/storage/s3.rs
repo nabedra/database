@@ -70,6 +70,16 @@ pub struct S3Store {
     snapshot: Option<aws_sdk_s3::config::Credentials>,
     reservation: Option<std::sync::Arc<dyn Send + Sync>>,
 }
+/// Where this server keeps its database.
+static OWN_PLACE: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+
+/// The bucket and the prefix of the database, once the server opened them.
+pub(crate) fn own_place() -> Option<(&'static str, &'static str)> {
+    OWN_PLACE
+        .get()
+        .map(|(bucket, prefix)| (&**bucket, &**prefix))
+}
+
 /// A client with the identity and the region that the server itself has.
 pub(super) async fn own_client() -> Result<Client, StorageError> {
     Ok(client(None).await?.0)
@@ -126,6 +136,7 @@ impl S3Store {
             return Err(StorageError::Configuration);
         }
         let (writes, addressing) = client(region).await?;
+        let _ = OWN_PLACE.set((bucket.into(), namespace.as_str().into()));
         Ok(Self {
             #[cfg(test)]
             snapshot: None,

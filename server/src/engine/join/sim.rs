@@ -138,10 +138,10 @@ async fn run(seed: u64, keyed: bool) -> (u64, usize) {
         ahead: 0,
         joined: 0,
     };
-    let source = json!({"name": "source", "schema": {"n": "int64"}, "key": "n", "format": "parquet",
-        "nullable_columns": []});
+    let source =
+        json!({"name": "source", "columns": [["n", "int"]], "key": "n", "format": "parquet"});
     let source = run.send("table.create", source).await.unwrap()["id"].clone();
-    let one = json!({"table_id": source, "rows": [{"n": 1}]});
+    let one = json!({"table_id": source, "columns": ["n"], "values": [[1]]});
     run.send("table.insert_many", one).await.unwrap();
     // One row with this number.
     let plan = |n: i64| {
@@ -149,8 +149,8 @@ async fn run(seed: u64, keyed: bool) -> (u64, usize) {
             "steps": [{"do": "select", "columns": [["n", ["int", n.to_string()]]]}]})
     };
     if keyed {
-        let table = json!({"name": "t", "schema": {"n": "int64"}, "key": "n", "format": "parquet",
-            "nullable_columns": []});
+        let table =
+            json!({"name": "t", "columns": [["n", "int"]], "key": "n", "format": "parquet"});
         run.send("table.create", table).await.unwrap();
     } else {
         let table = json!({"plan": plan(0), "name": "t", "mode": "create", "job": null});
@@ -178,10 +178,9 @@ async fn run(seed: u64, keyed: bool) -> (u64, usize) {
                 let count = 1 + (choose.next_u64() % 5) as i64;
                 let added: Vec<_> = (run.next..run.next + count).collect();
                 run.next += count;
-                let rows: Vec<_> = added.iter().map(|n| json!({"n": n})).collect();
+                let rows = json!({"table_id": id, "columns": ["n"], "values": [added]});
                 new.extend(added);
-                run.send("table.insert_many", json!({"table_id": id, "rows": rows}))
-                    .await;
+                run.send("table.insert_many", rows).await;
             }
             8 | 9 => {
                 let append = json!({"plan": plan(run.next), "name": "t", "mode": "append",

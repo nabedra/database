@@ -331,10 +331,26 @@ orders.load("s3://raw/orders/*.csv")
 ```
 
 The name says if it is Parquet, CSV or JSON, or write `format="csv"`. Without a model
-the server looks at the files for their columns. `bad_rows="stop"` is the default,
-`"skip"` leaves bad rows out, and `"keep"` gives them in the column `bad_row`, with
-the others empty. `load` remembers the files it loaded and leaves them out the next
-time. It returns how many files, rows and bad rows there were.
+the server looks at the files for their columns. `bad_rows="stop"` is the default and
+names the file and the line, `"skip"` leaves bad rows out, and `"keep"` gives them in the
+column `bad_row`, as `s3://raw/orders/a.csv:12: 7,ten,ES`, with the others empty. `load`
+remembers the files it loaded and leaves them out the next time. A file that changed counts
+as a new one. It returns how many files, rows and bad rows there were.
+
+A path can be a file, a folder or a pattern with `*`, `?`, `[a-c]`, `{a,b}` and `**`. CSV and
+JSON files can be compressed with gzip or zstd.
+
+```python
+rows = orders.export("s3://shared/orders-2026-12-22")
+```
+
+`export` writes the table, as it is at that moment, to an empty folder as ordinary Parquet
+files. pandas, DuckDB and Spark read the folder without anything else. The folder also has
+the list of its files in the form of Delta Lake, in `_delta_log`. It is written last, so an
+export without it was cut off: call `export` again and it is completed.
+
+The server uses only the places that `NABEDRA_FILES` allows, for example
+`NABEDRA_FILES=s3://raw,s3://shared/exports`, and with its own permissions in the bucket.
 
 ## Functions
 

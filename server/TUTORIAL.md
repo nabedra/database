@@ -60,8 +60,8 @@ four persistent local OS worker threads and sets a 64,000-byte partition target.
 `--partition-size` is an equivalent spelling. Units are mandatory and
 case-insensitive: `B`, `KB`, `MB`, `KiB`, `MiB`. Whitespace is optional, and the
 quantity must be a positive integer. `64kb`, `'64 Kb'` and `64KiB` are valid.
-SI units use 1000 and IEC units use 1024. The default and hard maximum are
-64 MiB, or 67,108,864 bytes; `64MiB` and `67108864B` are accepted. See the
+SI units use 1000 and IEC units use 1024. The default is 128 MiB
+and the maximum 160 MiB. See the
 [server guide](docs/reference.md#configuration) for worker dispatch details.
 
 The server does not load the repository `.env` automatically. That file uses
@@ -265,8 +265,7 @@ and count semantics. Partitioning does not multiply any of these limits:
 | Schema | 128 columns |
 | One insert batch | 10,000 rows |
 | Encoded JSON request, or one part of a result | 8 MiB each |
-| One table | 100,000 rows and 64 MiB of decoded row payload |
-| One new closed Parquet file including metadata | 64 MiB = 67,108,864 bytes |
+| One closed Parquet file including metadata | 160 MiB |
 
 A singleton can exceed the configured soft file target but never the hard cap;
 an impossible file fails the whole mutation. Byte limits may be reached before

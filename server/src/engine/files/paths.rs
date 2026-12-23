@@ -58,15 +58,15 @@ fn allowed() -> Result<&'static [Prefix], ProtocolError> {
     if let Some(places) = PLACES.get() {
         return Ok(places);
     }
-    let var = |name: &str| std::env::var(name).ok();
-    let own = var("NABEDRA_S3_BUCKET").map(|bucket| Prefix {
-        bucket,
-        key: var("NABEDRA_S3_PREFIX")
-            .unwrap_or_else(|| "nabedra-v0/".into())
-            .trim_end_matches('/')
-            .to_owned(),
+    #[cfg(feature = "s3")]
+    let own = crate::storage::s3::own_place().map(|(bucket, prefix)| Prefix {
+        bucket: bucket.to_owned(),
+        key: prefix.trim_end_matches('/').to_owned(),
     });
-    let found = read_places(&var(ALLOWED).unwrap_or_default(), own.as_ref())?;
+    #[cfg(not(feature = "s3"))]
+    let own = None;
+    let places = std::env::var(ALLOWED).unwrap_or_default();
+    let found = read_places(&places, own.as_ref())?;
     Ok(PLACES.get_or_init(|| found))
 }
 

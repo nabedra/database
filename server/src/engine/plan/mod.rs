@@ -227,7 +227,9 @@ impl Query {
         fn rows(tree: &Tree, tables: &Tables) -> Option<u64> {
             match &tree.node {
                 tree::Node::Scan { table, all, .. } if all.is_empty() => {
-                    Some(tables.0[table].rows())
+                    let table = &tables.0[table];
+                    // The rows of files are known once they are read.
+                    table.outside.is_none().then(|| table.rows())
                 }
                 tree::Node::Project { from, .. } => rows(from, tables),
                 tree::Node::Limit {
