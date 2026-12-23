@@ -599,6 +599,8 @@ def phase(ctx, name, server, groups, limit_of, small=True, check_disk=True, watc
             leftovers(ctx, server, f'{name} {"+".join(q.id for q in group)}')
         if not alive or any(record['outcome'] == 'timeout' for record in done.values()):
             server = server.restart()
+        if check_disk and not alive:
+            leftovers(ctx, server, f'{name} {"+".join(q.id for q in group)}, the server killed, and a new start')
         ctx.save()
     if small:
         log(name, 'small queries', ctx.results['small'].get(name))
