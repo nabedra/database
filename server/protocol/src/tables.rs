@@ -127,7 +127,8 @@ struct Described<'a> {
     schema: Option<&'a Schema>,
     #[serde(skip_serializing_if = "Option::is_none")]
     columns: Option<Vec<(String, Typed)>>,
-    key: &'a str,
+    /// Nothing for a table without one.
+    key: Option<&'a str>,
     format: TableFormat,
     #[serde(skip_serializing_if = "Option::is_none")]
     nullable_columns: Option<&'a BTreeSet<String>>,
@@ -143,7 +144,7 @@ impl Serialize for CreatePayload {
             name: &self.name,
             schema: (!declared).then_some(&self.schema),
             columns: declared.then(|| columns_of(&self.schema, &self.nullable_columns)),
-            key: &self.key,
+            key: Some(&self.key),
             format: self.format,
             nullable_columns: (!declared && !self.nullable_columns.is_empty())
                 .then_some(&self.nullable_columns),
@@ -161,7 +162,7 @@ impl Serialize for TableDescriptor {
             name: &self.name,
             schema: (!declared).then_some(&self.schema),
             columns: declared.then(|| columns_of(&self.schema, &self.nullable_columns)),
-            key: &self.key,
+            key: (!self.key.is_empty()).then_some(&*self.key),
             format: self.format,
             nullable_columns: (!declared && !self.nullable_columns.is_empty())
                 .then_some(&self.nullable_columns),
@@ -181,7 +182,7 @@ impl<'de> Deserialize<'de> for TableDescriptor {
             schema: Option<Schema>,
             #[serde(default)]
             columns: Option<Columns>,
-            key: String,
+            key: Option<String>,
             format: TableFormat,
             #[serde(default)]
             nullable_columns: BTreeSet<String>,
@@ -195,7 +196,7 @@ impl<'de> Deserialize<'de> for TableDescriptor {
             id: wire.id,
             name: wire.name,
             schema: shape.schema,
-            key: wire.key,
+            key: wire.key.unwrap_or_default(),
             format: wire.format,
             nullable_columns: shape.nullable_columns,
             column_ids: wire.column_ids,

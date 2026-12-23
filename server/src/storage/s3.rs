@@ -212,8 +212,13 @@ impl S3Store {
             .ok_or(StorageError::InvalidPath)?;
         ObjectKey::parse_relative(relative).map(|_| ())
     }
-    async fn get_with_access_error(&self, key: &str) -> Result<Download, ObjectAccessError> {
+    async fn get_with_access_error(
+        &self,
+        key: &str,
+        range: Option<std::ops::Range<u64>>,
+    ) -> Result<Download, ObjectAccessError> {
         self.check_key(key)?;
+        let range = range.map(|range| format!("bytes={}-{}", range.start, range.end - 1));
         // OLAP-9: SDK retries are off; a throttled or failed GET is retried a
         // bounded number of times with full jitter. GET is idempotent.
         let response = super::common::retry_reads(
@@ -222,6 +227,7 @@ impl S3Store {
                     .get_object()
                     .bucket(&self.bucket)
                     .key(key)
+                    .set_range(range.clone())
                     .send()
                     .await
                     .map_err(|error| {
@@ -263,7 +269,19 @@ fn access_error(status: Option<u16>, code: Option<&str>) -> ObjectAccessError {
 }
 impl ObjectStore for S3Store {
     async fn get(&self, key: &str) -> Result<Download, StorageError> {
-        self.get_with_access_error(key)
+        self.get_with_access_error(key, None)
+            .await
+            .map_err(ObjectAccessError::into_storage_error)
+    }
+    async fn get_range(
+        &self,
+        key: &str,
+        range: std::ops::Range<u64>,
+    ) -> Result<Download, StorageError> {
+        if range.is_empty() {
+            return Err(StorageError::InvalidPath);
+        }
+        self.get_with_access_error(key, Some(range))
             .await
             .map_err(ObjectAccessError::into_storage_error)
     }
@@ -306,6 +324,7 @@ impl ObjectStore for S3Store {
         {
             return Err(StorageError::InvalidPath);
         }
+        let size = bytes.len() as u64;
         let builder = self
             .writes
             .put_object()
@@ -316,7 +335,15 @@ impl ObjectStore for S3Store {
             WriteCondition::Create => builder.if_none_match("*"),
             WriteCondition::Match(etag) => builder.if_match(etag),
         };
-        let response = builder.send().await.map_err(|error| {
+        // A slow line gets the time that a large file takes at 1 MB each second.
+        let time = std::time::Duration::from_secs(30 + size / 1_000_000);
+        let timeout = aws_sdk_s3::config::timeout::TimeoutConfig::builder()
+            .read_timeout(time)
+            .operation_timeout(time)
+            .build();
+        let own = aws_sdk_s3::config::Config::builder().timeout_config(timeout);
+        let sent = builder.customize().config_override(own).send();
+        let response = sent.await.map_err(|error| {
             match error.raw_response().map(|r| r.status().as_u16()) {
                 Some(409 | 412) => StorageError::Conflict,
                 Some(400..=499) => StorageError::Unavailable,

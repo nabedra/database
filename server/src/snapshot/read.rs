@@ -1,10 +1,10 @@
 use super::{
     budget::{self, Decoded},
     check_envelope, footer, key_ref, limit, logical_field, range_contains, row_base, scalar,
-    stored, stored_validation,
+    stored, stored_validation, sums::Sums,
 };
 use crate::{
-    columns,
+    columns::{self, pieces::{self, Pieces}},
     protocol::{self, ColumnId, ProtocolError, Row, TableDescriptor},
     storage::PartitionFile,
 };
@@ -16,11 +16,11 @@ use parquet::{
         ProjectionMask,
         arrow_reader::{
             ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReader,
-            ParquetRecordBatchReaderBuilder, statistics::StatisticsConverter,
+            ParquetRecordBatchReaderBuilder, RowSelection, statistics::StatisticsConverter,
         },
     },
     basic::{Compression, ConvertedType, LogicalType, Type},
-    file::metadata::{ParquetMetaData, ParquetMetaDataReader},
+    file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -350,17 +350,28 @@ impl Iterator for ShardBatches {
     }
 }
 
-/// A shard whose digest was already checked, read by column. It trusts what this server wrote, so it
-/// doesn't walk through every page first.
+/// A shard whose digest or checksums say that it is as this server wrote it, read by column. It trusts
+/// that, so it doesn't walk through every page first.
 #[derive(Clone)]
 pub(crate) struct ColumnFile {
-    bytes: Bytes,
+    pieces: Pieces,
     metadata: ArrowReaderMetadata,
     logical_to_physical: Vec<Option<usize>>,
     rows: usize,
+    sums: Option<Sums>,
+}
+
+/// What the end of a file says.
+pub(crate) enum Ending {
+    /// These bytes have to come first.
+    Needs(Range<u64>),
+    /// It has no checksums, so only all of it can be checked.
+    Whole,
+    File(Box<ColumnFile>),
 }
 
 impl ColumnFile {
+    /// All of a file whose digest was checked.
     pub(crate) fn open(
         table: &TableDescriptor,
         bytes: Bytes,
@@ -368,17 +379,71 @@ impl ColumnFile {
     ) -> Result<Self, ProtocolError> {
         let footer = check_envelope(&bytes)?;
         footer::validate(footer, protocol::MAX_SCHEMA_LEAVES)?;
-        let metadata = Arc::new(
-            ParquetMetaDataReader::new()
-                .parse_and_finish(&bytes)
-                .map_err(|_| stored())?,
-        );
+        let metadata = ParquetMetaDataReader::new()
+            .with_page_index_policy(PageIndexPolicy::Optional)
+            .parse_and_finish(&bytes)
+            .map_err(|_| stored())?;
+        Self::bind(table, Pieces::whole(bytes), metadata, expected_rows, None)
+    }
+
+    /// A file of which some bytes came, among them its last ones.
+    pub(crate) fn from_end(
+        table: &TableDescriptor,
+        pieces: &Pieces,
+        expected_rows: u64,
+    ) -> Result<Ending, ProtocolError> {
+        let length = pieces.length();
+        let last = length.checked_sub(8).filter(|at| *at >= 4);
+        let last = last.ok_or_else(stored)?;
+        let Some(end) = pieces.get(last..length) else {
+            return Ok(Ending::Needs(last..length));
+        };
+        let size = u32::from_le_bytes([end[0], end[1], end[2], end[3]]) as u64;
+        if &end[4..] != b"PAR1" || size > last - 4 {
+            return Err(stored());
+        }
+        if size > super::MAX_FOOTER_BYTES as u64 {
+            return Err(limit());
+        }
+        let Some(footer) = pieces.get(last - size..last) else {
+            return Ok(Ending::Needs(last - size..last));
+        };
+        footer::validate(&footer, protocol::MAX_SCHEMA_LEAVES)?;
+        let metadata = ParquetMetaDataReader::decode_metadata(&footer).map_err(|_| stored())?;
+        let Some(sums) = Sums::of(&metadata) else {
+            return Ok(Ending::Whole);
+        };
+        if sums.end() > last - size {
+            return Err(stored());
+        }
+        let Some(tail) = pieces.get(sums.end()..length) else {
+            return Ok(Ending::Needs(sums.end()..length));
+        };
+        if !Sums::is_tail(&tail) {
+            return Err(stored());
+        }
+        let mut reader = ParquetMetaDataReader::new_with_metadata(metadata)
+            .with_page_index_policy(PageIndexPolicy::Optional);
+        let read = reader.read_page_indexes(pieces);
+        let metadata = read.and_then(|()| reader.finish()).map_err(|_| stored())?;
+        let file = Self::bind(table, pieces.clone(), metadata, expected_rows, Some(sums))?;
+        Ok(Ending::File(Box::new(file)))
+    }
+
+    fn bind(
+        table: &TableDescriptor,
+        pieces: Pieces,
+        metadata: ParquetMetaData,
+        expected_rows: u64,
+        sums: Option<Sums>,
+    ) -> Result<Self, ProtocolError> {
         if metadata.file_metadata().num_rows() as u64 != expected_rows {
             return Err(stored());
         }
         let (_, _, logical_to_physical) = bind_columns(table, &metadata)?;
         let options = ArrowReaderOptions::new().with_skip_arrow_metadata(true);
-        let metadata = ArrowReaderMetadata::try_new(metadata, options).map_err(|_| stored())?;
+        let metadata =
+            ArrowReaderMetadata::try_new(Arc::new(metadata), options).map_err(|_| stored())?;
         for (index, ty) in logical_to_physical.iter().zip(table.schema.values()) {
             if let Some(index) = index
                 && metadata.schema().field(*index).data_type() != &columns::data_type(ty)
@@ -388,23 +453,81 @@ impl ColumnFile {
         }
         Ok(Self {
             rows: usize::try_from(expected_rows).map_err(|_| stored())?,
-            bytes,
+            pieces,
             metadata,
             logical_to_physical,
+            sums,
         })
+    }
+
+    /// The same file with more of its bytes, which are checked.
+    pub(crate) fn with(&self, more: &Pieces) -> Result<Self, ProtocolError> {
+        let mut file = self.clone();
+        for (start, bytes) in more.parts() {
+            if !self.sums.as_ref().is_some_and(|sums| sums.matches(*start, bytes)) {
+                return Err(stored());
+            }
+            file.pieces.add(*start, bytes.clone());
+        }
+        Ok(file)
+    }
+
+    pub(crate) fn pieces(&self) -> &Pieces {
+        &self.pieces
+    }
+
+    /// What to ask the bucket for to read these columns of these rows.
+    pub(crate) fn requests(&self, columns: &[usize], rows: &[Range<usize>]) -> Vec<Range<u64>> {
+        let Some(sums) = &self.sums else {
+            return Vec::new();
+        };
+        let roots: BTreeSet<_> = columns
+            .iter()
+            .filter_map(|column| self.logical_to_physical[*column])
+            .collect();
+        let descriptor = self.metadata.parquet_schema();
+        let leaves = (0..descriptor.num_columns())
+            .filter(|leaf| roots.contains(&descriptor.get_column_root_idx(*leaf)));
+        let leaves: Vec<_> = leaves.collect();
+        let metadata = self.metadata.metadata();
+        let mut wanted = Vec::new();
+        let mut first = 0;
+        for (at, group) in metadata.row_groups().iter().enumerate() {
+            let count = group.num_rows() as usize;
+            let own = first..first + count;
+            first = own.end;
+            if !meet(&own, rows) {
+                continue;
+            }
+            for leaf in &leaves {
+                let (start, length) = group.column(*leaf).byte_range();
+                let pages = metadata
+                    .page_index()
+                    .and_then(|index| index.offset_index(at, *leaf));
+                let Some(pages) = pages else {
+                    wanted.push(start..start + length);
+                    continue;
+                };
+                let pages = pages.page_locations();
+                for (place, page) in pages.iter().enumerate() {
+                    let next = pages.get(place + 1);
+                    let from = own.start + page.first_row_index as usize;
+                    let to = next.map_or(own.end, |next| own.start + next.first_row_index as usize);
+                    if meet(&(from..to), rows) {
+                        let start = page.offset as u64;
+                        wanted.push(start..start + page.compressed_page_size as u64);
+                    }
+                }
+            }
+        }
+        let wanted = pieces::requests(wanted, super::sums::BLOCK_BYTES, sums.end());
+        self.pieces.missing(&wanted)
     }
 
     /// The smallest and the largest value of a column, for each row group. Empty where the file
     /// doesn't say.
     pub(crate) fn bounds(&self, column: usize) -> Option<(ArrayRef, ArrayRef)> {
-        let physical = (*self.logical_to_physical.get(column)?)?;
-        let field = self.metadata.schema().field(physical);
-        let statistics = StatisticsConverter::try_new(
-            field.name(),
-            self.metadata.schema(),
-            self.metadata.parquet_schema(),
-        )
-        .ok()?;
+        let statistics = self.statistics(column)?;
         let groups = self.metadata.metadata().row_groups();
         Some((
             statistics.row_group_mins(groups).ok()?,
@@ -412,19 +535,72 @@ impl ColumnFile {
         ))
     }
 
-    /// Some columns, in ascending order, of some rows.
+    fn statistics(&self, column: usize) -> Option<StatisticsConverter<'_>> {
+        let physical = (*self.logical_to_physical.get(column)?)?;
+        StatisticsConverter::try_new(
+            self.metadata.schema().field(physical).name(),
+            self.metadata.schema(),
+            self.metadata.parquet_schema(),
+        )
+        .ok()
+    }
+
+    /// The same for each page of these columns, with the rows of each page. Nothing when the file
+    /// doesn't say, or when the pages of the columns have different rows.
+    pub(crate) fn page_bounds(&self, columns: &[usize]) -> Option<PageBounds> {
+        let metadata = self.metadata.metadata();
+        let index = metadata.page_index()?;
+        let groups: Vec<_> = (0..metadata.num_row_groups()).collect();
+        let mut rows: Option<Vec<Range<usize>>> = None;
+        let mut bounds = Vec::new();
+        for column in columns {
+            let statistics = self.statistics(*column)?;
+            let leaf = statistics.parquet_column_index()?;
+            let mut own = Vec::new();
+            let mut first = 0;
+            for group in &groups {
+                let end = first + metadata.row_group(*group).num_rows() as usize;
+                index.column_index(*group, leaf)?;
+                let pages = index.offset_index(*group, leaf)?.page_locations();
+                for (place, page) in pages.iter().enumerate() {
+                    let next = pages.get(place + 1);
+                    own.push(
+                        first + page.first_row_index as usize
+                            ..next.map_or(end, |next| first + next.first_row_index as usize),
+                    );
+                }
+                first = end;
+            }
+            if rows.as_ref().is_some_and(|rows| *rows != own) {
+                return None;
+            }
+            rows = Some(own);
+            bounds.push((
+                statistics.data_page_mins(index.as_ref(), &groups).ok()?,
+                statistics.data_page_maxes(index.as_ref(), &groups).ok()?,
+            ));
+        }
+        Some((rows?, bounds))
+    }
+
+    pub(crate) fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// Some columns, in ascending order, of some rows, whose bytes have come.
     pub(crate) fn batches(
         self,
         table: &TableDescriptor,
         columns: &[usize],
-        rows: Range<usize>,
+        rows: &[Range<usize>],
     ) -> Result<ShardBatches, ProtocolError> {
         const BATCH_ROWS: usize = 8192;
         let physical: BTreeSet<_> = columns
             .iter()
             .filter_map(|column| self.logical_to_physical[*column])
             .collect();
-        let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(self.bytes, self.metadata);
+        let builder =
+            ParquetRecordBatchReaderBuilder::new_with_metadata(self.pieces, self.metadata);
         let mask = ProjectionMask::roots(builder.parquet_schema(), physical.iter().copied());
         let schema = Arc::new(Schema::new(
             columns
@@ -442,8 +618,11 @@ impl ColumnFile {
             })
             .collect();
         let mut builder = builder.with_projection(mask).with_batch_size(BATCH_ROWS);
-        if rows != (0..self.rows) {
-            builder = builder.with_offset(rows.start).with_limit(rows.len());
+        if *rows != [0..self.rows] {
+            builder = builder.with_row_selection(RowSelection::from_consecutive_ranges(
+                rows.iter().filter(|range| !range.is_empty()).cloned(),
+                self.rows,
+            ));
         }
         Ok(ShardBatches {
             reader: builder.build().map_err(|_| stored())?,
@@ -451,6 +630,16 @@ impl ColumnFile {
             mapping,
         })
     }
+}
+
+/// The rows of each page, and the smallest and largest value of each column in it.
+pub(crate) type PageBounds = (Vec<Range<usize>>, Vec<(ArrayRef, ArrayRef)>);
+
+/// Whether some of the rows are in one of the ranges.
+fn meet(own: &Range<usize>, ranges: &[Range<usize>]) -> bool {
+    ranges
+        .iter()
+        .any(|range| range.start.max(own.start) < range.end.min(own.end))
 }
 
 pub(crate) fn partition_batches(

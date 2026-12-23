@@ -27,6 +27,19 @@ impl ObjectStore for RuntimeStore {
             Self::S3(s) => Box::pin(s.get(key)).await,
         }
     }
+    async fn get_range(
+        &self,
+        key: &str,
+        range: std::ops::Range<u64>,
+    ) -> Result<Download, StorageError> {
+        match self {
+            Self::Http(s) => s.get_range(key, range).await,
+            #[cfg(test)]
+            Self::Fixture { backend, .. } => backend.get_range(key, range).await,
+            #[cfg(feature = "s3")]
+            Self::S3(s) => Box::pin(s.get_range(key, range)).await,
+        }
+    }
     async fn authorize_get(&self, key: &str) -> Result<(), ObjectAccessError> {
         match self {
             Self::Http(s) => s.authorize_get(key).await,

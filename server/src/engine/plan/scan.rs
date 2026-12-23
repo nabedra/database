@@ -4,18 +4,19 @@ use super::{
     budget::{FileSpace, Files},
     crew::Task,
     expression::{both, describe},
+    internal,
     meter::Step,
     skip::{self, Skip},
     tree::bind,
 };
 use crate::{
-    protocol::{ErrorCode, Outcome, ProtocolError, TableDescriptor},
-    snapshot::ColumnFile,
+    columns::pieces::Pieces,
+    protocol::{ColumnType, ErrorCode, Outcome, ProtocolError, TableDescriptor},
+    snapshot::{ColumnFile, Ending},
     storage::IndexedShard,
 };
 use arrow_array::{BooleanArray, RecordBatch, RecordBatchOptions};
 use arrow_schema::SchemaRef;
-use bytes::Bytes;
 use nabedra_columnar::{Error, Result, functions::Bound, operators::Rows};
 use nabedra_protocol::check::{Column, Expr};
 use std::{
@@ -27,9 +28,14 @@ use std::{
     },
     time::Duration,
 };
+use uuid::Uuid;
 
 /// Rows of one part of a file. Fewer would spend more on starting than on reading.
 const PART_ROWS: usize = 128 << 10;
+/// A file up to this size is read whole, with one request.
+pub(super) const WHOLE_BYTES: u64 = 8 << 20;
+/// What is read of the end of a larger one, to know where the rest is.
+const END_BYTES: u64 = 128 << 10;
 /// Files that are asked for before their turn.
 const AHEAD: usize = 8;
 /// Rows that passed a condition are put together until there are this many.
@@ -105,27 +111,40 @@ impl Table {
 
     /// The place of the key, whose values never repeat.
     pub(super) fn key(&self) -> Option<usize> {
-        let key = &self.descriptor.key;
-        self.descriptor.schema.keys().position(|name| name == key)
+        let table = &self.descriptor;
+        table.is_keyed().then(|| table.schema.position(&table.key))?
     }
 }
 
-/// Waits for a file.
+/// Waits for bytes of a file.
 pub(crate) type Coming = Box<dyn FnOnce() -> std::result::Result<Came, ProtocolError> + Send>;
 
-/// A file that came.
+/// Bytes of a file that came.
 pub(crate) struct Came {
-    pub bytes: Bytes,
-    /// How long it was waited for before the query had a thread.
+    pub pieces: Pieces,
+    /// How long they were waited for before the query had a thread.
     pub before: Duration,
-    /// Whether this server still had it, so nothing was read from the bucket.
-    pub kept: bool,
+    /// What was asked of the bucket. Nothing when this server still had them.
+    pub requests: u64,
+    pub bytes: u64,
 }
 
-/// Where the files of tables are. It gives whole files that match their digest.
+/// Says what else to ask for once some bytes came, and nothing when it has all.
+pub(crate) type More =
+    Box<dyn FnMut(&Pieces) -> std::result::Result<Vec<Range<u64>>, ProtocolError> + Send>;
+
+/// Where the files of tables are. What it gives has to be checked.
 pub(crate) trait Bucket: Send + Sync {
-    /// Asks for a file without waiting for it.
-    fn ask(&self, table: &TableDescriptor, shard: &IndexedShard) -> Coming;
+    /// Asks for bytes of a file without waiting for them.
+    fn ask(
+        &self,
+        table: Uuid,
+        shard: &IndexedShard,
+        first: Vec<Range<u64>>,
+        more: Option<More>,
+    ) -> Coming;
+    /// Keeps bytes that were checked, for the next query.
+    fn keep(&self, shard: &IndexedShard, pieces: &Pieces);
 }
 
 /// Stops a query between two batches.
@@ -195,15 +214,36 @@ fn possible(table: &Table, read: &[usize], columns: &[Column], all: &[Expr]) -> 
     }
 }
 
-struct Opened {
+/// The rows of a file that some parts of the scan read, with their bytes.
+struct Window {
+    rows: Range<usize>,
+    /// Those of them that can meet the conditions.
+    chosen: Vec<Range<usize>>,
     file: ColumnFile,
     _space: FileSpace,
 }
 
-struct Reader {
+/// What the parts of one file share.
+#[derive(Default)]
+struct OneFile {
+    /// Its end, when it isn't read whole.
+    file: Option<ColumnFile>,
+    windows: Vec<Arc<Window>>,
+    /// Whether it was counted.
+    seen: bool,
+}
+
+type Shared = Arc<Mutex<OneFile>>;
+
+/// What a scan does, without the files it has in hand.
+struct Work {
     scan: Scan,
     condition: Option<Condition>,
     skip: Option<Skip>,
+}
+
+struct Reader {
+    work: Arc<Work>,
     files: Arc<Files>,
     bucket: Arc<dyn Bucket>,
     stop: Stop,
@@ -219,8 +259,18 @@ struct Ahead {
     numbers: Vec<usize>,
     /// How many of them were asked for.
     asked: usize,
-    coming: BTreeMap<usize, (Coming, FileSpace)>,
+    coming: BTreeMap<usize, (Coming, Arc<Mutex<Early>>)>,
     opened: usize,
+}
+
+/// A file whose bytes come before anybody waits for them.
+struct Early {
+    space: FileSpace,
+    /// Its end, once it came.
+    file: Option<ColumnFile>,
+    /// Whether everything that is needed of it comes. It doesn't when it turns out to be more than
+    /// there is memory for.
+    all: bool,
 }
 
 /// Conditions together, and each alone to say which one failed.
@@ -290,10 +340,13 @@ pub(super) fn parts(
     let ranges = scan.table.ranges();
     let rows: usize = numbers.iter().map(|number| ranges[*number].len()).sum();
     let part = rows.div_ceil(4 * threads.max(1)).max(PART_ROWS);
-    let reader = Arc::new(Reader {
+    let work = Work {
         condition: Condition::new(&scan.all, &scan.columns)?,
         skip: Skip::new(&scan.all, &scan.columns, |_| true),
         scan,
+    };
+    let reader = Arc::new(Reader {
+        work: Arc::new(work),
         files: Arc::clone(files),
         bucket: Arc::clone(bucket),
         stop: stop.clone(),
@@ -313,7 +366,7 @@ pub(super) fn parts(
         } else {
             1
         };
-        let shared = Arc::new(Mutex::new(None));
+        let shared = Shared::default();
         for index in 0..count {
             let range = all.start + rows * index / count..all.start + rows * (index + 1) / count;
             let (reader, shared) = (Arc::clone(&reader), Arc::clone(&shared));
@@ -327,41 +380,38 @@ pub(super) fn parts(
     Ok((parts, files))
 }
 
-type Shared = Arc<Mutex<Option<Arc<Opened>>>>;
-
 impl Reader {
     fn open(self: Arc<Self>, number: usize, rows: Range<usize>, shared: Shared) -> Result<Rows> {
         self.stop.check()?;
-        let opened = {
-            let mut shared = shared.lock().unwrap_or_else(PoisonError::into_inner);
-            match shared.as_ref() {
-                Some(opened) => Arc::clone(opened),
+        let window = {
+            let mut file = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            let ready = file
+                .windows
+                .iter()
+                .find(|one| one.rows.start <= rows.start && rows.end <= one.rows.end);
+            match ready {
+                Some(window) => Arc::clone(window),
                 None => {
-                    let opened = Arc::new(self.fetch(number)?);
-                    *shared = Some(Arc::clone(&opened));
-                    opened
+                    let window = Arc::new(self.fetch(number, rows.clone(), &mut file)?);
+                    // The parts start in order, and those that started have theirs.
+                    file.windows.retain(|one| one.rows.end > rows.start);
+                    file.windows.push(Arc::clone(&window));
+                    window
                 }
             }
         };
-        let schema = Arc::clone(&self.scan.schema);
-        if let Some(skip) = &self.skip {
-            let bounds: Option<Vec<_>> = skip
-                .columns
-                .iter()
-                .map(|at| opened.file.bounds(self.scan.read[*at]))
-                .collect();
-            // Files have one row group, which is why one answer is for all the rows.
-            if let Some(keep) = bounds.and_then(|bounds| skip.keep(bounds))
-                && keep.count_set_bits() == 0
-            {
-                return Ok(Rows::new(schema, None));
-            }
+        // The parts keep it, and the last of them gives its memory back.
+        drop(shared);
+        let schema = Arc::clone(&self.work.scan.schema);
+        let rows = meeting(&window.chosen, &rows);
+        if rows.is_empty() {
+            return Ok(Rows::new(schema, None));
         }
-        let table = &self.scan.table.descriptor;
-        let batches = opened
+        let scan = &self.work.scan;
+        let batches = window
             .file
             .clone()
-            .batches(table, &self.scan.read, rows)
+            .batches(&scan.table.descriptor, &scan.read, &rows)
             .map_err(failed)?;
         let mut batches = batches.map(|batch| batch.map_err(failed));
         let (mut ready, mut count) = (Vec::new(), 0);
@@ -370,7 +420,7 @@ impl Reader {
         Ok(Rows::new(
             schema,
             std::iter::from_fn(move || {
-                let _until_the_end = &opened;
+                let _until_the_end = &window;
                 while !ended {
                     if let Err(error) = self.stop.check() {
                         ended = true;
@@ -418,16 +468,16 @@ impl Reader {
 
     /// The rows of a batch that meet the conditions, with the columns to keep.
     fn met(&self, batch: &RecordBatch) -> Result<Option<RecordBatch>> {
-        let columns = self
-            .scan
+        let scan = &self.work.scan;
+        let columns = scan
             .keep
             .iter()
             .map(|at| Arc::clone(batch.column(*at)))
             .collect();
         let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
         let kept =
-            RecordBatch::try_new_with_options(Arc::clone(&self.scan.schema), columns, &options)?;
-        let Some(condition) = &self.condition else {
+            RecordBatch::try_new_with_options(Arc::clone(&scan.schema), columns, &options)?;
+        let Some(condition) = &self.work.condition else {
             return Ok(Some(kept));
         };
         let rows = condition.matches(batch)?;
@@ -438,42 +488,166 @@ impl Reader {
         })
     }
 
-    fn fetch(&self, number: usize) -> Result<Opened> {
-        let table = &self.scan.table;
+    /// The bytes for these rows of a file, and for those after them when others will read them.
+    fn fetch(&self, number: usize, rows: Range<usize>, one: &mut OneFile) -> Result<Window> {
+        let work = &self.work;
+        let table = &work.scan.table;
         let shard = &table.shards[number];
-        let ready = {
+        let every = table.ranges()[number].clone();
+        let (early, first) = {
             let mut ahead = self.ahead.lock().unwrap_or_else(PoisonError::into_inner);
-            ahead.opened += 1;
-            ahead.coming.remove(&number)
+            ahead.opened += usize::from(!one.seen);
+            let first = ahead.opened < 2;
+            (ahead.coming.remove(&number), first && !one.seen)
         };
-        let (coming, space) = ready.unwrap_or_else(|| {
-            let space = self.files.space(shard.file.byte_size as usize);
-            (self.bucket.ask(&table.descriptor, shard), space)
-        });
-        self.ask_ahead(number);
+        if !std::mem::replace(&mut one.seen, true) {
+            self.step.seen.files.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut space = None;
+        if let Some((coming, early)) = early {
+            self.ask_ahead(number);
+            let (pieces, kept) = self.wait(coming)?;
+            let early = Arc::into_inner(early)
+                .ok_or_else(|| failed(internal(&"a file that came is still in use")))?;
+            let early = early.into_inner().unwrap_or_else(PoisonError::into_inner);
+            match early.file {
+                Some(file) if early.all => {
+                    let file = file.with(&pieces).map_err(failed)?;
+                    self.keep(shard, &file, kept);
+                    return Ok(Window {
+                        chosen: work.chosen(&file, &every),
+                        rows: every,
+                        file,
+                        _space: early.space,
+                    });
+                }
+                Some(file) => one.file = Some(file),
+                None if early.all => {
+                    return self.whole(shard, &pieces, kept, every, early.space);
+                }
+                None => {}
+            }
+        } else {
+            if shard.file.byte_size <= WHOLE_BYTES {
+                space = Some(self.files.space(shard.file.byte_size as usize));
+            }
+            self.ask_ahead(number);
+        }
+        if one.file.is_none() && shard.file.byte_size > WHOLE_BYTES {
+            let slot = Arc::new(Mutex::new(None));
+            let more = {
+                let (work, slot) = (Arc::clone(work), Arc::clone(&slot));
+                let count = shard.file.row_count;
+                Box::new(move |pieces: &Pieces| {
+                    let ending = ColumnFile::from_end(&work.scan.table.descriptor, pieces, count)?;
+                    Ok(match ending {
+                        Ending::Needs(range) => vec![range],
+                        Ending::Whole => Vec::new(),
+                        Ending::File(file) => {
+                            *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(*file);
+                            Vec::new()
+                        }
+                    })
+                })
+            };
+            let first = vec![ending(shard.file.byte_size)];
+            let coming = self
+                .bucket
+                .ask(table.descriptor.id, shard, first, Some(more));
+            self.wait(coming)?;
+            one.file = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+        }
+        let Some(file) = &one.file else {
+            // It is small, or it has no checksums for its parts.
+            let size = shard.file.byte_size;
+            let space = space.unwrap_or_else(|| self.files.space(size as usize));
+            let all = std::iter::once(0..size).collect();
+            let coming = self.bucket.ask(table.descriptor.id, shard, all, None);
+            let (pieces, kept) = self.wait(coming)?;
+            return self.whole(shard, &pieces, kept, every, space);
+        };
+        // A query that ends with its first rows reads no others.
+        let mut window = if first {
+            rows.clone()
+        } else {
+            rows.start..every.end
+        };
+        let (chosen, requests, bytes) = loop {
+            let chosen = work.chosen(file, &window);
+            let requests = file.requests(&work.scan.read, &chosen);
+            let bytes: u64 = requests.iter().map(|range| range.end - range.start).sum();
+            if window.end == rows.end || bytes <= self.files.at_once() {
+                break (chosen, requests, bytes);
+            }
+            window.end = rows.end.max(window.start + window.len() / 2);
+        };
+        let space = self.files.space(bytes as usize);
+        let file = if requests.is_empty() {
+            file.clone()
+        } else {
+            let coming = self
+                .bucket
+                .ask(table.descriptor.id, shard, requests, None);
+            let (pieces, kept) = self.wait(coming)?;
+            let file = file.with(&pieces).map_err(failed)?;
+            self.keep(shard, &file, kept);
+            file
+        };
+        Ok(Window {
+            rows: window,
+            chosen,
+            file,
+            _space: space,
+        })
+    }
+
+    /// A file that came whole, which has to match its digest.
+    fn whole(
+        &self,
+        shard: &IndexedShard,
+        pieces: &Pieces,
+        kept: bool,
+        rows: Range<usize>,
+        space: FileSpace,
+    ) -> Result<Window> {
+        let bytes = pieces.get(0..shard.file.byte_size);
+        let bytes = bytes.ok_or_else(|| failed(unreadable()))?;
+        if !kept {
+            shard
+                .verify_bytes(&bytes)
+                .map_err(|_| failed(unreadable()))?;
+            self.bucket.keep(shard, pieces);
+        }
+        let table = &self.work.scan.table.descriptor;
+        let file = ColumnFile::open(table, bytes, shard.file.row_count).map_err(failed)?;
+        Ok(Window {
+            chosen: self.work.chosen(&file, &rows),
+            rows,
+            file,
+            _space: space,
+        })
+    }
+
+    fn keep(&self, shard: &IndexedShard, file: &ColumnFile, kept: bool) {
+        if !kept {
+            self.bucket.keep(shard, file.pieces());
+        }
+    }
+
+    /// Waits for bytes, and counts them. Those that this server still had were checked before.
+    fn wait(&self, coming: Coming) -> Result<(Pieces, bool)> {
         let seen = &self.step.seen;
         let start = nabedra_rt::time::now_std();
         let came = coming();
         let waited = nabedra_rt::time::elapsed(start).as_nanos() as u64;
         seen.waited.fetch_add(waited, Ordering::Relaxed);
-        let Came {
-            bytes,
-            before,
-            kept,
-        } = came.map_err(failed)?;
-        let before = before.as_nanos() as u64;
+        let came = came.map_err(failed)?;
+        let before = came.before.as_nanos() as u64;
         seen.waited.fetch_add(before, Ordering::Relaxed);
         seen.nanos.fetch_add(before, Ordering::Relaxed);
-        seen.files.fetch_add(1, Ordering::Relaxed);
-        if !kept {
-            seen.requests.fetch_add(1, Ordering::Relaxed);
-            seen.bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
-        }
-        let file = ColumnFile::open(&table.descriptor, bytes, shard.file.row_count);
-        Ok(Opened {
-            file: file.map_err(failed)?,
-            _space: space,
-        })
+        seen.requests.fetch_add(came.requests, Ordering::Relaxed);
+        seen.bytes.fetch_add(came.bytes, Ordering::Relaxed);
+        Ok((came.pieces, came.requests == 0))
     }
 
     /// Asks for the files after this one, while there is memory for them. A query that ends with its
@@ -486,18 +660,158 @@ impl Reader {
         if ahead.opened < 2 {
             return;
         }
-        let table = &self.scan.table;
+        let table = &self.work.scan.table;
         while ahead.asked < ahead.numbers.len() && ahead.coming.len() < AHEAD {
             let next = ahead.numbers[ahead.asked];
             let shard = &table.shards[next];
-            let Some(space) = self.files.space_now(shard.file.byte_size as usize) else {
+            let size = shard.file.byte_size;
+            let expected = self.work.expected(shard);
+            let Some(space) = self.files.space_now(expected as usize) else {
                 return;
             };
-            let coming = self.bucket.ask(&table.descriptor, shard);
-            ahead.coming.insert(next, (coming, space));
+            let early = Arc::new(Mutex::new(Early {
+                space,
+                file: None,
+                all: size <= WHOLE_BYTES,
+            }));
+            let coming = if size <= WHOLE_BYTES {
+                let all = std::iter::once(0..size).collect();
+                self.bucket.ask(table.descriptor.id, shard, all, None)
+            } else {
+                let more = self
+                    .work
+                    .all_of(shard, table.ranges()[next].clone(), Arc::clone(&early));
+                let first = vec![ending(size)];
+                self.bucket
+                    .ask(table.descriptor.id, shard, first, Some(more))
+            };
+            ahead.coming.insert(next, (coming, early));
             ahead.asked += 1;
         }
     }
+}
+
+impl Work {
+    /// The rows that can meet the conditions, by the smallest and largest values of each group of the
+    /// file and of its pages.
+    fn chosen(&self, file: &ColumnFile, rows: &Range<usize>) -> Vec<Range<usize>> {
+        let all = || vec![rows.clone()];
+        let Some(skip) = &self.skip else {
+            return all();
+        };
+        let columns: Vec<_> = skip.columns.iter().map(|at| self.scan.read[*at]).collect();
+        let bounds: Option<Vec<_>> = columns.iter().map(|column| file.bounds(*column)).collect();
+        // Files have one row group, which is why one answer is for all the rows.
+        if let Some(keep) = bounds.and_then(|bounds| skip.keep(bounds))
+            && keep.count_set_bits() == 0
+        {
+            return Vec::new();
+        }
+        let Some((pages, bounds)) = file.page_bounds(&columns) else {
+            return all();
+        };
+        let Some(keep) = skip.keep(bounds).filter(|keep| keep.len() == pages.len()) else {
+            return all();
+        };
+        let mut chosen: Vec<Range<usize>> = Vec::new();
+        for at in keep.set_indices() {
+            let page = &pages[at];
+            match chosen.last_mut() {
+                Some(last) if last.end == page.start => last.end = page.end,
+                _ => chosen.push(page.clone()),
+            }
+        }
+        meeting(&chosen, rows)
+    }
+
+    /// About how many bytes of a file the columns take that are read of it.
+    fn expected(&self, shard: &IndexedShard) -> u64 {
+        let size = shard.file.byte_size;
+        if size <= WHOLE_BYTES {
+            return size;
+        }
+        let schema = &self.scan.table.descriptor.schema;
+        let rows = shard.file.row_count;
+        let fixed: Vec<_> = schema.values().map(|ty| fixed_width(ty)).collect();
+        let known: u64 = fixed.iter().flatten().map(|width| width * rows).sum();
+        let others = fixed.iter().filter(|width| width.is_none()).count() as u64;
+        let other = size.saturating_sub(known) / others.max(1);
+        let read = self.scan.read.iter();
+        let bytes: u64 = read
+            .map(|at| fixed[*at].map_or(other, |width| width * rows))
+            .sum();
+        // The levels of columns that can be empty, and blocks that are read whole.
+        (bytes + bytes / 16 + (1 << 20)).min(size)
+    }
+
+    /// Asks for all that the scan needs of a file once its end came, if its space has room for that.
+    fn all_of(
+        self: &Arc<Self>,
+        shard: &IndexedShard,
+        rows: Range<usize>,
+        early: Arc<Mutex<Early>>,
+    ) -> More {
+        let (work, count) = (Arc::clone(self), shard.file.row_count);
+        let mut early = Some(early);
+        Box::new(move |pieces| {
+            let Some(held) = &early else {
+                return Ok(Vec::new());
+            };
+            let ending = ColumnFile::from_end(&work.scan.table.descriptor, pieces, count)?;
+            let mut slot = held.lock().unwrap_or_else(PoisonError::into_inner);
+            let wanted = match ending {
+                Ending::Needs(range) => return Ok(vec![range]),
+                Ending::Whole => std::iter::once(0..pieces.length()).collect(),
+                Ending::File(file) => {
+                    let wanted = file.requests(&work.scan.read, &work.chosen(&file, &rows));
+                    slot.file = Some(*file);
+                    wanted
+                }
+            };
+            let bytes: u64 = wanted.iter().map(|range| range.end - range.start).sum();
+            slot.all = slot.space.fits(bytes as usize);
+            let wanted = if slot.all { wanted } else { Vec::new() };
+            drop(slot);
+            // Whoever waits for the file has the rest of it alone.
+            early = None;
+            Ok(wanted)
+        })
+    }
+}
+
+/// The last bytes of a file, which mostly have its whole footer.
+pub(super) fn ending(size: u64) -> Range<u64> {
+    const BLOCK: u64 = crate::snapshot::BLOCK_BYTES;
+    size.saturating_sub(END_BYTES) / BLOCK * BLOCK..size
+}
+
+/// The bytes of a value in a file, when all have as many.
+fn fixed_width(ty: &ColumnType) -> Option<u64> {
+    use ColumnType as T;
+    Some(match ty {
+        T::Bool => 1,
+        T::Int8 | T::Int16 | T::Int32 | T::Float32 | T::Date => 4,
+        T::Int64 | T::Float64 | T::Timestamp => 8,
+        T::Decimal { digits, .. } => crate::columns::decimal_width(*digits) as u64,
+        T::Utf8 | T::Bytes | T::List(_) | T::Record(_) => return None,
+    })
+}
+
+/// The parts of these ranges that are in `rows`.
+fn meeting(ranges: &[Range<usize>], rows: &Range<usize>) -> Vec<Range<usize>> {
+    ranges
+        .iter()
+        .map(|range| range.start.max(rows.start)..range.end.min(rows.end))
+        .filter(|range| !range.is_empty())
+        .collect()
+}
+
+pub(super) fn unreadable() -> ProtocolError {
+    ProtocolError::new(
+        ErrorCode::StorageUnavailable,
+        "a file of the table can't be read from the bucket",
+        Outcome::NotApplied,
+    )
 }
 
 /// Some rows of a batch, also of one without columns.

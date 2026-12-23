@@ -1,13 +1,15 @@
 //! One conditional publication head per table UUID. Namespace changes use a
 //! separate root, and retirement keeps all replay records outside the data prefix.
 use super::{
-    CatalogFence, Decision, FenceTransition, HistoryBudget, HistoryLookup, Object, ObjectKey,
+    CatalogFence, Decision, FenceTransition, HistoryBudget, HistoryLookup, Object, ObjectHash,
+    ObjectKey,
     ObjectStore, PublicationOutcome, RangeIndexHead, Storage, StorageError, WriteCondition,
     decision::{bounded, object},
     decision_index::{PageHash, Reads, hex, page_hash, parse_hex},
 };
 use crate::protocol::{
-    MAX_BODY_BYTES, MAX_CATALOG_BYTES, Operation, TableDescriptor, parse_request,
+    MAX_BODY_BYTES, MAX_CATALOG_BYTES, Operation, SaveMode, SavePayload, TableDescriptor,
+    parse_request,
 };
 use nabedra_rt::time::{Instant, timeout_at};
 use serde::{Deserialize, Serialize};
@@ -41,6 +43,17 @@ pub struct TableSnapshot {
     pub index: RangeIndexHead,
     /// High-water mark, including IDs of dropped columns.
     pub last_column_id: u64,
+    /// The files that `table.load` read into it, in lists that grow so that there are few.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loaded: Vec<LoadedFiles>,
+}
+
+/// A list of loaded files in the bucket.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoadedFiles {
+    pub list: ObjectHash,
+    pub files: u64,
 }
 
 impl TableSnapshot {
@@ -61,6 +74,24 @@ impl TableSnapshot {
 
     fn validate_change(&self, next: &Self, operation: &Operation) -> Result<(), StorageError> {
         next.validate()?;
+        if let Operation::Save(payload) = operation {
+            // The rows of a query can be another table under the same name. All else keeps its columns.
+            let same = self.descriptor.id == next.descriptor.id
+                && self.descriptor.name == next.descriptor.name
+                && self.descriptor.name == payload.name
+                && self.last_column_id <= next.last_column_id;
+            let kept = self.descriptor == next.descriptor
+                && self.last_column_id == next.last_column_id
+                && self.loaded == next.loaded;
+            return if same && (kept || payload.mode == SaveMode::Replace) {
+                Ok(())
+            } else {
+                Err(StorageError::InvalidCatalog)
+            };
+        }
+        if self.loaded != next.loaded && !matches!(operation, Operation::Load(_)) {
+            return Err(StorageError::InvalidCatalog);
+        }
         let mut descriptor = self.descriptor.clone();
         let mut last_column_id = self.last_column_id;
         match operation {
@@ -256,6 +287,14 @@ impl TableRequestBinding {
     ) -> Result<(), StorageError> {
         let conflict = StorageError::Conflict;
         let original = self.admitted_schema().ok_or(conflict)?;
+        // It compares the columns of its rows with those of the table as it is.
+        if let Operation::Save(payload) = operation {
+            return if original.id == current.id && payload.name == current.name {
+                Ok(())
+            } else {
+                Err(conflict)
+            };
+        }
         if table_target(operation)? != Some(current.id)
             || original.id != current.id
             || original.key != current.key
@@ -282,6 +321,7 @@ impl TableRequestBinding {
                             .flat_map(|row| row.keys())
                             .all(|name| same(name))
                 }
+                Operation::Load(_) => complete(),
                 Operation::InsertColumns(p) => {
                     complete() && p.columns.iter().all(|name| same(name))
                 }
@@ -323,7 +363,9 @@ impl TableRequestBinding {
 
 fn table_target(operation: &Operation) -> Result<Option<Uuid>, StorageError> {
     Ok(Some(match operation {
-        Operation::Create(_) => return Ok(None),
+        // The name of a save can have a table or not.
+        Operation::Create(_) | Operation::Save(_) => return Ok(None),
+        Operation::Load(p) => p.table_id,
         Operation::Drop(p) => p.table_id,
         Operation::AddColumn(p) => p.table_id,
         Operation::DropColumn(p) => p.table_id,
@@ -387,6 +429,15 @@ impl<B: ObjectStore> Storage<B> {
         }
         let target_proof = match (&request.operation, head) {
             (Operation::Create(payload), None) => RequestTarget::Create(payload.name.clone()),
+            (Operation::Save(payload), None) => RequestTarget::Create(payload.name.clone()),
+            (Operation::Save(payload), Some(head))
+                if payload.name == head.snapshot().descriptor.name
+                    && head.table_id() == table_id
+                    && head.fence() == fence
+                    && head.state() == TableHeadState::Live =>
+            {
+                RequestTarget::Mutation(head.snapshot().descriptor.clone())
+            }
             (_, Some(head))
                 if target == Some(head.table_id())
                     && head.fence() == fence
@@ -556,6 +607,88 @@ impl<B: ObjectStore> Storage<B> {
     }
 }
 
+impl<B: ObjectStore> Storage<B> {
+    /// The answer that a finished job of `query.save` gave for this table.
+    pub(crate) async fn finished_job(
+        &self,
+        head: &LoadedTableHead,
+        job: &str,
+        budget: HistoryBudget,
+    ) -> Result<Option<Decision>, StorageError> {
+        let mut reads = Reads {
+            records: 0,
+            bytes: 0,
+        };
+        let table = head.table_id();
+        let root = head.head.index_root()?;
+        let found = self
+            .index_find_scoped(
+                Some(table),
+                &root,
+                job_id(job),
+                budget.deadline(),
+                &mut reads,
+                budget.caps(),
+            )
+            .await?;
+        let Some(id) = found else {
+            return Ok(None);
+        };
+        let key = ObjectKey::table_decision(table, id);
+        let object = self
+            .read_table_history_object(&key, super::MAX_DECISION_BYTES, budget, &mut reads)
+            .await?;
+        let decision = Decision::decode(&object.bytes)?;
+        if decision.id != id || decision.response_status != 200 {
+            return Err(StorageError::InvalidCatalog);
+        }
+        Ok(Some(decision))
+    }
+
+    /// Makes the job of a save that succeeds known with the save itself.
+    async fn index_job(
+        &self,
+        decision: &Decision,
+        table: Uuid,
+        root: PageHash,
+        deadline: Instant,
+    ) -> Result<PageHash, StorageError> {
+        let request = parse_request(decision.request_body.as_bytes())
+            .map_err(|_| StorageError::InvalidCatalog)?;
+        let Operation::Save(SavePayload { job: Some(job), .. }) = &request.operation else {
+            return Ok(root);
+        };
+        let (job, mut reads) = (
+            job_id(job),
+            Reads {
+                records: 0,
+                bytes: 0,
+            },
+        );
+        let caps = (64, 64 * super::MAX_INDEX_PAGE_BYTES);
+        if decision.response_status != 200
+            || self
+                .index_find_scoped(Some(table), &root, job, deadline, &mut reads, caps)
+                .await?
+                .is_some()
+        {
+            return Ok(root);
+        }
+        let (root, pages) = self
+            .index_insert_scoped(Some(table), Some(root), job, decision.id, deadline)
+            .await?;
+        self.put_index_pages_scoped(Some(table), pages, deadline)
+            .await?;
+        Ok(root)
+    }
+}
+
+/// The place of a job among the requests of its table.
+fn job_id(job: &str) -> Uuid {
+    let hash = page_hash(format!("job {job}").as_bytes());
+    uuid::Builder::from_custom_bytes(hash[..16].try_into().expect("16 bytes")).into_uuid()
+}
+
 fn referenced(error: StorageError) -> StorageError {
     if error == StorageError::NotFound {
         StorageError::InvalidCatalog
@@ -639,7 +772,8 @@ impl PreparedTablePublication {
         let drop_success =
             matches!(&request.operation, Operation::Drop(_)) && decision.response_status == 200;
         if drop != drop_success
-            || target != Some(base.table_id())
+            || target.is_some_and(|target| target != base.table_id())
+            || matches!(&request.operation, Operation::Create(_))
             || binding.table_id != base.table_id()
             || binding.request_id != decision.request_id
             || !binding.matches_body(decision.request_body.as_bytes())
@@ -726,11 +860,12 @@ impl PreparedTablePublication {
                 deadline,
             )
             .await?;
-        let mut head = self.head;
-        head.decision_index = hex(&root);
         storage
             .put_index_pages_scoped(Some(table), pages, deadline)
             .await?;
+        let root = storage.index_job(&self.decision, table, root, deadline).await?;
+        let mut head = self.head;
+        head.decision_index = hex(&root);
         deadline_read(
             deadline,
             storage.write_immutable(

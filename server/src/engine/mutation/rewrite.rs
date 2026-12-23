@@ -1,6 +1,6 @@
 //! Bounded replacement of one captured partition.
 use super::{
-    Change, ChangeSize, MutationResult, RowKey, apply, cell, error, merge, row_key, same_scalar,
+    Change, ChangeSize, MutationResult, RowKey, apply, cell, error, large, merge, row_key, same_scalar,
     validate_row_mutation,
 };
 use crate::{
@@ -117,6 +117,9 @@ pub(in crate::engine) fn rewrite_memory(
     change: ChangeSize,
     target: PartitionSize,
 ) -> Result<u64, ProtocolError> {
+    if snapshot::is_large(table, file) {
+        return Ok(large::memory(file, change.memory, target));
+    }
     Ok(Memory::estimate(table, file, change, target)?.total())
 }
 
@@ -129,6 +132,9 @@ pub(in crate::engine) fn rewrite<P>(
     begin: impl FnOnce(MutationResult, bool) -> Result<P, ProtocolError>,
     mut emit: impl FnMut(&mut P, EncodedPartition) -> Result<(), ProtocolError>,
 ) -> Result<P, ProtocolError> {
+    if snapshot::is_large(table, file) {
+        return large::rewrite(table, file, bytes, change, target, begin, emit);
+    }
     let operation = match change {
         Change::Rows(operation) => operation,
         Change::Columns(new) => {
@@ -175,16 +181,16 @@ pub(in crate::engine) fn rewrite<P>(
     Ok(output)
 }
 
-enum EditValue<'a> {
+pub(super) enum EditValue<'a> {
     Insert(&'a Row),
     Upsert(&'a Row),
     Update(&'a Row),
     Delete,
 }
 
-struct Edit<'a> {
-    key: RowKey<'a>,
-    value: EditValue<'a>,
+pub(super) struct Edit<'a> {
+    pub(super) key: RowKey<'a>,
+    pub(super) value: EditValue<'a>,
 }
 
 fn key_ref(key: &Key) -> RowKey<'_> {
@@ -194,7 +200,7 @@ fn key_ref(key: &Key) -> RowKey<'_> {
     }
 }
 
-fn edits<'a>(
+pub(super) fn edits<'a>(
     table: &TableDescriptor,
     operation: &'a Operation,
     point: impl FnOnce(&Key) -> Result<Option<Row>, ProtocolError>,

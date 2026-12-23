@@ -190,7 +190,29 @@ pub(super) struct FileSpace {
     granted: Option<usize>,
 }
 
+impl FileSpace {
+    /// Makes it as large as the bytes that came to be needed, if there is memory for that.
+    pub fn fits(&mut self, bytes: usize) -> bool {
+        let Some(granted) = &mut self.granted else {
+            return false;
+        };
+        if bytes > *granted && !self.files.memory.grow(bytes - *granted) {
+            return false;
+        }
+        if bytes < *granted {
+            self.files.memory.shrink(*granted - bytes);
+        }
+        *granted = bytes;
+        true
+    }
+}
+
 impl Files {
+    /// The most bytes of one file to have at once.
+    pub fn at_once(&self) -> u64 {
+        self.memory.limit / 8
+    }
+
     pub fn new(memory: Arc<Budget>) -> Arc<Self> {
         Arc::new(Self {
             memory,

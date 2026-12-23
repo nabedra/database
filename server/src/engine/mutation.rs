@@ -10,8 +10,10 @@ use arrow_array::RecordBatch;
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
+mod large;
 mod merge;
 mod rewrite;
+pub(crate) use large::{Equal, Merged};
 pub(crate) use merge::{Merge, old_rows};
 pub(crate) use rewrite::staged_part_memory;
 pub(super) use rewrite::{rewrite, rewrite_memory};
@@ -149,7 +151,9 @@ pub(crate) fn validate_row_mutation(
     operation: &Operation,
 ) -> Result<(), ProtocolError> {
     operation.validate_for_table(table)?;
-    if let Operation::InsertMany(payload) = operation {
+    if let Operation::InsertMany(payload) = operation
+        && table.is_keyed()
+    {
         let mut keys = BTreeSet::new();
         if payload
             .rows
@@ -303,6 +307,16 @@ enum RowKey<'a> {
     Utf8(&'a str),
     Int64(i64),
 }
+
+impl RowKey<'_> {
+    fn owned(&self) -> Key {
+        match self {
+            Self::Utf8(key) => Key::Utf8((*key).to_owned()),
+            Self::Int64(key) => Key::Int64(*key),
+        }
+    }
+}
+
 fn row_key<'a>(table: &TableDescriptor, row: &'a Row) -> RowKey<'a> {
     match &row[&table.key] {
         Scalar::Utf8(value) => RowKey::Utf8(value),

@@ -738,6 +738,7 @@ async fn create(
             .await
             .map_err(storage_error)?;
         let snapshot = TableSnapshot {
+            loaded: Vec::new(),
             last_column_id: descriptor.schema.len() as u64,
             descriptor,
             index,
@@ -1037,15 +1038,15 @@ async fn get(
     payload: protocol::KeyPayload,
     lease: &mut PayloadLease,
 ) -> Result<EncodedResponse> {
-    let snapshot = pin.snapshot();
-    let table = &snapshot.descriptor;
+    let captured = pin.snapshot();
+    let table = &captured.descriptor;
     let operation = Operation::Get(payload);
     operation.validate_for_table(table)?;
     let Operation::Get(payload) = operation else {
         unreachable!("made above");
     };
     let index =
-        engine::open_accounted_index(storage, &peers.worker.cpu, table.id, &snapshot.index, false)
+        engine::open_accounted_index(storage, &peers.worker.cpu, table.id, &captured.index, false)
             .await?;
     let located = index.route(&payload.key).await.map_err(storage_error)?;
     let Some(located) = located else {
@@ -1056,13 +1057,18 @@ async fn get(
         ));
     };
     let (shard, _endpoint_memory) = located.into_parts();
+    if snapshot::is_large(table, &shard.file) {
+        let (store, pool) = (peers.data.storage(), &peers.worker.cpu);
+        let row = engine::plan::one_row(&store, pool, table, &shard, payload.key).await?;
+        return Ok(response::encode_success(id, &ExecuteResult::Row(row), false));
+    }
     let task = Task::Get {
         file: shard.file.into(),
         key: payload.key,
     };
     let job = envelope(
         peers,
-        snapshot,
+        captured,
         Some(pin.pin_id()),
         task,
         Some(shard.object_sha256),
@@ -1195,6 +1201,10 @@ async fn write_shards(
 ) -> Result<(RangeIndexHead, engine::MutationResult)> {
     let table = &snapshot.descriptor;
     engine::validate_row_mutation(table, &operation)?;
+    if !table.is_keyed() {
+        let pool = &peers.worker.cpu;
+        return engine::insert_after(storage, pool, snapshot, &operation, commit).await;
+    }
     let index =
         engine::open_accounted_index(storage, &peers.worker.cpu, table.id, &snapshot.index, false)
             .await?;

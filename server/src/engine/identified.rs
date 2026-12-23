@@ -22,7 +22,11 @@ pub(crate) fn operation_table_id(operation: &Operation) -> Option<Uuid> {
         Operation::Get(p) | Operation::Delete(p) => p.table_id,
         Operation::Update(p) => p.table_id,
         Operation::Collect(p) | Operation::Count(p) | Operation::Explain(p) => p.table_id,
+        Operation::Load(p) => p.table_id,
+        Operation::Export(p) => p.table_id,
         Operation::Create(_)
+        | Operation::Save(_)
+        | Operation::DescribeFiles(_)
         | Operation::Describe(_)
         | Operation::DescribeId(_)
         | Operation::List(_)
@@ -335,7 +339,14 @@ impl<B: ObjectStore + 'static> Engine<B> {
                         }
                         (table_id, Some(head))
                     }
-                    None => (nabedra_rt::ids::uuid_v4(), None),
+                    None => match &request.operation {
+                        Operation::Save(payload) => {
+                            super::named_table(storage, &payload.name, fence)
+                                .await
+                                .map_err(|_| unavailable())?
+                        }
+                        _ => (nabedra_rt::ids::uuid_v4(), None),
+                    },
                 };
                 storage
                     .bind_table_request(id, table_id, body, fence, head.as_ref())
@@ -354,6 +365,14 @@ impl<B: ObjectStore + 'static> Engine<B> {
             return Err(identity_conflict());
         }
 
+        if matches!(&request.operation, Operation::Save(_)) {
+            if let MutationAdmission::Queued(Some(captured)) = admission
+                && binding.admitted_schema() != Some(captured)
+            {
+                return Err(unavailable());
+            }
+            return self.execute_save(request, body, &binding, fence).await;
+        }
         let table_id = binding.table_id();
         for attempt in 1..=3 {
             if attempt != 1 {
@@ -460,6 +479,56 @@ impl<B: ObjectStore + 'static> Engine<B> {
             .ok_or_else(unavailable)
     }
 
+    /// Reads its tables at the moment it starts, and answers when its rows are there.
+    async fn execute_save(
+        &self,
+        request: &Request,
+        body: &[u8],
+        binding: &TableRequestBinding,
+        fence: CatalogFence,
+    ) -> Result<EncodedResponse, ProtocolError> {
+        use crate::node::queue_runtime::{pin_at_one_moment, plan_tables};
+        let storage = self.storage();
+        if let Some(decision) = self
+            .replay_table_decision(binding, history_budget()?)
+            .await?
+        {
+            return Ok(terminal(decision));
+        }
+        if binding.admitted_fence() != Some(fence) {
+            return Err(unavailable());
+        }
+        let guard = || -> std::pin::Pin<Box<dyn Future<Output = _> + Send + '_>> {
+            Box::pin(async move {
+                match self.current_standalone_fence().await {
+                    Ok(current) if current == fence => Ok(()),
+                    _ => Err(unavailable()),
+                }
+            })
+        };
+        let save = Save {
+            store: self.clone(),
+            pool: self.worker_pool(),
+            target: self.partition_size(),
+            fence,
+            others: None,
+            guard: &guard,
+        };
+        let Operation::Save(payload) = &request.operation else {
+            return Err(unavailable());
+        };
+        let tables = plan_tables(payload.plan.plan());
+        let pins = pin_at_one_moment(storage, &tables, |table| {
+            storage.pin_table_reader(table, fence, nabedra_rt::ids::uuid_v4())
+        })
+        .await?;
+        let answer = Box::pin(save.save(request, body, payload, binding, &pins)).await;
+        for pin in &pins {
+            self.release_operation_pin(Some(pin)).await.ok();
+        }
+        answer
+    }
+
     async fn create_generation(
         &self,
         request: &Request,
@@ -477,6 +546,7 @@ impl<B: ObjectStore + 'static> Engine<B> {
             .await
             .map_err(storage_failure)?;
         let snapshot = TableSnapshot {
+            loaded: Vec::new(),
             last_column_id: descriptor.column_ids.len() as u64,
             index,
             descriptor,

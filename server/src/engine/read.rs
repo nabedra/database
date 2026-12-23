@@ -81,6 +81,10 @@ impl<B: ObjectStore + 'static> Engine<B> {
         let Some(located) = located else {
             return Ok(None);
         };
+        if crate::snapshot::is_large(table, &located.shard.file) {
+            let pool = self.worker_pool();
+            return super::plan::one_row(self, pool, table, &located.shard, payload.key).await;
+        }
         partition::read_row(
             self.worker_pool(),
             self.storage(),

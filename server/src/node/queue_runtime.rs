@@ -907,6 +907,7 @@ pub(crate) fn reader_tables(operation: &crate::protocol::Operation) -> Vec<Uuid>
     use crate::protocol::Operation;
     match operation {
         Operation::Get(payload) => vec![payload.table_id],
+        Operation::Export(payload) => vec![payload.table_id],
         Operation::CollectPlan(payload)
         | Operation::CountPlan(payload)
         | Operation::ExplainPlan(payload) => plan_tables(payload.plan.plan()),
@@ -1051,6 +1052,14 @@ pub(crate) async fn capture_request<B: ObjectStore>(
                     fence,
                     None,
                 )
+                .await
+                .map_err(map_binding)?
+        } else if let crate::protocol::Operation::Save(payload) = &request.operation {
+            let (table, head) = crate::engine::named_table(storage, &payload.name, fence)
+                .await
+                .map_err(|_| unavailable())?;
+            storage
+                .bind_table_request(request.request_id, table, bytes, fence, head.as_ref())
                 .await
                 .map_err(map_binding)?
         } else if let Some(table) = crate::engine::operation_table_id(&request.operation) {

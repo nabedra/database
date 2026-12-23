@@ -22,13 +22,17 @@ use crate::{
 
 mod budget;
 mod footer;
+mod large;
 mod partition;
 mod read;
 pub(crate) mod stream;
+mod sums;
 
 pub use partition::{EncodedPartition, encode_partition_range};
+pub(crate) use large::{FileWriter, check_large, compare_keys, equal_neighbors, first_from, is_large};
 pub(crate) use partition::{batch_key, encode_batch_range_each, encode_partition_range_each};
-pub(crate) use read::{ColumnFile, partition_batches};
+pub(crate) use read::{ColumnFile, Ending, partition_batches};
+pub(crate) use sums::BLOCK_BYTES;
 pub(crate) use stream::{read_partition_key, scan_partition_batches};
 
 /// Storage and transport callers cap the closed object before collecting it.

@@ -109,7 +109,7 @@ impl<'a, S> Asked<'a, S> {
         })
     }
 
-    async fn gather(&self, query: &Query) -> Result<Away, ProtocolError> {
+    pub(super) async fn gather(&self, query: &Query) -> Result<Away, ProtocolError> {
         let leaves = match self.others {
             Some(_) => query.leaves(),
             None => Vec::new(),
@@ -121,7 +121,7 @@ impl<'a, S> Asked<'a, S> {
     }
 
     /// Runs `work` as a job of the pool. When the caller stops waiting, the job stops soon after.
-    async fn job<B: ObjectStore + 'static, T: Send + 'static>(
+    pub(super) async fn job<B: ObjectStore + 'static, T: Send + 'static>(
         &self,
         first: Vec<(Uuid, IndexedShard)>,
         work: impl FnOnce(&Site) -> Result<T, ProtocolError> + Send + 'static,

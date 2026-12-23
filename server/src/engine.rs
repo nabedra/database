@@ -15,14 +15,16 @@ mod partition_cache;
 pub(crate) mod plan;
 mod point;
 mod read;
+mod save;
 mod write;
 pub(crate) use write::splice_shard;
 
 pub(crate) use identified::operation_table_id;
 pub(crate) use kept_files::KeptFiles;
 pub use mutation::MutationResult;
+pub(crate) use save::{Save, insert_after, named_table};
 pub(crate) use mutation::{
-    Change, ChangeSize, create_descriptor, evolve_snapshot, staged_part_memory,
+    Equal, Merged, Change, ChangeSize, create_descriptor, evolve_snapshot, staged_part_memory,
     validate_row_mutation,
 };
 pub(crate) use partition::row_key;

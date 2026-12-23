@@ -1,10 +1,14 @@
 //! Validated, unit-bearing partition sizes. SI units use 1000 and IEC units use 1024.
 use std::{fmt, str::FromStr};
 
-/// Peak decoded allocation budget for one Parquet shard.
+/// Peak decoded allocation budget for one Parquet shard whose rows are in memory one by one.
 pub const MAX_DECODED_PARTITION_BYTES: usize = 64 * 1024 * 1024;
 /// Object transport ceiling shared with the HTTP storage adapter.
-pub const MAX_ENCODED_PARTITION_BYTES: usize = 80 * 1024 * 1024;
+pub const MAX_ENCODED_PARTITION_BYTES: usize = 160 * 1024 * 1024;
+/// Rows of one file, at most.
+pub const MAX_PARTITION_ROWS: usize = 16 * 1024 * 1024;
+/// The values of a file and the names of their columns in every row.
+pub const MAX_PAYLOAD_BYTES: u64 = 8 << 30;
 /// Existing storage and transport callers use this name for the object limit.
 pub const MAX_PARTITION_BYTES: usize = MAX_ENCODED_PARTITION_BYTES;
 
@@ -24,7 +28,7 @@ impl PartitionSize {
 impl Default for PartitionSize {
     fn default() -> Self {
         Self {
-            bytes: 64 * 1024 * 1024,
+            bytes: 128 * 1024 * 1024,
         }
     }
 }
@@ -36,7 +40,7 @@ impl fmt::Display for PartitionSizeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "partition size must be a positive integer with unit B, KB, MB, KiB or MiB, at most {MAX_PARTITION_BYTES} B (80 MiB)",
+            "partition size must be a positive integer with unit B, KB, MB, KiB or MiB, at most {MAX_PARTITION_BYTES} B (160 MiB)",
         )
     }
 }
