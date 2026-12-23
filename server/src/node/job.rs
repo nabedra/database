@@ -1,19 +1,19 @@
 //! Typed CONTROL records only. Parsing does not resolve catalogs or publish data.
 //! Use the bounded parse/encode entry points at the future framing boundary.
 use crate::{
-    engine::{Change, ChangeSize},
+    engine::{Change, ChangeSize, plan::Did},
     partition_size::{MAX_DECODED_PARTITION_BYTES, MAX_PARTITION_BYTES},
     protocol::{
         self, BatchPayload, ColumnsPayload, ErrorCode, Key, KeyPayload, MAX_BATCH_ROWS,
-        MAX_BODY_BYTES, MAX_TABLE_ROWS, Operation, ProtocolError, Query, QueryPayload, Request,
-        Row, RowPayload, TableDescriptor, UpdatePayload,
+        MAX_BODY_BYTES, MAX_TABLE_ROWS, Operation, ProtocolError, Request, Row, RowPayload,
+        TableDescriptor, UpdatePayload,
     },
     snapshot::MAX_ENCODED_SNAPSHOT_BYTES,
     storage::{IndexedShard, KeyRange, ObjectHash, ObjectKey, PartitionFile},
 };
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::value::RawValue;
-use std::{borrow::Cow, collections::BTreeSet, fmt};
+use std::{collections::BTreeSet, fmt};
 use uuid::Uuid;
 
 pub(super) const CAPTURED_JOB_VERSION: u32 = 2;
@@ -28,6 +28,7 @@ const MAX_PARTITION_ROWS: usize = MAX_DECODED_PARTITION_BYTES / 8;
 pub const MAX_PREPARATION_ROWS: usize = MAX_PARTITION_ROWS + MAX_BATCH_ROWS;
 pub const MAX_ERROR_BYTES: usize = 1024;
 pub const MAX_CATALOG_ETAG_BYTES: usize = 1024;
+pub(super) const MAX_SCAN_FILES: usize = 4096;
 
 /// A job failure makes no assertion about the database outcome.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -288,22 +289,17 @@ impl<'de> Deserialize<'de> for RowMutation {
         }
     }
 }
+record!(ScanFile {
+    file: FileInput,
+    sha256: ObjectHash
+});
 tagged!(Task {
     Get => "get" { file:FileInput, key:Key },
-    Collect => "collect" { file:FileInput, #[serde(deserialize_with="protocol::deserialize_object")] query:Query },
-    Count => "count" { file:FileInput, #[serde(deserialize_with="protocol::deserialize_object")] query:Query },
+    // The first steps of a query, as the engine writes them for itself, and files of the table in the
+    // order of its keys. `table_capture` has the digest of the first one.
+    Scan => "scan" { files:Vec<ScanFile>, work:String },
     Prepare => "prepare" { #[serde(deserialize_with="nullable")] file:Option<FileInput>, #[serde(deserialize_with="range")] range:KeyRange, mutation:RowMutation, target_bytes:u64 }
 });
-impl Task {
-    pub(crate) fn aggregate_query(&self) -> Option<&Query> {
-        match self {
-            Self::Collect { query, .. } | Self::Count { query, .. } if query.is_aggregate() => {
-                Some(query)
-            }
-            _ => None,
-        }
-    }
-}
 record!(QueueBinding {
     #[serde(default,skip_serializing_if="Option::is_none")]
     storage_digest: Option<[u8;32]>,
@@ -341,9 +337,7 @@ record!(PartMeta {
 });
 tagged!(JobResult {
     Get => "get" {source_rows:u64, source_payload_bytes:u64, found:bool},
-    Collect => "collect" {source_rows:u64, source_payload_bytes:u64, matched_rows:u64},
-    Count => "count" {source_rows:u64, source_payload_bytes:u64, matched_rows:u64},
-    Aggregate => "aggregate" {source_rows:u64, source_payload_bytes:u64, groups:u64, memory_bytes:u64},
+    Scanned => "scanned" {rows:Vec<u64>, memory_bytes:u64, did:Vec<Did>},
     Prepared => "prepared" {effect:Effect, #[serde(deserialize_with="nullable")] replacement_count:Option<u32>},
     Error => "error" {#[serde(deserialize_with="error_code")] code:ErrorCode, message:String}
 });
@@ -399,12 +393,44 @@ impl FileInput {
         Ok(())
     }
 }
+/// Whether the index has these files, which are in its order.
+async fn check_shards<B: crate::storage::ObjectStore>(
+    index: &crate::storage::RangeIndex<'_, B>,
+    files: impl ExactSizeIterator<Item = &ScanFile>,
+) -> super::http::Result<()> {
+    use super::http::unavailable;
+    let mut files = files.peekable();
+    let lower = |file: &ScanFile| match &file.file {
+        FileInput::Partition { range, .. } => range.lower.clone(),
+        FileInput::Legacy { .. } => None,
+    };
+    let Some(first) = files.peek() else {
+        return Ok(());
+    };
+    let rest = KeyRange {
+        lower: lower(first),
+        upper: None,
+    };
+    let mut cursor = index.cursor(&rest).map_err(|_| unavailable())?;
+    while let Some(wanted) = files.next() {
+        loop {
+            let found = cursor.next().await.map_err(|_| unavailable())?;
+            let (shard, _memory) = found.ok_or_else(unavailable)?.into_parts();
+            if shard.object_sha256 == wanted.sha256 && FileInput::from(shard.file) == wanted.file {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Stable across transport attempts against the same captured shard.
 pub(super) fn logical_job_id(
     table: Uuid,
     root: ObjectHash,
     lower: Option<&Key>,
     object: Option<ObjectHash>,
+    task: &Task,
 ) -> Uuid {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
@@ -426,6 +452,13 @@ pub(super) fn logical_job_id(
     if let Some(object) = object {
         hash.update(object.as_bytes());
     }
+    // A query can do different work on the same file.
+    if let Task::Scan { files, work } = task {
+        for each in files {
+            hash.update(each.sha256.as_bytes());
+        }
+        hash.update(work.as_bytes());
+    }
     let digest = hash.finalize();
     Uuid::from_bytes(digest[..16].try_into().expect("SHA-256 prefix"))
 }
@@ -443,7 +476,7 @@ impl From<PartitionFile> for FileInput {
 }
 impl JobEnvelope {
     pub(super) fn count_failure(&self, phase: &'static str, error: impl std::fmt::Debug) {
-        if matches!(&self.task, Task::Count { .. }) {
+        if matches!(&self.task, Task::Scan { .. }) {
             super::count_failure(self.operation_id, Some(self.job_id), phase, error);
         }
     }
@@ -545,6 +578,12 @@ impl JobEnvelope {
             None if index.head().is_empty() => {}
             _ => return Err(unavailable()),
         }
+        if let Task::Scan { files, .. } = &self.task {
+            let more = files[1..].iter();
+            check_shards(&index, more).await.inspect_err(|error| {
+                self.count_failure("worker_index_shard", error.code);
+            })?;
+        }
         Ok(())
     }
 
@@ -606,6 +645,7 @@ impl JobEnvelope {
                             capture.root,
                             lower,
                             capture.object_sha256,
+                            &self.task,
                         ),
             )?;
         }
@@ -622,19 +662,14 @@ impl JobEnvelope {
                     self.operation_id,
                 )?;
             }
-            Task::Collect { file, query } | Task::Count { file, query } => {
-                file.validate(&self.table)?;
-                query.validate(&self.table.schema).map_err(|_| invalid())?;
-                let p = QueryPayload {
-                    table_id: self.table.id,
-                    query: query.clone(),
-                };
-                let op = if matches!(self.task, Task::Collect { .. }) {
-                    Operation::Collect(p)
-                } else {
-                    Operation::Count(p)
-                };
-                validate_body(op, self.operation_id)?;
+            Task::Scan { files, work } => {
+                check(!files.is_empty() && files.len() <= MAX_SCAN_FILES)?;
+                check(!work.is_empty() && work.len() <= MAX_BODY_BYTES)?;
+                for each in files {
+                    each.file.validate(&self.table)?;
+                }
+                let first = self.snapshot.table_capture.as_ref();
+                check(first.and_then(|one| one.object_sha256) == Some(files[0].sha256))?;
             }
             Task::Prepare {
                 file,
@@ -668,20 +703,10 @@ impl JobEnvelope {
         }
         Ok(())
     }
-    pub(super) fn retained_rows_table(&self) -> Cow<'_, TableDescriptor> {
-        match &self.task {
-            Task::Collect { query, .. } => {
-                crate::engine::retained_collect_table(&self.table, query)
-            }
-            _ => Cow::Borrowed(&self.table),
-        }
-    }
-
     pub(super) fn file(&self) -> Option<&FileInput> {
         match &self.task {
-            Task::Get { file, .. } | Task::Collect { file, .. } | Task::Count { file, .. } => {
-                Some(file)
-            }
+            Task::Get { file, .. } => Some(file),
+            Task::Scan { files, .. } => files.first().map(|one| &one.file),
             Task::Prepare { file, .. } => file.as_ref(),
         }
     }
@@ -775,44 +800,14 @@ impl ResultEnvelope {
                 check(!found || *source_rows > 0)?;
             }
             (
-                Task::Collect { query, .. },
-                JobResult::Collect {
-                    source_rows,
-                    source_payload_bytes,
-                    matched_rows,
-                },
-            )
-            | (
-                Task::Count { query, .. },
-                JobResult::Count {
-                    source_rows,
-                    source_payload_bytes,
-                    matched_rows,
-                },
-            ) => {
-                check(!query.is_aggregate())?;
-                source(*source_rows, *source_payload_bytes)?;
-                check(*matched_rows <= *source_rows)?;
-                if matches!(j.task, Task::Collect { .. }) {
-                    check(*matched_rows <= crate::engine::collect_candidate_limit(query) as u64)?;
-                }
-            }
-            (
-                Task::Collect { query, .. } | Task::Count { query, .. },
-                JobResult::Aggregate {
-                    source_rows,
-                    source_payload_bytes,
-                    groups,
+                Task::Scan { files, .. },
+                JobResult::Scanned {
+                    rows,
                     memory_bytes,
+                    did,
                 },
             ) => {
-                source(*source_rows, *source_payload_bytes)?;
-                check(
-                    query.is_aggregate()
-                        && *groups <= *source_rows
-                        && (query.group_by.is_some() || *groups <= 1)
-                        && *memory_bytes >= *groups,
-                )?;
+                check(*memory_bytes > 0 && rows.len() == files.len() && did.len() <= 1024)?;
             }
             (
                 Task::Prepare { mutation, .. },
@@ -1050,7 +1045,7 @@ pub(super) fn row_payload_bound(job: &JobEnvelope, rows: usize, physical: u64) -
     // A logical row can add missing nullable fields with zero value bytes.
     // The pinned physical byte count still bounds all non-null value bytes.
     let fields = job
-        .retained_rows_table()
+        .table
         .schema
         .keys()
         .map(|name| 8 + name.len())

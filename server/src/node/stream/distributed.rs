@@ -510,8 +510,10 @@ pub(in crate::node) async fn answer(
     id: Uuid,
     operation: Operation,
     pins: &[ReaderPin],
+    others: &dyn crate::engine::plan::Others,
 ) -> Result<EncodedResponse, ProtocolError> {
-    super::answer(&WorkerDriver(worker.clone(), term), context, id, operation, pins).await
+    let driver = WorkerDriver(worker.clone(), term);
+    super::answer(&driver, context, id, operation, pins, Some(others)).await
 }
 
 pub(in crate::node) fn start_pin_reaper(

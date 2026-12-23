@@ -11,7 +11,8 @@ const MAX_TYPE_BYTES: usize = 16 * 1024;
 pub const SUPPORTED_TYPES: &str = "text, int, int32, int16, int8, float, float32, decimal(digits,scale), \
      bool, date, timestamp, bytes, list(type) and record{name: type}";
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// Clients write a [`Typed`] as text. The form of this one is only for workers.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ColumnType {
     Utf8,
     Int64,

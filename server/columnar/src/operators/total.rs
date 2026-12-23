@@ -31,7 +31,7 @@ use crate::{Error, Result};
 
 /// A total of the columns at these positions. Empty values are left out of all but `CountRows`.
 /// Without values, counts are 0, `ToList` is an empty list and the others are empty.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Function {
     CountRows,
     Count(usize),

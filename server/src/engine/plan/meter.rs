@@ -36,9 +36,16 @@ pub(super) struct Counts {
     pub files: AtomicU64,
     /// Nanoseconds of waiting for the bucket.
     pub waited: AtomicU64,
+    /// Bytes of temporary disk on other workers.
+    pub away: AtomicU64,
 }
 
 impl Step {
+    /// The temporary disk it wrote, here and on other workers.
+    pub fn disk(&self) -> u64 {
+        self.space.disk.written() + self.seen.away.load(Ordering::Relaxed)
+    }
+
     /// The time of `work` without that of the steps inside it.
     pub fn time<T>(&self, work: impl FnOnce() -> T) -> T {
         let before = OTHERS.replace(0);

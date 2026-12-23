@@ -30,7 +30,7 @@ use crate::{
     api::response::{EncodedResponse, encode_success},
     engine::{
         Engine, ExecuteResult,
-        plan::{self, Asked, Part, Parts, PinnedPlan, Place, Reader, Store},
+        plan::{self, Asked, Others, Part, Parts, PinnedPlan, Place, Reader, Store},
     },
     protocol::{ErrorCode, MAX_CATALOG_BYTES, Operation, PlanText, ProtocolError},
     storage::{
@@ -250,7 +250,7 @@ impl Local {
             Error::Protocol(error) => error,
             Error::Stream(_) => wire::unavailable(),
         })?;
-        answer(&self.driver(engine, run), None, id, operation, pins).await
+        answer(&self.driver(engine, run), None, id, operation, pins, None).await
     }
 }
 impl Drop for Local {
@@ -1436,7 +1436,7 @@ async fn scan_one<D: Driver>(
     } else if let Some(reader) = reader.filter(|reader| reader.at(&first)) {
         plan::go_on(pool, &scan.plan, reader, parts).await
     } else {
-        let asked = Asked::new(source.clone(), pool, scan.plan.clone(), &scan.pins).await;
+        let asked = Asked::new(source.clone(), pool, scan.plan.clone(), &scan.pins, None).await;
         match asked {
             Ok(asked) => asked.read(first.clone(), parts).await,
             Err(error) => Err(error),
@@ -1497,22 +1497,25 @@ async fn answer<D: Driver>(
     id: Uuid,
     operation: Operation,
     pins: &[ReaderPin],
+    others: Option<&dyn Others>,
 ) -> Result<EncodedResponse, ProtocolError> {
     let (plan, format) = match operation {
         Operation::CollectPlan(payload) => (payload.plan, Some(payload.format)),
         Operation::CountPlan(payload) => {
-            let count = ask(driver, context, payload.plan, pins).await?.count().await?;
+            let asked = ask(driver, context, payload.plan, pins, others).await?;
+            let count = asked.count().await?;
             return Ok(encode_success(id, &count, false));
         }
         Operation::ExplainPlan(payload) => {
-            let text = ask(driver, context, payload.plan, pins).await?.explain()?;
+            let asked = ask(driver, context, payload.plan, pins, None).await?;
+            let text = asked.explain()?;
             return Ok(encode_success(id, &ExecuteResult::Explain(text), false));
         }
         _ => return Err(plan::expected_plan()),
     };
     let format = format.unwrap_or_default();
     let parts = plan::collected(format);
-    let asked = ask(driver, context.clone(), plan.clone(), pins).await?;
+    let asked = ask(driver, context.clone(), plan.clone(), pins, others).await?;
     let (part, rest) = asked.read(Place::start(0, 1), parts).await?;
     let next = if part.next.end {
         None
@@ -1527,13 +1530,15 @@ async fn answer<D: Driver>(
     Ok(crate::api::result::first_part(id, format, bytes, next.as_deref()))
 }
 
-async fn ask<D: Driver>(
+async fn ask<'a, D: Driver>(
     driver: &D,
     context: Option<RequestContext>,
     plan: PlanText,
     pins: &[ReaderPin],
-) -> Result<Asked<Source<D::Store>>, ProtocolError> {
-    Asked::new(driver.source(context).await?, driver.pool(), plan, pins).await
+    others: Option<&'a dyn Others>,
+) -> Result<Asked<'a, Source<D::Store>>, ProtocolError> {
+    let source = driver.source(context).await?;
+    Asked::new(source, driver.pool(), plan, pins, others).await
 }
 
 /// Keeps the rest of a collected result as a stream, and gives what asks for its next part.

@@ -10,7 +10,7 @@ use crate::{
     values,
 };
 use serde::{
-    Deserialize, Deserializer,
+    Deserialize, Deserializer, Serialize,
     de::{MapAccess, SeqAccess, Visitor},
 };
 use std::{
@@ -188,14 +188,14 @@ pub struct Over {
     pub last: Option<Last>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Last {
     Rows(u64),
     Seconds(u64),
 }
 
 /// A value written in the query, already exact.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Value {
     Text(String),
     Int(i64),
@@ -208,7 +208,7 @@ pub enum Value {
     Null(ColumnType),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Unit {
     Year,
     Quarter,
@@ -221,7 +221,7 @@ pub enum Unit {
 }
 
 /// What a function takes besides expressions.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Options {
     pub unit: Option<Unit>,
     /// A regular expression, or the form of a date.

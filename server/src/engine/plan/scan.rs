@@ -264,7 +264,8 @@ pub(super) fn named(error: Error, column: &str) -> Error {
     }
 }
 
-/// The parts of a scan. `threads` is how many can run at once: a few large files are divided.
+/// The parts of a scan. `threads` is how many can run at once: a few large files are divided. Files that
+/// are `read` already are left out.
 pub(super) fn parts(
     scan: Scan,
     files: &Arc<Files>,
@@ -272,8 +273,10 @@ pub(super) fn parts(
     stop: &Stop,
     step: &Arc<Step>,
     threads: usize,
+    read: impl Fn(usize) -> bool,
 ) -> Result<(Vec<Task<Rows>>, Vec<usize>)> {
-    let numbers = chosen(&scan.table, &scan.read, &scan.columns, &scan.all);
+    let mut numbers = chosen(&scan.table, &scan.read, &scan.columns, &scan.all);
+    numbers.retain(|number| !read(*number));
     let ranges = scan.table.ranges();
     let rows: usize = numbers.iter().map(|number| ranges[*number].len()).sum();
     let part = rows.div_ceil(4 * threads.max(1)).max(PART_ROWS);

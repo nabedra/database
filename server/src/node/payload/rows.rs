@@ -1,5 +1,4 @@
 use crate::{
-    engine::{compare_rows, matches_filter},
     node::{
         job::{
             JobEnvelope, JobError, JobResult, MAX_INTERNAL_ROW_BYTES, ResultEnvelope, Task,
@@ -45,17 +44,6 @@ fn bounds(result: &ResultEnvelope, job: &JobEnvelope) -> Result<(usize, usize), 
             let count = usize::from(*found);
             Ok((count, row_payload_bound(job, count, *source_payload_bytes)))
         }
-        (
-            Task::Collect { .. },
-            JobResult::Collect {
-                matched_rows,
-                source_payload_bytes,
-                ..
-            },
-        ) => {
-            let count = *matched_rows as usize;
-            Ok((count, row_payload_bound(job, count, *source_payload_bytes)))
-        }
         _ => Err(invalid()),
     }
 }
@@ -65,8 +53,8 @@ pub(crate) fn validate(
     job: &JobEnvelope,
 ) -> Result<(), JobError> {
     let (count, bytes) = bounds(result, job)?;
-    let table = job.retained_rows_table();
-    validate_decoded(rows, result, job, &table, count, bytes)
+    let table = &job.table;
+    validate_decoded(rows, result, job, table, count, bytes)
 }
 
 fn validate_decoded(
@@ -84,40 +72,23 @@ fn validate_decoded(
         Task::Get { .. } => {
             validate_get_rows(result, job, rows).map_err(|_| invalid())?;
         }
-        Task::Collect { query, .. } => {
-            // The worker filters full rows before projection. Recheck
-            // the predicate when all its columns survived projection.
-            if query
-                .filter
-                .as_ref()
-                .is_some_and(|filter| filter.validate(&table.schema).is_ok())
-            {
-                check(rows.iter().all(|r| matches_filter(query, r)))?;
-            }
-            check(
-                rows.windows(2)
-                    .all(|pair| compare_rows(table, query, &pair[0], &pair[1]).is_le()),
-            )?;
-        }
         _ => return Err(invalid()),
     }
     Ok(())
 }
 
-/// Decode a borrowed immutable spool for a matching validated Get/Collect.
-/// Get returns a complete row. Collect returns bounded ordered candidates
-/// with the key and sort columns needed to finish reduction.
+/// Decode a borrowed immutable spool for a matching validated Get.
 pub fn decode_rows(
     payload: &SpoolPayload,
     result: &ResultEnvelope,
     job: &JobEnvelope,
 ) -> Result<Vec<Row>, JobError> {
     let (count, bytes) = bounds(result, job)?;
-    let table = job.retained_rows_table();
+    let table = &job.table;
     check(payload.len() <= MAX_INTERNAL_ROW_BYTES as u64)?;
     guard(
         BufReader::new(payload.open().map_err(|_| invalid())?),
-        &table,
+        table,
         count,
         bytes,
     )?;
@@ -125,13 +96,13 @@ pub fn decode_rows(
         payload.open().map_err(|_| invalid())?,
     ));
     let rows = RowsSeed {
-        table: &table,
+        table,
         count,
     }
     .deserialize(&mut decoder)
     .map_err(|_| invalid())?;
     decoder.end().map_err(|_| invalid())?;
-    validate_decoded(&rows, result, job, &table, count, bytes)?;
+    validate_decoded(&rows, result, job, table, count, bytes)?;
     Ok(rows)
 }
 

@@ -20,7 +20,7 @@ use arrow_schema::{DataType, TimeUnit};
 use crate::{Error, Result};
 
 /// One column of an order. Empty values are last unless `nulls_first`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct By {
     pub column: usize,
     pub descending: bool,

@@ -4,6 +4,7 @@
 //! it on the CPUs of this worker, and [`Running`] gives its rows. Nothing here knows about requests,
 //! queues or other workers: the caller brings the files of each table at one moment, and a [`Site`]
 //! with the threads, the memory and the disk to use.
+mod away;
 mod budget;
 mod crew;
 mod explain;
@@ -20,6 +21,8 @@ mod source;
 mod temp;
 mod tree;
 
+pub use away::Did;
+pub(crate) use away::{Arrived, Away, Done, Leaf, Others, do_piece, read_piece};
 pub(crate) use explain::Report;
 pub(crate) use pages::{Part, Parts, Place, Reader, with_next};
 pub(crate) use pinned::PinnedPlan;
@@ -35,6 +38,7 @@ use crate::{
     worker_pool::WorkerPool,
 };
 use arrow_array::RecordBatch;
+use away::Given;
 use budget::{Budget, Capped, Files, StepSpace};
 use crew::Crew;
 use meter::Step;
@@ -83,6 +87,44 @@ pub(crate) struct Site {
     pub temp: Arc<Temp>,
     pub bucket: Arc<dyn Bucket>,
     pub stop: Stop,
+}
+
+impl Site {
+    /// Called where the bucket can be reached.
+    pub(crate) fn new<B: crate::storage::ObjectStore + 'static>(
+        store: impl Store<B>,
+        pool: &WorkerPool,
+        request: u64,
+        granted: u64,
+    ) -> Result<Self, ProtocolError> {
+        Ok(Self {
+            pool: pool.clone(),
+            request,
+            granted,
+            temp: Arc::clone(serve::temp()?),
+            bucket: Arc::new(source::Remote::new(store)),
+            stop: Stop::default(),
+        })
+    }
+
+    /// What the threads of this worker may use for one query.
+    fn budget(&self, crew: &Crew) -> Arc<Budget> {
+        let resources = self.pool.resources();
+        let task = resources.task_memory_limit_bytes;
+        // Each thread may hold what one task may, and one more task can always start beside them.
+        Budget::new(
+            self.pool.scheduler().clone(),
+            0,
+            self.granted,
+            task.saturating_mul(crew.threads() as u64),
+            task.min(resources.working_bytes() / 8),
+        )
+    }
+
+    fn crew(&self) -> Crew {
+        let task = self.pool.resources().task_memory_limit_bytes;
+        Crew::new(&self.pool, self.request, task)
+    }
 }
 
 /// A query ready to run.
@@ -166,15 +208,15 @@ impl Query {
 
     /// Runs it. Rows are made as they are asked for, on the calling thread and those that help it, so
     /// the caller is a job of the worker's pool.
-    pub(crate) fn start(&self, site: &Site) -> Result<Running, ProtocolError> {
-        self.run(site, &self.tables, false)
+    pub(crate) fn start(&self, site: &Site, away: Away) -> Result<Running, ProtocolError> {
+        self.run(site, &self.tables, away, false)
     }
 
     /// The same for a reader that takes its time. A query that looks at rows one by one starts at the
     /// file of `place`. Any other runs to its end and only keeps its rows.
-    fn start_at(&self, site: &Site, place: &Place) -> Result<Running, ProtocolError> {
+    fn start_at(&self, site: &Site, away: Away, place: &Place) -> Result<Running, ProtocolError> {
         if !self.row_by_row() {
-            let mut running = self.run(site, &self.tables, false)?;
+            let mut running = self.run(site, &self.tables, away, false)?;
             running.settle()?;
             return Ok(running);
         }
@@ -183,44 +225,30 @@ impl Query {
             *table = table.one_part(place.shard, place.shards, place.file());
         }
         let tables = Tables(Arc::new(tables), Arc::clone(&self.tables.1));
-        self.run(site, &tables, true)
+        self.run(site, &tables, away, true)
     }
 
-    fn run(&self, site: &Site, tables: &Tables, by_file: bool) -> Result<Running, ProtocolError> {
-        let resources = site.pool.resources();
-        let task = resources.task_memory_limit_bytes;
-        let crew = Crew::new(&site.pool, site.request, task);
-        // Each thread may hold what one task may, and one more task can always start beside them.
-        let budget = Budget::new(
-            site.pool.scheduler().clone(),
-            0,
-            site.granted,
-            task.saturating_mul(crew.threads() as u64),
-            task.min(resources.working_bytes() / 8),
-        );
+    fn run(
+        &self,
+        site: &Site,
+        tables: &Tables,
+        away: Away,
+        by_file: bool,
+    ) -> Result<Running, ProtocolError> {
+        let crew = site.crew();
+        let budget = site.budget(&crew);
         let disk = site.temp.disk()?;
         let (lines, _) = explain::lines(&self.tree, &tables.0, &self.sizes);
-        let steps: Vec<Arc<Step>> = numbered(&self.tree)
-            .into_iter()
-            .zip(lines)
-            .map(|(from, line)| {
-                Arc::new(Step {
-                    depth: line.depth,
-                    text: line.text,
-                    from,
-                    space: StepSpace::new(&budget, &disk),
-                    seen: meter::Counts::default(),
-                })
-            })
-            .collect();
+        let texts = lines.into_iter().map(|line| (line.depth, line.text));
+        let steps = steps(&self.tree, texts.collect(), &budget, &disk);
         let runner = Runner {
             crew,
             files: Files::new(Arc::clone(&budget)),
-            disk: Arc::clone(&disk),
             bucket: Arc::clone(&site.bucket),
             tables: Arc::clone(&tables.0),
             stop: site.stop.clone(),
             steps: steps.clone(),
+            given: Given::new(away, &steps),
         };
         let started = nabedra_rt::time::now_std();
         let temp = Arc::clone(&site.temp);
@@ -240,6 +268,28 @@ impl Query {
             started,
         })
     }
+}
+
+/// The steps of a tree, with how deep each one is and what explains it.
+fn steps(
+    tree: &Tree,
+    texts: Vec<(usize, String)>,
+    budget: &Arc<Budget>,
+    disk: &Arc<Disk>,
+) -> Vec<Arc<Step>> {
+    numbered(tree)
+        .into_iter()
+        .zip(texts)
+        .map(|(from, (depth, text))| {
+            Arc::new(Step {
+                depth,
+                text,
+                from,
+                space: StepSpace::new(budget, disk),
+                seen: meter::Counts::default(),
+            })
+        })
+        .collect()
 }
 
 /// The steps that each step takes its rows from, in the order the runner numbers them.
@@ -367,7 +417,9 @@ impl Running {
         let took = self
             .took
             .unwrap_or_else(|| nabedra_rt::time::elapsed(self.started));
-        Report::new(&self.steps, took, self.budget.peak(), self.disk.written())
+        let away = |step: &Arc<Step>| step.seen.away.load(std::sync::atomic::Ordering::Relaxed);
+        let disk = self.disk.written() + self.steps.iter().map(away).sum::<u64>();
+        Report::new(&self.steps, took, self.budget.peak(), disk)
     }
 }
 

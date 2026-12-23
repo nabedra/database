@@ -12,17 +12,19 @@ use nabedra_protocol::{
     functions::Function,
     plan::{JoinKind, Last, Source},
 };
+use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, sync::Arc};
 use uuid::Uuid;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) struct Tree {
     pub node: Node,
     /// What it gives.
     pub columns: Vec<Column>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+/// Other workers do the steps that look at one file, so only those are written for them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(super) enum Node {
     /// Some columns of a table, and of its rows those that meet every condition.
     Scan {
@@ -41,6 +43,7 @@ pub(super) enum Node {
         from: Box<Tree>,
         exprs: Vec<Expr>,
     },
+    #[serde(skip)]
     Join {
         left: Box<Tree>,
         right: Box<Tree>,
@@ -57,6 +60,7 @@ pub(super) enum Node {
         keys: Vec<usize>,
         functions: Vec<(String, Total)>,
     },
+    #[serde(skip)]
     Window {
         from: Box<Tree>,
         per: Vec<usize>,
@@ -68,12 +72,14 @@ pub(super) enum Node {
         by: Vec<By>,
         limit: Option<usize>,
     },
+    #[serde(skip)]
     Limit {
         from: Box<Tree>,
         rows: usize,
         skip: usize,
         per: Vec<usize>,
     },
+    #[serde(skip)]
     Union {
         left: Box<Tree>,
         right: Box<Tree>,

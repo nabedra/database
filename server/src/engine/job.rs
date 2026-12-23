@@ -1,25 +1,26 @@
 //! Execute exactly one coordinator-captured input on an admitted partition worker.
 use super::{
-    aggregate,
     mutation::{self, Change, Merge},
     partition::{self, ReadFile, ReadInput},
+    plan,
 };
 use crate::worker_pool::WorkerRuntime;
 use crate::{
     node::{
         LocalOutput,
         job::{
-            Effect, FileInput, JobEnvelope, JobError, JobResult, ResultEnvelope, RowMutation, Task,
-            encode_job,
+            Effect, FileInput, JobEnvelope, JobError, JobResult, ResultEnvelope, RowMutation,
+            ScanFile, Task, encode_job,
         },
-        payload::aggregate::IO_BUFFER_BYTES,
+        payload::scan::IO_BUFFER_BYTES,
     },
     partition_size::PartitionSize,
     protocol::{ErrorCode, Key, KeyPayload, Outcome, ProtocolError, UpdatePayload},
     snapshot,
-    storage::{ObjectStore, PartitionFile, Storage},
+    storage::{IndexedShard, ObjectStore, PartitionFile, Storage},
 };
 use bytes::Bytes;
+use std::sync::Arc;
 
 pub(crate) fn run_captured<B: ObjectStore>(
     runtime: &WorkerRuntime,
@@ -30,9 +31,8 @@ pub(crate) fn run_captured<B: ObjectStore>(
     encode_job(job)?;
     output.check(job)?;
     let file = match &job.task {
-        Task::Get { file, .. } | Task::Collect { file, .. } | Task::Count { file, .. } => {
-            Some(file)
-        }
+        Task::Get { file, .. } => Some(file),
+        Task::Scan { .. } => return Err(failure(ErrorCode::ValidationError)),
         Task::Prepare {
             file,
             range,
@@ -80,12 +80,13 @@ pub(crate) fn run_captured<B: ObjectStore>(
 pub(crate) struct CapturedInput {
     file: Option<ReadFile>,
     bytes: Vec<u8>,
+    /// Where a scan runs, which asks for its files itself.
+    site: Option<plan::Site>,
 }
 fn captured_file(job: &JobEnvelope) -> Option<ReadFile> {
     let file = match &job.task {
-        Task::Get { file, .. } | Task::Collect { file, .. } | Task::Count { file, .. } => {
-            Some(file)
-        }
+        Task::Get { file, .. } => Some(file),
+        Task::Scan { files, .. } => files.first().map(|one| &one.file),
         Task::Prepare { file, .. } => file.as_ref(),
     };
     file.map(read_file)
@@ -162,17 +163,8 @@ pub(crate) fn job_memory_bytes(job: &JobEnvelope) -> Result<u64, ProtocolError> 
                 mutation.size(&job.table),
                 partition_size(*target_bytes)?,
             ),
-            _ if job.task.aggregate_query().is_some() => aggregate::fold_memory(
-                &job.table,
-                job.task.aggregate_query().expect("aggregate task"),
-                file.row_count,
-                file.payload_bytes,
-                reader + IO_BUFFER_BYTES,
-            )
-            .ok_or_else(limit),
-            Task::Collect { query, .. } => reader
-                .checked_add(partition::collect_memory(&job.table, file, query)?)
-                .ok_or_else(limit),
+            // It takes what a task may, and goes to the disk when it needs more.
+            Task::Scan { .. } => Ok(u64::MAX),
             _ => Ok(reader.max(4096)),
         };
     }
@@ -194,18 +186,7 @@ pub(crate) fn job_memory_bytes(job: &JobEnvelope) -> Result<u64, ProtocolError> 
         usize::try_from(payload).map_err(|_| limit())?,
         0,
     )?;
-    let Some(query) = job.task.aggregate_query() else {
-        return Ok(input.max(4096));
-    };
-    let fold = aggregate::fold_memory(
-        &job.table,
-        query,
-        count,
-        payload,
-        input.saturating_add(IO_BUFFER_BYTES),
-    )
-    .ok_or_else(limit)?;
-    Ok(input.max(fold))
+    Ok(input.max(4096))
 }
 
 /// Partition estimates include overlapping output or rewrite work. A legacy
@@ -219,14 +200,30 @@ fn captured_reservation(job: &JobEnvelope, task_limit: u64) -> u64 {
     job_memory_bytes(job).map_or(task_limit, |bytes| bytes.min(task_limit))
 }
 
-pub(crate) async fn prepare_captured<B: ObjectStore>(
-    storage: &Storage<B>,
+pub(crate) async fn prepare_captured<B: ObjectStore + 'static>(
+    storage: &Arc<Storage<B>>,
     pool: &crate::worker_pool::WorkerPool,
     job: &JobEnvelope,
 ) -> Result<(CapturedInput, crate::scheduling::MemoryCharge), JobError> {
     encode_job(job)?;
     let request = job.scheduler_request_id();
     let reserve = captured_reservation(job, pool.resources().task_memory_limit_bytes);
+    if let Task::Scan { .. } = &job.task {
+        let charge = pool
+            .scheduler()
+            .reserve_memory(request, 0, reserve)
+            .await
+            .map_err(JobError::from)?;
+        let site = plan::Site::new(Arc::clone(storage), pool, request, charge.bytes())?;
+        return Ok((
+            CapturedInput {
+                file: None,
+                bytes: Vec::new(),
+                site: Some(site),
+            },
+            charge,
+        ));
+    }
     if let Some(file) = captured_file(job) {
         let prepared =
             partition::download_file_reserving(storage, pool, request, &job.table, file, reserve)
@@ -237,6 +234,7 @@ pub(crate) async fn prepare_captured<B: ObjectStore>(
             CapturedInput {
                 file: Some(file),
                 bytes,
+                site: None,
             },
             charge,
         ))
@@ -250,6 +248,7 @@ pub(crate) async fn prepare_captured<B: ObjectStore>(
             CapturedInput {
                 file: None,
                 bytes: Vec::new(),
+                site: None,
             },
             charge,
         ))
@@ -262,6 +261,10 @@ pub(crate) fn run_prepared(
 ) -> Result<ResultEnvelope, JobError> {
     encode_job(job)?;
     output.check(job)?;
+    if let (Task::Scan { files, work }, Some(mut site)) = (&job.task, input.site) {
+        site.stop = output.stop();
+        return run_scan(job, files, work, &site, output);
+    }
     if captured_file(job).is_some() != input.file.is_some() {
         return Err(failure(ErrorCode::ValidationError));
     }
@@ -289,6 +292,25 @@ pub(crate) fn run_prepared(
     run_file(job, input.file.as_ref(), input.bytes, output)
 }
 
+fn run_scan(
+    job: &JobEnvelope,
+    files: &[ScanFile],
+    work: &str,
+    site: &plan::Site,
+    output: &mut LocalOutput<'_>,
+) -> Result<ResultEnvelope, JobError> {
+    let shards = files.iter().map(|one| {
+        Some(IndexedShard {
+            file: read_file(&one.file).partition()?.clone(),
+            object_sha256: one.sha256,
+        })
+    });
+    let shards: Option<Vec<_>> = shards.collect();
+    let shards = shards.ok_or_else(|| failure(ErrorCode::ValidationError))?;
+    let done = plan::do_piece(&job.table, shards, work, site)?;
+    output.accept_scan(job, done)
+}
+
 fn run_file(
     job: &JobEnvelope,
     file: Option<&ReadFile>,
@@ -296,23 +318,6 @@ fn run_file(
     output: &mut LocalOutput<'_>,
 ) -> Result<ResultEnvelope, JobError> {
     job.verify_file_bytes(&bytes)?;
-    if let (Some(file), Some(query)) = (file, job.task.aggregate_query()) {
-        let budget = crate::scheduling::task_memory_limit().unwrap_or(u64::MAX);
-        let (source_rows, source_payload_bytes, groups) = partition::fold_downloaded(
-            &job.table,
-            file,
-            bytes,
-            query,
-            budget.saturating_sub(IO_BUFFER_BYTES),
-            &mut None,
-        )?;
-        return output.accept_aggregate(
-            job,
-            source_rows as u64,
-            source_payload_bytes as u64,
-            groups,
-        );
-    }
     if let (
         Task::Prepare {
             mutation,
@@ -357,34 +362,6 @@ fn run_file(
                     found: row.is_some(),
                 },
                 row.into_iter().collect(),
-            )
-        }
-        (Task::Collect { query, .. }, Some(file)) if !query.is_aggregate() => {
-            let (source_rows, source_payload_bytes, rows) = partition::collect_input(
-                &job.table,
-                file,
-                ReadInput::Downloaded(bytes, &mut None),
-                query,
-            )?;
-            (
-                JobResult::Collect {
-                    source_rows: source_rows as u64,
-                    source_payload_bytes: source_payload_bytes as u64,
-                    matched_rows: rows.len() as u64,
-                },
-                rows,
-            )
-        }
-        (Task::Count { query, .. }, Some(file)) if !query.is_aggregate() => {
-            let (source_rows, source_payload_bytes, matched_rows) =
-                partition::count_downloaded(&job.table, file, bytes, query)?;
-            (
-                JobResult::Count {
-                    source_rows: source_rows as u64,
-                    source_payload_bytes: source_payload_bytes as u64,
-                    matched_rows,
-                },
-                Vec::new(),
             )
         }
         _ => {

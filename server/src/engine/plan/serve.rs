@@ -1,6 +1,6 @@
 //! What a request asks of a plan, for one server and for a cluster alike.
 use super::{
-    Part, Parts, Place, Query, Reader, Report, Site, Stop, Store, Tables, Temp, source::Remote,
+    Away, Others, Part, Parts, Place, Query, Reader, Report, Site, Stop, Store, Tables, Temp,
     tables,
 };
 use crate::{
@@ -57,6 +57,11 @@ pub(crate) fn prepare() -> Result<(), ProtocolError> {
     shared().map(drop)
 }
 
+/// Where temporary files go.
+pub(super) fn temp() -> Result<&'static Arc<Temp>, ProtocolError> {
+    Ok(&shared()?.temp)
+}
+
 fn identity(plan: &PlanText) -> [u8; 32] {
     Sha256::digest(plan.json()).into()
 }
@@ -71,19 +76,21 @@ impl Drop for StopOnDrop {
 }
 
 /// A plan with its tables, on the worker that answers it.
-pub(crate) struct Asked<S> {
+pub(crate) struct Asked<'a, S> {
     pub store: S,
     pub pool: WorkerPool,
     pub plan: PlanText,
     pub tables: Tables,
+    pub others: Option<&'a dyn Others>,
 }
 
-impl<S> Asked<S> {
+impl<'a, S> Asked<'a, S> {
     pub(crate) async fn new<B: ObjectStore + 'static>(
         store: S,
         pool: &WorkerPool,
         plan: PlanText,
         pins: &[ReaderPin],
+        others: Option<&'a dyn Others>,
     ) -> Result<Self, ProtocolError>
     where
         S: Store<B>,
@@ -94,7 +101,19 @@ impl<S> Asked<S> {
             pool: pool.clone(),
             plan,
             tables,
+            others,
         })
+    }
+
+    async fn gather(&self, query: &Query) -> Result<Away, ProtocolError> {
+        let leaves = match self.others {
+            Some(_) => query.leaves(),
+            None => Vec::new(),
+        };
+        match self.others {
+            Some(others) if !leaves.is_empty() => others.gather(leaves).await,
+            _ => Ok(Away::default()),
+        }
     }
 
     /// Runs `work` as a job of the pool. When the caller stops waiting, the job stops soon after.
@@ -107,14 +126,7 @@ impl<S> Asked<S> {
     {
         let request = self.pool.request_id();
         let granted = self.pool.resources().task_memory_limit_bytes;
-        let site = Site {
-            pool: self.pool.clone(),
-            request,
-            granted,
-            temp: Arc::clone(&shared()?.temp),
-            bucket: Arc::new(Remote::new(self.store.clone())),
-            stop: Stop::default(),
-        };
+        let site = Site::new(self.store.clone(), &self.pool, request, granted)?;
         let mut waiting = Some(StopOnDrop(site.stop.clone()));
         let job = self
             .pool
@@ -141,8 +153,9 @@ impl<S> Asked<S> {
     {
         let query = Query::new(self.plan.plan(), &self.tables)?;
         let identity = identity(&self.plan);
+        let away = self.gather(&query).await?;
         self.job(move |site| {
-            let mut reader = Reader::open(&query, site, &place, &parts)?;
+            let mut reader = Reader::open(&query, site, away, &place, &parts)?;
             let part = reader.part(&parts)?;
             remember(identity, &reader);
             if part.next.end {
@@ -162,7 +175,8 @@ impl<S> Asked<S> {
         if let Some(count) = query.known_count() {
             return Ok(count);
         }
-        self.job(move |site| query.start(site)?.count()).await
+        let away = self.gather(&query).await?;
+        self.job(move |site| query.start(site, away)?.count()).await
     }
 
     pub(crate) fn explain(&self) -> Result<String, ProtocolError> {

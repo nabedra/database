@@ -3,7 +3,7 @@
 //! A [`Place`] says where the next part starts. It is small and other workers keep a copy, so a client
 //! can go on after its worker is lost. A query that looks at rows one by one goes on at the file it was
 //! reading. Any other runs again, and what was given before is made again to know that it is the same.
-use super::{Query, Running, Site, internal};
+use super::{Away, Query, Running, Site, internal};
 use crate::{
     columns::result,
     protocol::{ErrorCode, Outcome, ProtocolError, ResultFormat},
@@ -89,12 +89,13 @@ impl Reader {
     pub(crate) fn open(
         query: &Query,
         site: &Site,
+        away: Away,
         place: &Place,
         parts: &Parts,
     ) -> Result<Self, ProtocolError> {
         let by_file = query.row_by_row();
         let mut reader = Self {
-            running: query.start_at(site, place)?,
+            running: query.start_at(site, away, place)?,
             columns: query.columns().to_vec(),
             place: Place::start(place.shard, place.shards),
             ready: VecDeque::new(),

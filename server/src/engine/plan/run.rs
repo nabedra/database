@@ -5,9 +5,11 @@
 //! runs the parts on the CPUs of this worker, keeps what they give, and makes new parts of it. Rows
 //! come out in the order of the parts, so a query gives the same rows on any number of threads.
 //!
-//! [`Runner::flow`] is also the place where work goes to other workers: what is below a total, a join
-//! or a sort is a flow whose parts can come from anywhere.
+//! [`Runner::flow`] is also the place where rows of other workers come in: what is below a total, a join
+//! or a sort is a flow whose parts can come from anywhere. Today those are the first steps of each file
+//! ([`super::away`]). Rows that workers exchange by key would be the parts of `spread`.
 use super::{
+    away::Given,
     budget::{Files, StepSpace},
     crew::{Crew, Task},
     expression::{both, engine},
@@ -21,8 +23,8 @@ use nabedra_columnar::{
     Error, Result,
     functions::{Bound, Expr as Engine},
     operators::{
-        self, Built, By, Disk, How, Join, Keeper, Kept, Lookup, Rows, Total, Window, divide,
-        explode, limit, limit_per, sort,
+        self, Built, By, How, Join, Keeper, Kept, Lookup, Rows, Total, Window, divide, explode,
+        limit, limit_per, sort,
     },
 };
 use nabedra_protocol::check::{Column, Expr};
@@ -64,12 +66,13 @@ enum Spread {
 pub(super) struct Runner {
     pub crew: Crew,
     pub files: Arc<Files>,
-    pub disk: Arc<Disk>,
     pub bucket: Arc<dyn Bucket>,
     pub tables: Arc<BTreeMap<Uuid, Table>>,
     pub stop: Stop,
     /// One for each node of the tree, a node before the ones it takes rows from.
     pub steps: Vec<Arc<Step>>,
+    /// What other workers did already.
+    pub given: Given,
 }
 
 /// Batches with the number of the file they come from.
@@ -113,12 +116,55 @@ impl Runner {
         })))
     }
 
+    /// What another worker needs of the first steps of a query: the rows with the file each comes from,
+    /// or without one the first rows of a sort and the states of a total.
+    pub fn piece(&self, tree: &Tree) -> Result<(SchemaRef, ByFile)> {
+        if tree.row_by_row() {
+            return Ok((tree.schema(), self.rows_by_file(tree)?));
+        }
+        let rows = match &tree.node {
+            Node::Total {
+                from,
+                keys,
+                functions,
+            } => {
+                let total = Total {
+                    keys: keys.clone(),
+                    functions: functions.clone(),
+                };
+                let step = &self.steps[0];
+                let rows = self.gather(self.flow(from, 1)?, &step.space, None)?;
+                partial(&total, rows, step)?
+            }
+            _ => self.rows(tree)?,
+        };
+        let schema = Arc::clone(rows.schema());
+        Ok((
+            schema,
+            Box::new(rows.map(|batch| batch.map(|batch| (0, batch)))),
+        ))
+    }
+
     fn space(&self, step: usize) -> &StepSpace {
         &self.steps[step].space
     }
 
-    /// The parts of a tree. `at` is the number of its first step.
+    /// The parts of a tree, with those that other workers did. `at` is the number of its first step.
     fn flow(&self, tree: &Tree, at: usize) -> Result<Flow> {
+        if !tree.row_by_row() || !self.given.has(at) {
+            return self.own_flow(tree, at);
+        }
+        let own = self.own_flow(tree, at)?;
+        let given = self.given.take(at, &own.schema);
+        let (files, parts) = in_order(own.files.into_iter().zip(own.parts), given);
+        Ok(Flow {
+            schema: own.schema,
+            parts,
+            files,
+        })
+    }
+
+    fn own_flow(&self, tree: &Tree, at: usize) -> Result<Flow> {
         self.stop.check()?;
         let step = &self.steps[at];
         let below = at + 1;
@@ -147,6 +193,7 @@ impl Runner {
                     &self.stop,
                     step,
                     self.crew.threads(),
+                    |file| self.given.is_read(at, file),
                 )?;
                 Ok(Flow {
                     schema: output,
@@ -207,7 +254,7 @@ impl Runner {
                     functions: functions.clone(),
                 });
                 let from = self.flow(from, below)?;
-                self.total(from, total, step, output)
+                self.total(from, total, at, output)
             }
             Node::Window {
                 from,
@@ -228,7 +275,7 @@ impl Runner {
             }
             Node::Sort { from, by, limit } => {
                 let from = self.flow(from, below)?;
-                self.sort(from, by, *limit, step, output)
+                self.sort(from, by, *limit, at, output)
             }
             Node::Limit {
                 from,
@@ -320,7 +367,11 @@ impl Runner {
 
     /// Runs every part and keeps what it gives.
     fn hold(&self, parts: Vec<Task<Rows>>, space: &StepSpace) -> Result<Vec<Kept>> {
-        let tasks = chains(parts, CHAINS)
+        self.keep_each(chains(parts, CHAINS), space)
+    }
+
+    fn keep_each(&self, parts: Vec<Task<Rows>>, space: &StepSpace) -> Result<Vec<Kept>> {
+        let tasks = parts
             .into_iter()
             .map(|part| {
                 let (space, stop) = (space.clone(), self.stop.clone());
@@ -422,16 +473,12 @@ impl Runner {
     }
 
     /// Totals of each part, and then of the parts.
-    fn total(
-        &self,
-        from: Flow,
-        total: Arc<Total>,
-        step: &Arc<Step>,
-        output: SchemaRef,
-    ) -> Result<Flow> {
+    fn total(&self, from: Flow, total: Arc<Total>, at: usize, output: SchemaRef) -> Result<Flow> {
+        let step = &self.steps[at];
         let input = Arc::clone(&from.schema);
         let space = step.space.space.clone();
-        if from.parts.len() <= 1 {
+        let away = self.given.has(at);
+        if from.parts.len() <= 1 && !away {
             let rows = self.gather(from, &step.space, None)?;
             let step = Arc::clone(step);
             return Ok(self.one(output, move || {
@@ -442,23 +489,18 @@ impl Runner {
             .partial(Rows::new(Arc::clone(&input), None), &space)?
             .schema()
             .clone();
-        let parts = chains(from.parts, CHAINS)
-            .into_iter()
-            .map(|part| {
-                let (step, total, space) = (Arc::clone(step), Arc::clone(&total), space.clone());
-                Box::new(move || {
-                    let rows = part()?;
-                    let rows = step.enter(rows);
-                    // Its states are not rows of the result, so only its time counts.
-                    let mut states = step.time(|| total.partial(rows, &space))?;
-                    let schema = Arc::clone(states.schema());
-                    Ok(Rows::new(
-                        schema,
-                        std::iter::from_fn(move || step.time(|| states.next())),
-                    ))
-                }) as Task<Rows>
+        let own = |parts: Vec<Task<Rows>>| {
+            parts.into_iter().map(|part| {
+                let (step, total) = (Arc::clone(step), Arc::clone(&total));
+                Box::new(move || partial(&total, part()?, &step)) as Task<Rows>
             })
-            .collect();
+        };
+        let parts = if away {
+            let given = self.given.take(at, &states);
+            in_order(from.files.into_iter().zip(own(from.parts)), given).1
+        } else {
+            own(chains(from.parts, CHAINS)).collect()
+        };
         let keys: Vec<_> = (0..total.keys.len()).collect();
         let parts = match self.spread(parts, &keys, false, &step.space)? {
             Spread::Whole(kept) => vec![kept],
@@ -483,21 +525,22 @@ impl Runner {
         from: Flow,
         by: &[By],
         most: Option<usize>,
-        step: &Arc<Step>,
+        at: usize,
         output: SchemaRef,
     ) -> Result<Flow> {
+        let step = &self.steps[at];
+        let away = self.given.has(at);
         let (input, by): (_, Arc<[By]>) = (Arc::clone(&from.schema), by.into());
         let space = step.space.space.clone();
-        if from.parts.len() <= 1 {
+        if from.parts.len() <= 1 && !away {
             let rows = self.gather(from, &step.space, None)?;
             let step = Arc::clone(step);
             return Ok(self.one(output, move || {
                 step.open(|| sort(step.enter(rows), &by, most, &space))
             }));
         }
-        let parts = chains(from.parts, CHAINS)
-            .into_iter()
-            .map(|part| {
+        let own = |parts: Vec<Task<Rows>>| {
+            parts.into_iter().map(|part| {
                 let (step, by, space) = (Arc::clone(step), Arc::clone(&by), space.clone());
                 Box::new(move || {
                     let rows = step.enter(part()?);
@@ -509,8 +552,15 @@ impl Runner {
                     ))
                 }) as Task<Rows>
             })
-            .collect();
-        let kept = self.hold(parts, &step.space)?;
+        };
+        let parts = if away {
+            let given = self.given.take(at, &input);
+            in_order(from.files.into_iter().zip(own(from.parts)), given).1
+        } else {
+            own(chains(from.parts, CHAINS)).collect()
+        };
+        // Each stays sorted, so none goes after another one.
+        let kept = self.keep_each(parts, &step.space)?;
         let step = Arc::clone(step);
         Ok(self.one(output, move || {
             step.open(|| {
@@ -739,6 +789,27 @@ fn condition(rest: &[Expr], pairs: &[Column]) -> Result<Option<operators::Condit
         let met = bound.matches(batch).map_err(|error| named(error, &name))?;
         Ok(BooleanArray::new(met, None))
     })))
+}
+
+/// The states of a total for some rows. They are not rows of the result, so only its time counts.
+fn partial(total: &Total, rows: Rows, step: &Arc<Step>) -> Result<Rows> {
+    let rows = step.enter(rows);
+    let mut states = step.time(|| total.partial(rows, &step.space.space))?;
+    let (schema, step) = (Arc::clone(states.schema()), Arc::clone(step));
+    Ok(Rows::new(
+        schema,
+        std::iter::from_fn(move || step.time(|| states.next())),
+    ))
+}
+
+/// The parts of this worker and of others in the order of their files, which decides that of the rows.
+fn in_order(
+    own: impl Iterator<Item = (usize, Task<Rows>)>,
+    given: Vec<(usize, Task<Rows>)>,
+) -> (Vec<usize>, Vec<Task<Rows>>) {
+    let mut all: Vec<_> = own.chain(given).collect();
+    all.sort_by_key(|(file, _)| *file);
+    all.into_iter().unzip()
 }
 
 /// Parts one after the other, so that there are at most this many.

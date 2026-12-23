@@ -314,7 +314,7 @@ impl Report {
                 number(get(&seen.rows_out)),
                 time(get(&seen.nanos)),
                 size(step.space.memory.peak()),
-                size(step.space.disk.written()),
+                size(step.disk()),
             );
             if step.from.is_empty() {
                 let _ = write!(
@@ -349,8 +349,8 @@ fn cause(steps: &[Arc<Step>]) -> Option<String> {
     let spilled = steps
         .iter()
         .enumerate()
-        .max_by_key(|(_, step)| step.space.disk.written())
-        .filter(|(_, step)| step.space.disk.written() > 0);
+        .max_by_key(|(_, step)| step.disk())
+        .filter(|(_, step)| step.disk() > 0);
     let (requests, bytes) = (get(&step.seen.requests), get(&step.seen.bytes));
     if let Some((at, spilled)) = spilled {
         let _ = write!(
@@ -358,7 +358,7 @@ fn cause(steps: &[Arc<Step>]) -> Option<String> {
             "Memory was too small for step {}, which wrote {} to temporary disk. More memory for each \
              task, or fewer columns and rows before it, makes it faster.",
             at + 1,
-            size(spilled.space.disk.written()),
+            size(spilled.disk()),
         );
     } else if step.from.is_empty() {
         let read = get(&step.seen.rows_in);

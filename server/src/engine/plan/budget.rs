@@ -128,6 +128,11 @@ impl Tally {
     pub fn peak(&self) -> u64 {
         self.peak.load(Ordering::Relaxed)
     }
+
+    /// The same step held this much on another worker.
+    pub fn saw(&self, bytes: u64) {
+        self.peak.fetch_max(bytes, Ordering::Relaxed);
+    }
 }
 
 impl Memory for Tally {

@@ -9,7 +9,10 @@ use super::{
 };
 use crate::{
     api::response::{self, EncodedResponse},
-    engine::{self, ExecuteResult, aggregate},
+    engine::{
+        self, ExecuteResult,
+        plan::{Arrived, Away, Leaf, Others},
+    },
     protocol::{self, ErrorCode, Operation, Outcome, ProtocolError, Request, TableDescriptor},
     snapshot,
     storage::{
@@ -19,11 +22,7 @@ use crate::{
         TableHeadState, TableRequestBinding, TableSnapshot,
     },
 };
-use futures_util::{
-    StreamExt,
-    stream::{FuturesOrdered, FuturesUnordered},
-};
-use nabedra_protocol::ExactCount;
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 mod resources;
@@ -248,7 +247,7 @@ impl Peers<'_> {
             .clone();
         let endpoint = member.endpoint.clone().ok_or_else(unavailable)?;
         let signer = self.worker.signer.clone();
-        let count = matches!(&job.task, Task::Count { .. });
+        let count = matches!(&job.task, Task::Scan { .. });
         let expected = job.clone();
         let ids = RequestIds {
             operation: Some(job.operation_id),
@@ -377,9 +376,8 @@ impl Peers<'_> {
                 job.count_failure("coordinator_placement_view", error.code);
             })?;
         let estimate = resources::task_bytes(&job)?;
-        let memory = if job.task.aggregate_query().is_some() {
-            // The bound assumes every row starts a distinct group. Admit up
-            // to a worker's task budget and check actual growth on the worker.
+        let memory = if matches!(job.task, Task::Scan { .. }) {
+            // A worker with less memory does the same work with its disk.
             let max_budget = view
                 .nodes
                 .values()
@@ -421,7 +419,7 @@ impl Peers<'_> {
         let mut verified_settled = false;
         let request_id = job.operation_id;
         let job_id = job.job_id;
-        let count = matches!(&job.task, Task::Count { .. });
+        let count = matches!(&job.task, Task::Scan { .. });
         let result = async {
             child.ready().await.map_err(|_| unavailable())?;
             self.job(
@@ -563,7 +561,7 @@ pub(super) async fn execute(
             .max_workers_per_request as usize,
         mutation,
     };
-    let count = matches!(&request.operation, Operation::Count(_));
+    let count = matches!(&request.operation, Operation::CountPlan(_));
     let result = execute_inner(&peers, record, request, &bytes, lease).await;
     if count && let Err(error) = &result {
         super::count_failure(record.request_id, None, "coordinator_execute", error.code);
@@ -615,15 +613,17 @@ async fn execute_inner(
         Operation::ListPage(p) => {
             ExecuteResult::TableListPage(engine::membership_page(&storage, &ns, p).await?)
         }
-        Operation::Explain(p) => {
-            let pin = super::queue_runtime::request_reader_pins(record, &storage)
-                .await?
-                .pop()
-                .ok_or_else(unavailable)?;
-            ExecuteResult::Explain(engine::explain_query(&pin.snapshot().descriptor, &p.query)?)
-        }
         op @ (Operation::CollectPlan(_) | Operation::CountPlan(_) | Operation::ExplainPlan(_)) => {
             let pins = super::queue_runtime::request_reader_pins(record, &storage).await?;
+            let scans = Scans {
+                peers,
+                pins: &pins,
+                source: peers
+                    .worker
+                    .owners
+                    .fork_source(lease)
+                    .map_err(owner_error)?,
+            };
             return super::stream::answer_on_worker(
                 peers.worker,
                 peers.fence.scheduler_term,
@@ -631,17 +631,19 @@ async fn execute_inner(
                 id,
                 op,
                 &pins,
+                &scans,
             )
             .await;
         }
-        op @ (Operation::Get(_) | Operation::Collect(_) | Operation::Count(_)) => {
+        Operation::Get(payload) => {
             let pin = super::queue_runtime::request_reader_pins(record, &storage)
                 .await?
                 .pop()
                 .ok_or_else(unavailable)?;
-            // The queue owns this replicated pin across attempts. query()
-            // drains all dispatched children before queue terminal settlement.
-            return query(peers, &storage, &pin, id, op, lease).await;
+            return get(peers, &storage, &pin, id, payload, lease).await;
+        }
+        Operation::Collect(_) | Operation::Count(_) | Operation::Explain(_) => {
+            return Err(engine::plan::expected_plan());
         }
         _ => return Err(invalid()),
     };
@@ -990,15 +992,11 @@ fn envelope(
         | Task::Get {
             file: FileInput::Partition { range, .. },
             ..
-        }
-        | Task::Collect {
-            file: FileInput::Partition { range, .. },
-            ..
-        }
-        | Task::Count {
-            file: FileInput::Partition { range, .. },
-            ..
         } => range.lower.as_ref(),
+        Task::Scan { files, .. } => match files.first().map(|one| &one.file) {
+            Some(FileInput::Partition { range, .. }) => range.lower.as_ref(),
+            _ => None,
+        },
         _ => None,
     };
     JobEnvelope {
@@ -1011,6 +1009,7 @@ fn envelope(
             snapshot.index.root,
             lower,
             object_sha256,
+            &task,
         ),
         attempt_id: nabedra_rt::ids::uuid_v4(),
         request_digest: peers.digest.clone(),
@@ -1031,58 +1030,6 @@ fn envelope(
     }
 }
 
-enum Scan<'a> {
-    Point(Option<LocatedShard>),
-    Range(RangeIndexCursor<'a, RuntimeStore>),
-}
-impl Scan<'_> {
-    async fn next(&mut self) -> Result<Option<LocatedShard>> {
-        match self {
-            Self::Point(shard) => Ok(shard.take()),
-            Self::Range(cursor) => cursor.next().await.map_err(storage_error),
-        }
-    }
-}
-
-enum Partial {
-    Rows(Vec<protocol::Row>, crate::scheduling::MemoryCharge),
-    Groups(aggregate::Groups, crate::scheduling::MemoryCharge),
-    Count(u64),
-}
-
-async fn take_partial(received: job::ResultEnvelope, child: &mut PayloadLease) -> Result<Partial> {
-    match received.result {
-        JobResult::Get { .. } | JobResult::Collect { .. } => {
-            let Reply::ChargedRows(rows, charge) = child
-                .command(Command::TakeChargedRows)
-                .await
-                .map_err(owner_error)?
-            else {
-                return Err(invalid());
-            };
-            Ok(Partial::Rows(rows, charge))
-        }
-        JobResult::Count { matched_rows, .. } => {
-            child
-                .command(Command::ClearReceived)
-                .await
-                .map_err(owner_error)?;
-            Ok(Partial::Count(matched_rows))
-        }
-        JobResult::Aggregate { .. } => {
-            let Reply::Aggregate(part, charge) = child
-                .command(Command::TakeAggregate)
-                .await
-                .map_err(owner_error)?
-            else {
-                return Err(invalid());
-            };
-            Ok(Partial::Groups(part, charge))
-        }
-        _ => Err(invalid()),
-    }
-}
-
 fn owner_error(err: OwnerError) -> ProtocolError {
     match err {
         OwnerError::LimitExceeded => error(ErrorCode::LimitExceeded),
@@ -1090,370 +1037,161 @@ fn owner_error(err: OwnerError) -> ProtocolError {
     }
 }
 
-impl Peers<'_> {
-    async fn reduction_grant(&self) -> Result<crate::scheduling::Reservation> {
-        let root = self.worker.root().await?;
-        let remote = self.worker.remote_scheduler.view(&root)?;
-        let local = remote
-            .nodes
-            .iter()
-            .find(|(_, node)| Some(node.node_id) == self.worker.signer.sender().node_id())
-            .map(|(id, _)| *id)
-            .ok_or_else(unavailable)?;
-        // The local pool separately charges the accumulator and the CPU task.
-        remote
-            .scheduler
-            .reserve_on(self.sequence, self.cap, local, 0)
-            .await
-    }
-}
-
-#[derive(Default)]
-struct ScanResult {
-    rows: Vec<protocol::Row>,
-    groups: aggregate::Groups,
-    count: ExactCount,
-    charge: Option<crate::scheduling::MemoryCharge>,
-}
-
-impl ScanResult {
-    async fn merge(
-        &mut self,
-        peers: &Peers<'_>,
-        table: &TableDescriptor,
-        op: &Operation,
-        part: Partial,
-    ) -> Result<()> {
-        if let Partial::Count(n) = part {
-            self.count += n;
-            return Ok(());
-        }
-        let budget = peers.worker.cpu.resources().task_memory_limit_bytes;
-        let mut charges: Vec<_> = self.charge.take().into_iter().collect();
-        let table = table.clone();
-        let op = op.clone();
-        let work = match part {
-            Partial::Rows(rows, charge) => {
-                charges.push(charge);
-                (Some((std::mem::take(&mut self.rows), rows)), None)
-            }
-            Partial::Groups(groups, charge) => {
-                charges.push(charge);
-                (None, Some((std::mem::take(&mut self.groups), groups)))
-            }
-            Partial::Count(_) => unreachable!(),
-        };
-        let merge_budget = charges.iter().try_fold(0u64, |sum, charge| {
-            sum.checked_add(charge.bytes())
-                .ok_or_else(|| error(ErrorCode::LimitExceeded))
-        })?;
-        if merge_budget > budget {
-            return Err(error(ErrorCode::LimitExceeded));
-        }
-        let ((rows, groups, retained), mut charge) = peers
-            .worker
-            .cpu
-            .submit_buffered(
-                peers.sequence,
-                peers.cap,
-                charges,
-                merge_budget,
-                move |_, _| {
-                    let (rows, groups, retained) = match work {
-                        (Some((mut rows, part)), None) => {
-                            let query = match &op {
-                                Operation::Collect(p) => Some(&p.query),
-                                Operation::Get(_) => None,
-                                _ => return Err(invalid()),
-                            };
-                            if let Some(query) = query {
-                                engine::merge_collect_candidates(&table, query, &mut rows, part)?;
-                            } else {
-                                rows = part;
-                            }
-                            let retained_table = query
-                                .map_or(std::borrow::Cow::Borrowed(&table), |query| {
-                                    engine::retained_collect_table(&table, query)
-                                });
-                            let retained = retained_charge(&retained_table, &rows)?;
-                            (rows, aggregate::Groups::default(), retained)
-                        }
-                        (None, Some((mut groups, part))) => {
-                            let query = match &op {
-                                Operation::Collect(p) | Operation::Count(p) => &p.query,
-                                _ => return Err(invalid()),
-                            };
-                            aggregate::merge_into(&mut groups, part, query, merge_budget)?;
-                            let retained = groups.memory_bytes();
-                            (Vec::new(), groups, retained)
-                        }
-                        _ => return Err(invalid()),
-                    };
-                    Ok((rows, groups, retained))
-                },
-            )
-            .await?
-            .receive()
-            .await?;
-        charge.shrink_to(retained)?;
-        self.rows = rows;
-        self.groups = groups;
-        self.charge = Some(charge);
-        Ok(())
-    }
-
-    async fn finish(
-        self,
-        peers: &Peers<'_>,
-        id: Uuid,
-        table: TableDescriptor,
-        op: Operation,
-    ) -> Result<EncodedResponse> {
-        let Self {
-            mut rows,
-            groups,
-            count,
-            charge,
-        } = self;
-        if let Operation::Count(p) = &op
-            && !p.query.is_aggregate()
-        {
-            return Ok(count_response(id, count, &p.query));
-        }
-        let _grant = peers.reduction_grant().await?;
-        let budget = peers.worker.cpu.resources().task_memory_limit_bytes;
-        let work = move |_, _: &crate::worker_pool::WorkerRuntime| {
-            let value = match op {
-                Operation::Get(_) => ExecuteResult::Row(rows.pop()),
-                Operation::Collect(p) if p.query.is_aggregate() => ExecuteResult::AggregateRows(
-                    aggregate::reduce_collect(&table, &p.query, [groups], budget)?,
-                ),
-                Operation::Count(p) => ExecuteResult::Count(aggregate::reduce_count(
-                    &table,
-                    &p.query,
-                    [groups],
-                    budget,
-                )?),
-                Operation::Collect(p) => {
-                    ExecuteResult::Rows(engine::reduce_collect(&table, &p.query, &rows)?)
-                }
-                _ => return Err(invalid()),
-            };
-            Ok(response::encode_success(id, &value, false))
-        };
-        if let Some(charge) = charge {
-            let (response, _charge) = peers
-                .worker
-                .cpu
-                .submit_buffered(peers.sequence, peers.cap, vec![charge], budget, work)
-                .await?
-                .receive()
-                .await?;
-            Ok(response)
-        } else {
-            peers
-                .worker
-                .cpu
-                .submit_request(peers.sequence, peers.cap, budget, work)
-                .await?
-                .receive()
-                .await
-        }
-    }
-}
-
-fn count_response(id: Uuid, count: ExactCount, query: &protocol::Query) -> EncodedResponse {
-    response::encode_success(
-        id,
-        &ExecuteResult::Count(engine::limit_count(count, query.limit.as_ref())),
-        false,
-    )
-}
-
-#[cfg(test)]
-#[test]
-fn distributed_count_response_uses_the_original_integer_limit() {
-    let count = ExactCount::from(u64::MAX) + &ExactCount::from(2);
-    for (wire, expected) in [
-        ("null", "18446744073709551617"),
-        ("18446744073709551615", "18446744073709551615"),
-        ("18446744073709551616", "18446744073709551616"),
-        ("18446744073709551618", "18446744073709551617"),
-    ] {
-        let query = serde_json::from_str(&format!(
-            r#"{{"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":{wire}}}"#,
-        ))
-        .unwrap();
-        let reply = count_response(Uuid::from_u128(1), count.clone(), &query);
-        assert_eq!(reply.status, 200);
-        let wire: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
-        assert_eq!(wire["data"], expected);
-    }
-}
-
-async fn query(
+/// Reads the file that has the key on one worker.
+async fn get(
     peers: &Peers<'_>,
     storage: &DataStorage,
     pin: &ReaderPin,
     id: Uuid,
-    op: Operation,
+    payload: protocol::KeyPayload,
     lease: &mut PayloadLease,
 ) -> Result<EncodedResponse> {
     let snapshot = pin.snapshot();
     let table = &snapshot.descriptor;
-    op.validate_for_table(table)?;
-    if let Operation::Count(payload) = &op
-        && let Some(count) =
-            engine::index_count(storage, &peers.worker.cpu, snapshot, &payload.query).await?
-    {
-        return Ok(count_response(id, count, &payload.query));
-    }
-    let point = matches!(&op, Operation::Get(_));
-    let index = engine::open_accounted_index(
-        storage,
-        &peers.worker.cpu,
-        table.id,
-        &snapshot.index,
-        !point,
-    )
-    .await
-    .inspect_err(|error| {
-        if matches!(&op, Operation::Count(_)) {
-            super::count_failure(id, None, "coordinator_index_open", error.code);
-        }
-    })?;
-    let mut index = Some(index);
-    let mut scan = match &op {
-        Operation::Get(p) => Scan::Point(
-            index
-                .take()
-                .expect("point index")
-                .route(&p.key)
-                .await
-                .map_err(storage_error)?,
-        ),
-        _ => Scan::Range(
-            index
-                .as_ref()
-                .expect("scan index")
-                .cursor(&FULL_RANGE)
-                .map_err(storage_error)?,
-        ),
+    let operation = Operation::Get(payload);
+    operation.validate_for_table(table)?;
+    let Operation::Get(payload) = operation else {
+        unreachable!("made above");
     };
+    let index =
+        engine::open_accounted_index(storage, &peers.worker.cpu, table.id, &snapshot.index, false)
+            .await?;
+    let located = index.route(&payload.key).await.map_err(storage_error)?;
+    let Some(located) = located else {
+        return Ok(response::encode_success(
+            id,
+            &ExecuteResult::Row(None),
+            false,
+        ));
+    };
+    let (shard, _endpoint_memory) = located.into_parts();
+    let task = Task::Get {
+        file: shard.file.into(),
+        key: payload.key,
+    };
+    let job = envelope(
+        peers,
+        snapshot,
+        Some(pin.pin_id()),
+        task,
+        Some(shard.object_sha256),
+    );
     let source = peers
         .worker
         .owners
         .fork_source(lease)
         .map_err(owner_error)?;
-    let window = peers.frontier().await?.clamp(1, SCAN_WINDOW);
-    let mut running = FuturesOrdered::new();
-    let mut ready = std::collections::VecDeque::new();
-    let mut result = ScanResult::default();
-    let mut failure = None;
-    let mut eof = false;
-    loop {
-        while failure.is_none() && !eof && running.len() + ready.len() < window {
-            let located = match scan.next().await {
-                Ok(Some(shard)) => shard,
-                Ok(None) => {
-                    eof = true;
-                    break;
-                }
-                Err(err) => {
-                    failure = Some(err);
-                    break;
-                }
-            };
-            let (shard, endpoint_memory) = located.into_parts();
-            let hash = shard.object_sha256;
-            let file = FileInput::from(shard.file);
-            let task = match &op {
-                Operation::Get(p) => Task::Get {
-                    file,
-                    key: p.key.clone(),
-                },
-                Operation::Collect(p) => Task::Collect {
-                    file,
-                    query: p.query.clone(),
-                },
-                Operation::Count(p) => Task::Count {
-                    file,
-                    query: p.query.clone(),
-                },
-                _ => unreachable!(),
-            };
-            let job = envelope(peers, snapshot, Some(pin.pin_id()), task, Some(hash));
-            let source = &source;
-            running.push_back(async move {
-                let _endpoint_memory = endpoint_memory;
-                peers.dispatch_job(job, source).await
-            });
+    let (_, mut child) = peers.dispatch_job(job, &source).await?;
+    let taken = child.command(Command::TakeChargedRows).await;
+    child.dispose().await.map_err(owner_error)?;
+    let Reply::ChargedRows(mut rows, charge) = taken.map_err(owner_error)? else {
+        return Err(invalid());
+    };
+    let response = response::encode_success(id, &ExecuteResult::Row(rows.pop()), false);
+    drop(charge);
+    Ok(response)
+}
+
+/// The workers of the cluster, for the first steps of a query.
+struct Scans<'a> {
+    peers: &'a Peers<'a>,
+    pins: &'a [ReaderPin],
+    source: super::payload_owner::ForkSource,
+}
+
+impl Others for Scans<'_> {
+    fn gather<'a>(
+        &'a self,
+        leaves: Vec<Leaf>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<Away>> + Send + 'a>> {
+        Box::pin(self.gather(leaves))
+    }
+}
+
+impl Scans<'_> {
+    async fn gather(&self, leaves: Vec<Leaf>) -> Result<Away> {
+        let peers = self.peers;
+        let mut away = Away::default();
+        let root = peers.worker.root().await?;
+        let nodes = peers.worker.remote_scheduler.view(&root)?.nodes;
+        if nodes.len() < 2 {
+            return Ok(away);
         }
-        let Some(received) = (match ready.pop_front() {
-            Some(part) => Some(part),
-            None => running.next().await,
-        }) else {
-            break;
-        };
-        let (envelope, mut child) = match received {
-            Ok(value) => value,
-            Err(err) => {
-                failure.get_or_insert(err);
-                continue;
-            }
-        };
-        let part = if failure.is_none() {
-            take_partial(envelope, &mut child).await.map(Some)
-        } else {
-            Ok(None)
-        };
-        if let Err(err) = child.dispose().await {
-            failure.get_or_insert_with(|| owner_error(err));
-        }
-        let part = match part {
-            Ok(Some(part)) if failure.is_none() => part,
-            Ok(_) => continue,
-            Err(err) => {
-                failure.get_or_insert(err);
-                continue;
-            }
-        };
-        let _grant = if matches!(part, Partial::Count(_)) {
-            None
-        } else {
-            // If all request members are busy, continue polling accepted
-            // jobs while admission waits. Their ordered completions share
-            // the same bounded window with the in-flight futures.
-            let grant = peers.reduction_grant();
-            tokio::pin!(grant);
-            let grant = loop {
-                tokio::select! {
-                    grant = &mut grant => break grant,
-                    completed = running.next(), if !running.is_empty() => {
-                        if let Some(completed) = completed {
-                            ready.push_back(completed);
-                        }
+        let window = nodes.len().min(peers.cap);
+        // What is left goes on here with the rest of the memory.
+        let most = peers.worker.cpu.resources().working_bytes() / 4;
+        let mut held = 0;
+        for leaf in &leaves {
+            let pin = self
+                .pins
+                .iter()
+                .find(|pin| pin.snapshot().descriptor.id == leaf.table)
+                .ok_or_else(unavailable)?;
+            let mut pieces = leaf.pieces(window, job::MAX_SCAN_FILES).into_iter();
+            let mut running = FuturesUnordered::new();
+            let mut full = false;
+            let mut failure = None;
+            loop {
+                while !full && failure.is_none() && running.len() < window {
+                    let Some(piece) = pieces.next() else {
+                        break;
+                    };
+                    let files = piece.iter().map(|(_, shard)| job::ScanFile {
+                        file: shard.file.clone().into(),
+                        sha256: shard.object_sha256,
+                    });
+                    let task = Task::Scan {
+                        files: files.collect(),
+                        work: leaf.work.to_string(),
+                    };
+                    let hash = Some(piece[0].1.object_sha256);
+                    let job = envelope(peers, pin.snapshot(), Some(pin.pin_id()), task, hash);
+                    let numbers: Vec<_> = piece.iter().map(|(number, _)| *number).collect();
+                    running.push(async move { (numbers, self.scan(job).await) });
+                }
+                let Some((files, scanned)) = running.next().await else {
+                    break;
+                };
+                match scanned {
+                    Ok(arrived) => {
+                        held += arrived.memory.bytes();
+                        full |= held > most;
+                        away.put(leaf, &files, arrived);
                     }
-                }
-            };
-            match grant {
-                Ok(grant) => Some(grant),
-                Err(err) => {
-                    failure = Some(err);
-                    continue;
+                    // The attempt can't go on, or nobody knows whether it does.
+                    Err(error) if error.code == ErrorCode::StorageUnavailable => {
+                        failure.get_or_insert(error);
+                    }
+                    // They are read here, where there is more room and the error names the column.
+                    Err(_) => full = true,
                 }
             }
-        };
-        if let Err(err) = result.merge(peers, table, &op, part).await {
-            failure = Some(err);
+            if let Some(error) = failure {
+                return Err(error);
+            }
+            if full {
+                break;
+            }
         }
+        Ok(away)
     }
-    if let Some(err) = failure {
-        return Err(err);
+
+    async fn scan(&self, job: JobEnvelope) -> Result<Arrived> {
+        let (envelope, mut child) = self.peers.dispatch_job(job, &self.source).await?;
+        let taken = child.command(Command::TakeScan).await;
+        child.dispose().await.map_err(owner_error)?;
+        let (JobResult::Scanned { rows, did, .. }, Reply::Scan(batches, memory)) =
+            (envelope.result, taken.map_err(owner_error)?)
+        else {
+            return Err(invalid());
+        };
+        Ok(Arrived {
+            batches,
+            rows,
+            memory,
+            did,
+        })
     }
-    drop(scan);
-    drop(index);
-    result.finish(peers, id, table.clone(), op).await
 }
 
 async fn write_shards(

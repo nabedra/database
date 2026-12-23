@@ -12,11 +12,12 @@ use crate::{
     types::{ColumnType, MAX_DECIMAL_DIGITS, Typed, shorten},
     values,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
 /// A column as a step leaves it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Column {
     pub name: String,
     pub ty: ColumnType,
@@ -91,14 +92,14 @@ pub enum TypedOperation {
     Explode(usize),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TypedOrder {
     pub by: Expr,
     pub descending: bool,
     pub empty_first: bool,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Expr {
     pub kind: Kind,
     pub ty: ColumnType,
@@ -106,7 +107,7 @@ pub struct Expr {
     pub nullable: bool,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Kind {
     Column(usize),
     Value(Value),
