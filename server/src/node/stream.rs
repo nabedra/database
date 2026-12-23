@@ -1323,7 +1323,11 @@ async fn demand<D: Driver>(
                     if matches!(&output, Err(Error::Protocol(error)) if retryable(error)) {
                         driver.registry().evict_speculation();
                     }
-                    output?
+                    let output = output?;
+                    let mut cache = record.activity.cache.lock().unwrap();
+                    cache.check_term(authority.term);
+                    cache.last = Some((sequence, output.clone()));
+                    output
                 }
             }
         };
@@ -1427,6 +1431,7 @@ async fn scan_one<D: Driver>(
     let eviction = driver.registry().eviction.load(Ordering::Acquire);
     let parts = stream.parts();
     let reader = record.activity.reader.lock().unwrap().take();
+    let mut unused = None;
     let result = if first.end {
         let part = Part {
             bytes: None,
@@ -1434,7 +1439,7 @@ async fn scan_one<D: Driver>(
         };
         Ok((part, None))
     } else if let Some(reader) = reader.filter(|reader| reader.at(&first)) {
-        plan::go_on(pool, &scan.plan, reader, parts).await
+        plan::go_on(pool, &scan.plan, reader, parts, &mut unused).await
     } else {
         let asked = Asked::new(source.clone(), pool, scan.plan.clone(), &scan.pins, None).await;
         match asked {
@@ -1455,7 +1460,10 @@ async fn scan_one<D: Driver>(
                 None => (part.next, Frame::Eof, None),
             }
         }
-        Err(error) if retryable(&error) => return Err(error.into()),
+        Err(error) if retryable(&error) => {
+            keep_reader(driver, record, unused, eviction);
+            return Err(error.into());
+        }
         Err(error) => (first.clone(), Frame::Error(error), None),
     };
     let slot = bytes.is_some().then_some(slot);
@@ -1474,6 +1482,9 @@ async fn scan_one<D: Driver>(
 /// Keeps what makes the next batch, unless the stream is over or memory is needed for others.
 fn keep_reader<D: Driver>(driver: &D, record: &Arc<Stored>, reader: Option<Reader>, eviction: u64) {
     let Some(reader) = reader else { return };
+    if !reader.cheap() {
+        record.activity.costly.store(true, Ordering::Release);
+    }
     let wanted = !reader.cheap() || driver.registry().eviction.load(Ordering::Acquire) == eviction;
     let current = driver.registry().get(&record.entry.key).is_some_and(|now| {
         Arc::ptr_eq(&now.activity, &record.activity) && now.entry.active(driver.now())
@@ -1527,7 +1538,12 @@ async fn answer<D: Driver>(
         })?)
     };
     let bytes = part.bytes.unwrap_or_default();
-    Ok(crate::api::result::first_part(id, format, bytes, next.as_deref()))
+    Ok(crate::api::result::first_part(
+        id,
+        format,
+        bytes,
+        next.as_deref(),
+    ))
 }
 
 async fn ask<'a, D: Driver>(
@@ -1762,6 +1778,19 @@ async fn prefetch<D: Driver>(
             if cache.ahead.len() >= stream.opened.prefetch_batches as usize {
                 break;
             }
+            // A demand can have the next frame already, and be writing its checkpoint.
+            let next = match &cache.last {
+                Some((sequence, output)) if *sequence >= next.0 => {
+                    if !matches!(output.checkpoint.outcome, Frame::Bytes(_)) {
+                        break;
+                    }
+                    let Some(after) = sequence.checked_add(1) else {
+                        break;
+                    };
+                    (after, output.checkpoint.next.clone())
+                }
+                _ => next,
+            };
             if let Some((sequence, ahead)) = cache.ahead.last_key_value() {
                 if !matches!(ahead.output.checkpoint.outcome, Frame::Bytes(_)) {
                     break;
@@ -1796,25 +1825,41 @@ async fn prefetch<D: Driver>(
         )
         .await;
         borrow.finish().await?;
-        fence.verify(driver, authority).await?;
+        // A demand can write its checkpoint meanwhile, so the record may have another version by now.
+        check_authority(driver, authority).await?;
         let output = output?;
-        if registry.eviction.load(Ordering::Acquire) != eviction {
+        let evicted = registry.eviction.load(Ordering::Acquire) != eviction;
+        if evicted && !current.activity.costly.load(Ordering::Acquire) {
             break;
         }
         let Some(present) = registry.get(&record.entry.key) else {
             break;
         };
-        if present.entry.version != current.entry.version || !present.entry.active(driver.now()) {
+        let Kind::Stream(now) = &present.entry.kind else {
+            break;
+        };
+        // The frame before this one may have been taken meanwhile, but not this one.
+        let demanded = now
+            .checkpoint
+            .as_ref()
+            .is_some_and(|one| one.sequence >= sequence);
+        if demanded
+            || !Arc::ptr_eq(&present.activity, &current.activity)
+            || !present.entry.active(driver.now())
+        {
             break;
         }
         let terminal = !matches!(output.checkpoint.outcome, Frame::Bytes(_));
-        present.activity.cache.lock().unwrap().ahead.insert(
+        let mut cache = present.activity.cache.lock().unwrap();
+        cache.check_term(authority.term);
+        cache.ahead.insert(
             sequence,
             Ahead {
                 output,
                 _slot: speculative_slot,
             },
         );
+        drop(cache);
         if terminal {
             break;
         }

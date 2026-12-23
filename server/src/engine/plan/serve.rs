@@ -211,27 +211,41 @@ impl<'a, S> Asked<'a, S> {
     }
 }
 
-/// The part after the last one of a reader.
+/// The part after the last one of a reader. When the pool has no place for it now, the reader goes to
+/// `unused`.
 pub(crate) async fn go_on(
     pool: &WorkerPool,
     plan: &PlanText,
-    mut reader: Reader,
+    reader: Reader,
     parts: Parts,
+    unused: &mut Option<Reader>,
 ) -> Result<(Part, Option<Reader>), ProtocolError> {
     let identity = identity(plan);
     let bytes = pool
         .resources()
         .task_memory_limit_bytes
         .min(8 * PART_BYTES as u64);
-    pool.submit_request(pool.request_id(), 1, bytes, move |_, _| {
+    let held = Arc::new(Mutex::new(Some(reader)));
+    let job = Arc::clone(&held);
+    let take = |held: &Mutex<Option<Reader>>| {
+        let mut held = held.lock().unwrap_or_else(PoisonError::into_inner);
+        held.take()
+    };
+    let sent = pool.submit_request(pool.request_id(), 1, bytes, move |_, _| {
+        let mut reader = take(&job).expect("a job runs once");
         let part = reader.part(&parts)?;
         remember(identity, &reader);
         let rest = (!part.next.end).then_some(reader);
         Ok((part, rest))
-    })
-    .await?
-    .receive()
-    .await
+    });
+    let done = match sent.await {
+        Ok(job) => job.receive().await,
+        Err(error) => Err(error),
+    };
+    if done.is_err() {
+        *unused = take(&held);
+    }
+    done
 }
 
 fn remember(identity: [u8; 32], reader: &Reader) {

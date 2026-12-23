@@ -403,6 +403,8 @@ pub(super) struct Activity {
     pub cache: Mutex<Cache>,
     pub scanning: tokio::sync::Mutex<()>,
     pub reader: Mutex<Option<Reader>>,
+    /// Whether another reader would have to run its whole query again.
+    pub costly: AtomicBool,
 }
 pub(super) struct Delivery(pub Arc<Activity>);
 impl Drop for Delivery {
@@ -438,6 +440,8 @@ impl Activity {
 #[derive(Default)]
 pub(super) struct Cache {
     pub term: u64,
+    /// The newest frame that a demand has, before its checkpoint is written too, so that nobody makes it
+    /// twice.
     pub last: Option<(u64, Arc<Output>)>,
     pub ahead: BTreeMap<u64, Ahead>,
 }
@@ -484,7 +488,9 @@ impl Cache {
         } else {
             // The prior frame remains reproducible from its checkpoint.
             self.last.take();
-            self.ahead.remove(&sequence).map(|ahead| ahead.output)
+            let output = self.ahead.remove(&sequence).map(|ahead| ahead.output);
+            self.last = output.clone().map(|output| (sequence, output));
+            output
         };
         output.filter(|output| output.checkpoint.first == *first)
     }
@@ -642,14 +648,11 @@ impl Registry {
         self.eviction.fetch_add(1, Ordering::AcqRel);
         let state = self.state.lock().unwrap();
         for record in state.entries.values() {
+            if record.activity.costly.load(Ordering::Acquire) {
+                continue;
+            }
             record.activity.cache.lock().unwrap().ahead.clear();
-            // Another reader would have to run its whole query again.
-            record
-                .activity
-                .reader
-                .lock()
-                .unwrap()
-                .take_if(|reader| reader.cheap());
+            record.activity.reader.lock().unwrap().take();
         }
     }
 
