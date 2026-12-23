@@ -1,7 +1,7 @@
 //! Undoes the compression of a column chunk before the Parquet crate sees it, because this build has
 //! none of the crate's codecs. A chunk comes out with the same pages, each with a header that says it
 //! isn't compressed.
-use super::snappy;
+use super::{snappy, unpack};
 use parquet::basic::Compression;
 
 /// Why a chunk can't be read.
@@ -17,9 +17,11 @@ pub(super) fn uncompress(
     codec: Compression,
     limit: usize,
 ) -> Result<Vec<u8>, Refusal> {
-    let snappy = match codec {
-        Compression::UNCOMPRESSED => false,
-        Compression::SNAPPY => true,
+    let unpack: Option<fn(&[u8], usize) -> Option<Vec<u8>>> = match codec {
+        Compression::UNCOMPRESSED => None,
+        Compression::SNAPPY => Some(snappy::decompress),
+        Compression::GZIP(_) => Some(unpack::gzip),
+        Compression::ZSTD(_) => Some(unpack::zstd),
         _ => return Err(Refusal::Codec),
     };
     let mut out = Vec::new();
@@ -37,8 +39,8 @@ pub(super) fn uncompress(
             .split_at_checked(header.levels)
             .ok_or(Refusal::Damaged)?;
         out.extend_from_slice(&chunk[..header.size_at]);
-        let compressed = snappy && header.is_compressed;
-        let size = if compressed {
+        let unpack = unpack.filter(|_| header.is_compressed);
+        let size = if unpack.is_some() {
             header.uncompressed
         } else {
             header.compressed
@@ -46,12 +48,14 @@ pub(super) fn uncompress(
         write_zigzag(size, &mut out);
         out.extend_from_slice(&chunk[header.size_end..header.length]);
         out.extend_from_slice(plain);
-        if compressed && !(packed.is_empty() && header.uncompressed == header.levels) {
+        if let Some(unpack) = unpack
+            && !(packed.is_empty() && header.uncompressed == header.levels)
+        {
             let expected = header
                 .uncompressed
                 .checked_sub(header.levels)
                 .ok_or(Refusal::Damaged)?;
-            out.extend(snappy::decompress(packed, expected).ok_or(Refusal::Damaged)?);
+            out.extend(unpack(packed, expected).ok_or(Refusal::Damaged)?);
         } else {
             out.extend_from_slice(packed);
         }

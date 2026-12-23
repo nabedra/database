@@ -392,8 +392,8 @@ fn uncompressed(
                     pages::Refusal::Damaged => damaged(),
                     pages::Refusal::TooLarge => over(limit),
                     pages::Refusal::Codec => refused(&format!(
-                        "column \"{name}\" is compressed with {}, and Parquet files are read with snappy \
-                         or without compression",
+                        "column \"{name}\" is compressed with {}, and Parquet files are read with snappy, \
+                         gzip or zstd, or without compression",
                         codec(chunk.compression())
                     )),
                 })?;

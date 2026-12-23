@@ -16,11 +16,14 @@ use std::sync::Arc;
 
 mod build;
 pub mod files;
+mod gzip;
 mod pages;
 pub(crate) mod pieces;
 pub mod result;
 mod snappy;
+pub mod unpack;
 mod write;
+mod zstd;
 
 pub(crate) use build::{Builder, read_rows_by_column};
 pub(crate) use write::Cells;
