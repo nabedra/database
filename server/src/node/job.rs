@@ -412,7 +412,7 @@ async fn check_shards<B: crate::storage::ObjectStore>(
         upper: None,
     };
     let mut cursor = index.cursor(&rest).map_err(|_| unavailable())?;
-    while let Some(wanted) = files.next() {
+    for wanted in files {
         loop {
             let found = cursor.next().await.map_err(|_| unavailable())?;
             let (shard, _memory) = found.ok_or_else(unavailable)?.into_parts();

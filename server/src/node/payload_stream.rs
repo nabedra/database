@@ -226,9 +226,7 @@ pub(super) async fn drive_send(
     match kind {
         ReceiveKind::Control => {}
         ReceiveKind::Rows => send_payload(&mut writer, pool, slot, || Command::ReadNext).await?,
-        ReceiveKind::Scan => {
-            send_payload(&mut writer, pool, slot, || Command::ReadScan).await?
-        }
+        ReceiveKind::Scan => send_payload(&mut writer, pool, slot, || Command::ReadScan).await?,
         ReceiveKind::Prepared(count) => {
             for _ in 0..count {
                 let Reply::Bytes(meta) = run_command(pool, slot, Command::NextPart).await? else {

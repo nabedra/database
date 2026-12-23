@@ -1071,7 +1071,9 @@ fn result(call: &mut Call<'_>, options: &Options, group: Group) -> Result<(Colum
         Neg | Abs | Round => first(),
         Floor | Ceil | Sign => ColumnType::Int64,
         Ln | Log10 | Log2 => {
-            replace(&mut call.arguments[0], |expr| cast(expr, &ColumnType::Float64));
+            replace(&mut call.arguments[0], |expr| {
+                cast(expr, &ColumnType::Float64)
+            });
             // Of 0 or less there is none.
             return Ok((ColumnType::Float64, true));
         }

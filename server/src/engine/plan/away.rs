@@ -115,7 +115,7 @@ pub(crate) trait Others: Sync {
 #[derive(Default)]
 pub(crate) struct Away {
     /// By the last step they did, the files and their rows.
-    given: BTreeMap<usize, Vec<(Vec<usize>, Arrived)>>,
+    given: ByStep,
     /// The files that a step doesn't need to read.
     read: BTreeMap<usize, BTreeSet<usize>>,
 }
@@ -133,10 +133,13 @@ impl Away {
     }
 }
 
+/// What came for each step, with the numbers of the files it is for.
+type ByStep = BTreeMap<usize, Vec<(Vec<usize>, Arrived)>>;
+
 /// The same for the runner, which takes the rows of each step once.
 #[derive(Default)]
 pub(super) struct Given {
-    rows: Mutex<BTreeMap<usize, Vec<(Vec<usize>, Arrived)>>>,
+    rows: Mutex<ByStep>,
     read: BTreeMap<usize, BTreeSet<usize>>,
 }
 

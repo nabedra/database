@@ -906,7 +906,7 @@ impl Sizes {
                 ..
             } => {
                 let (l, r) = (self.rows(left, all), self.rows(right, all));
-                let values = self.rows(left, true).min(self.rows(right, true)).max(1.0);
+                let values = self.values(left, right, on);
                 let pairs = if on.is_empty() { l * r } else { l * r / values } * met(rest);
                 match how {
                     How::Inner => pairs,
@@ -941,6 +941,37 @@ impl Sizes {
             Node::Union { left, right } => self.rows(left, all) + self.rows(right, all),
             Node::Explode { from, .. } => self.rows(from, all) * 4.0,
         }
+    }
+
+    /// Whether a value is a column whose values never repeat, as far as the keys of the tables tell.
+    fn unique(&self, tree: &Tree, value: &Expr) -> bool {
+        let Kind::Column(column) = value.kind else {
+            return false;
+        };
+        match &tree.node {
+            Node::Scan { table, read, .. } => self.keys.get(table) == Some(&read[column]),
+            Node::Filter { from, .. } | Node::Sort { from, .. } | Node::Limit { from, .. } => {
+                self.unique(from, value)
+            }
+            Node::Project { from, exprs } => self.unique(from, &exprs[column]),
+            Node::Join {
+                left,
+                how: How::Semi | How::Anti,
+                ..
+            } => self.unique(left, value),
+            Node::Total { keys, .. } => keys.len() == 1 && column == 0,
+            _ => false,
+        }
+    }
+
+    /// About how many different values two sides share in what they are joined on.
+    ///
+    /// When neither side is unique, such as two tables with a country, one column has far fewer values
+    /// than rows. Two columns together are taken for a key of several columns.
+    fn values(&self, left: &Tree, right: &Tree, on: &[(Expr, Expr)]) -> f64 {
+        let fewest = self.rows(left, true).min(self.rows(right, true)).max(1.0);
+        let one = matches!(on, [(a, b)] if !self.unique(left, a) && !self.unique(right, b));
+        if one { fewest.sqrt() } else { fewest }
     }
 
     /// Chooses which side of each join goes in memory.
@@ -1128,6 +1159,32 @@ impl Sizes {
             .iter()
             .map(|tree| self.rows(tree, true).max(1.0))
             .collect();
+        // For each row of the first source, about how many of the second have its values.
+        let mut found: BTreeMap<(usize, usize), f64> = BTreeMap::new();
+        for (a, _, b, _) in &edges {
+            let on: Vec<_> = edges
+                .iter()
+                .filter_map(|(c, left, d, right)| match (*c, *d) {
+                    pair if pair == (*a, *b) => Some((left, right)),
+                    pair if pair == (*b, *a) => Some((right, left)),
+                    _ => None,
+                })
+                .map(|(left, right)| {
+                    (
+                        moved(left, |at| at - starts[*a]),
+                        moved(right, |at| at - starts[*b]),
+                    )
+                })
+                .collect();
+            let values = self.values(&sources[*a], &sources[*b], &on);
+            for (from, to, one) in [
+                (*a, *b, on.iter().any(|on| self.unique(&sources[*b], &on.1))),
+                (*b, *a, on.iter().any(|on| self.unique(&sources[*a], &on.0))),
+            ] {
+                let rows = if one { 1.0 } else { whole[to] / values };
+                found.insert((from, to), rows.max(1.0));
+            }
+        }
         let count = sources.len();
         let root = (0..count)
             .max_by(|a, b| rows[*a].total_cmp(&rows[*b]).then(b.cmp(a)))
@@ -1141,8 +1198,7 @@ impl Sizes {
                     if !reached.contains(&from) || reached.contains(&to) {
                         continue;
                     }
-                    let found = (whole[to] / whole[from]).max(1.0);
-                    let next = (found, whole[from], to, from);
+                    let next = (found[&(from, to)], whole[from], to, from);
                     let better = |known: &(f64, f64, usize, usize)| {
                         (next.0.total_cmp(&known.0))
                             .then(next.1.total_cmp(&known.1))

@@ -95,12 +95,9 @@ pub fn decode_rows(
     let mut decoder = serde_json::Deserializer::from_reader(BufReader::new(
         payload.open().map_err(|_| invalid())?,
     ));
-    let rows = RowsSeed {
-        table,
-        count,
-    }
-    .deserialize(&mut decoder)
-    .map_err(|_| invalid())?;
+    let rows = RowsSeed { table, count }
+        .deserialize(&mut decoder)
+        .map_err(|_| invalid())?;
     decoder.end().map_err(|_| invalid())?;
     validate_decoded(&rows, result, job, table, count, bytes)?;
     Ok(rows)
@@ -514,5 +511,4 @@ mod tests {
         assert!(!rows[1].contains_key("text"));
         assert!(guard(Cursor::new(br#"[{"id":null}]"#), &table, 1, 1024).is_err());
     }
-
 }

@@ -3,8 +3,8 @@
 mod control;
 pub mod health;
 mod queue;
-pub(crate) mod result;
 pub mod response;
+pub(crate) mod result;
 pub(crate) mod stream;
 
 use crate::{
@@ -66,7 +66,10 @@ impl<B: ObjectStore + 'static> stream::Backend for ApiState<B> {
         _context: Option<crate::storage::context::RequestContext>,
     ) -> Result<crate::node::stream::wire::Reply, crate::node::stream::wire::Error> {
         let fence = self.queue.initialize(&self.engine).await?;
-        self.queue.streams.call(&self.engine, fence.run_id, request).await
+        self.queue
+            .streams
+            .call(&self.engine, fence.run_id, request)
+            .await
     }
 }
 

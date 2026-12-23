@@ -378,14 +378,14 @@ def plain(value: Any) -> Any:
     return value
 
 
-def order_of(value: Any) -> tuple[Any, ...]:
+def order_of(value: Any, digits: int = 6) -> tuple[Any, ...]:
     if value is None:
         return (0,)
     if isinstance(value, bool):
         return (1, value)
     if isinstance(value, int | float | Decimal):
         number = float(value)
-        return (3,) if math.isnan(number) else (2, float(f"{number:.6g}"))
+        return (3,) if math.isnan(number) else (2, float(f"{number:.{digits}g}"))
     return (4, json.dumps(value, default=str, sort_keys=True))
 
 
@@ -419,7 +419,9 @@ def difference(mine: list[tuple[Any, ...]], right: list[tuple[Any, ...]], kinds:
         return f"{len(mine)} rows instead of {len(right)}"
     mine, right = [tuple(map(plain, row)) for row in mine], [tuple(map(plain, row)) for row in right]
     if not ordered:
-        key = lambda row: tuple(map(order_of, row))  # noqa: E731
+        # The last digits of a calculated float can differ, so they only decide between rows that are
+        # the same without them, such as two stored values that are very close.
+        key = lambda row: (tuple(map(order_of, row)), tuple(order_of(each, 17) for each in row))  # noqa: E731
         mine, right = sorted(mine, key=key), sorted(right, key=key)
     scales = [scale_of(each) for each in kinds]
     for at, (one, other) in enumerate(zip(mine, right)):
