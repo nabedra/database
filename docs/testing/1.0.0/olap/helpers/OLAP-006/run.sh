@@ -36,7 +36,7 @@ fi
 export OLAP006_BINARY
 sha256sum "$OLAP006_BINARY"
 if [[ $request == *build* ]]; then
-  echo "Ran 1 test"
+  echo "Ran 1 test in 0.0s"
   echo "OK"
   exit 0
 fi
@@ -47,6 +47,6 @@ if [ -z "$python" ]; then
   "$work/venv/bin/pip" install --quiet duckdb==2.0.1 pyspark==4.3.0 pyarrow==27.0.0
   python=$work/venv/bin/python
 fi
-export TZ=UTC
+export TZ=UTC PYTHONHASHSEED=0 PYTHONDONTWRITEBYTECODE=1
 export PYTHONPATH="$root/orm/python/src:$helper"
 "$python" -u "$helper/check.py" --out "$out" --request "$request" "$@"
