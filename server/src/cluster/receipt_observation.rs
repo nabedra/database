@@ -33,7 +33,7 @@ pub(super) trait QueueAccess {
 
 // The operation budget starts before submission and covers every observation.
 // Healthy pending receipts reset only the shorter mutation recovery window.
-const OPERATION_TIMEOUT: Duration = Duration::from_secs(25);
+pub(super) const OPERATION_TIMEOUT: Duration = Duration::from_secs(25);
 const MAX_MUTATION_TRANSIENT_FAILURES: usize = 3;
 const RECOVERY_WINDOW: Duration = Duration::from_secs(5);
 const MIN_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -48,7 +48,7 @@ fn transient(code: protocol::ErrorCode) -> bool {
     )
 }
 
-fn unobserved(id: Uuid, mutation: bool) -> EncodedResponse {
+pub(super) fn unobserved(id: Uuid, mutation: bool) -> EncodedResponse {
     let error = if mutation {
         unknown()
     } else {

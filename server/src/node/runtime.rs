@@ -64,7 +64,7 @@ pub(super) struct Worker {
     pub(super) receiver: Arc<Mutex<ReceiverState>>,
     pub(super) pin: [u8; 32],
     process: Arc<PayloadLease>,
-    operations: Executor,
+    pub(super) operations: Executor,
     partitions: Executor,
     controls: Executor,
     sending: Executor,
@@ -162,6 +162,31 @@ impl Worker {
             _ => Err(http::failure(ErrorCode::Unauthorized)),
         }
     }
+    /// Whether the coordinator still runs this accepted request, and on this machine.
+    async fn check_accepted(
+        &self,
+        key: &crate::request_queue::RequestKey,
+        digest: &str,
+    ) -> Result<(crate::request_queue::RequestRecord, DataGrant)> {
+        let record = self.queue.record(key.clone())?;
+        let data = self.queue_data_for_record(&record).await?;
+        let expected = self.queue.checked_execution(key.clone(), digest)?;
+        let root = self.root().await?;
+        let catalog = data
+            .storage()
+            .load_table_namespace()
+            .await
+            .map_err(|_| unavailable())?;
+        if catalog.is_frozen()
+            || (!root.template.mode.is_fixed() && catalog.owner_cluster() != Some(root.cluster_id))
+            || root.scheduler.coordinator_node != self.signer.sender().node_id()
+            || root.scheduler.scheduler_term != expected.scheduler_term
+            || catalog.fence() != expected
+        {
+            return Err(unavailable());
+        }
+        Ok((record, data))
+    }
     pub(super) async fn root(&self) -> Result<crate::cluster::state::Control> {
         http::load_root(&self.storage, &self.control_cpu).await
     }
@@ -226,6 +251,9 @@ impl Worker {
         let request_key = request
             .extensions_mut()
             .remove::<crate::request_queue::RequestKey>();
+        let here = request
+            .extensions_mut()
+            .remove::<Arc<super::reading::Here>>();
         let deadline = nabedra_rt::time::now() + Duration::from_secs(30);
         let path = request.uri().path().to_owned();
         if request.uri().query().is_some() {
@@ -331,34 +359,23 @@ impl Worker {
                     return Err(http::failure(ErrorCode::Unauthorized));
                 }
                 let request_id = response_auth.operation_id().ok_or_else(invalid)?;
-                let key = request_key.ok_or_else(invalid)?;
-                if key.request_id != request_id {
-                    return Err(invalid());
-                }
-                let record = self.queue.record(key.clone())?;
-                let data = self.queue_data_for_record(&record).await?;
-                let expected = self.queue.checked_execution(
-                    key.clone(),
-                    response_auth.request_digest().ok_or_else(invalid)?,
-                )?;
-                let root = self.root().await?;
-                let catalog = data
-                    .storage()
-                    .load_table_namespace()
-                    .await
-                    .map_err(|_| unavailable())?;
-                if catalog.is_frozen()
-                    || (!root.template.mode.is_fixed()
-                        && catalog.owner_cluster() != Some(root.cluster_id))
-                {
-                    return Err(unavailable());
-                }
-                if root.scheduler.coordinator_node != self.signer.sender().node_id()
-                    || root.scheduler.scheduler_term != expected.scheduler_term
-                    || catalog.fence() != expected
-                {
-                    return Err(unavailable());
-                }
+                let (origin, record, data) = match here {
+                    Some(here) if here.record.request_id == request_id => {
+                        let record = here.record.clone();
+                        let data = self.data_for_record(&record).await?;
+                        (super::coordinator::Origin::Here(here), record, data)
+                    }
+                    Some(_) => return Err(invalid()),
+                    None => {
+                        let key = request_key.ok_or_else(invalid)?;
+                        if key.request_id != request_id {
+                            return Err(invalid());
+                        }
+                        let digest = response_auth.request_digest().ok_or_else(invalid)?;
+                        let (record, data) = self.check_accepted(&key, digest).await?;
+                        (super::coordinator::Origin::Queue(key), record, data)
+                    }
+                };
                 let authority = work.start.clone();
                 let binding = self.start(work.start).await?;
                 let mut account = work.owners.account.ok_or_else(unavailable)?;
@@ -374,7 +391,7 @@ impl Worker {
                 // queue attempt that awaits it.
                 let result = Box::pin(super::coordinator::execute(
                     &self,
-                    key,
+                    origin,
                     data,
                     binding,
                     authority,
@@ -415,15 +432,32 @@ impl Worker {
                 let job = accepted.envelope;
                 let mut lease = accepted.lease;
                 let root = self.root().await?;
-                let record = self.queue.record_for_job(&job).inspect_err(|error| {
-                    job.count_failure("worker_queue_record", error.code);
-                })?;
-                let data = self
-                    .queue_data_for_record(&record)
-                    .await
-                    .inspect_err(|error| {
-                        job.count_failure("worker_data_grant", error.code);
-                    })?;
+                // A read that no queue knows. The pin it names says what it may read.
+                let record = if job.queue_binding.is_none() {
+                    if !root.template.mode.is_fixed()
+                        || matches!(job.task, super::job::Task::Prepare { .. })
+                    {
+                        return Err(invalid());
+                    }
+                    None
+                } else {
+                    Some(self.queue.record_for_job(&job).inspect_err(|error| {
+                        job.count_failure("worker_queue_record", error.code);
+                    })?)
+                };
+                let data = match &record {
+                    Some(record) => {
+                        self.queue_data_for_record(record)
+                            .await
+                            .inspect_err(|error| {
+                                job.count_failure("worker_data_grant", error.code);
+                            })?
+                    }
+                    None => DataGrant {
+                        storage: self.storage.clone(),
+                        _handle: None,
+                    },
+                };
                 let catalog = data
                     .storage()
                     .load_table_namespace()
@@ -437,14 +471,19 @@ impl Worker {
                 }
                 let fence = catalog.fence();
                 if root.scheduler.scheduler_term != fence.scheduler_term
-                    || root.scheduler.coordinator_node != response_auth.sender().node_id()
+                    || record.is_some()
+                        && root.scheduler.coordinator_node != response_auth.sender().node_id()
                 {
                     return Err(unavailable());
                 }
-                self.queue.validate_job(&job, fence).inspect_err(|error| {
-                    job.count_failure("worker_queue_fence", error.code);
-                })?;
-                if !matches!(job.task, super::job::Task::Prepare { .. }) {
+                if record.is_some() {
+                    self.queue.validate_job(&job, fence).inspect_err(|error| {
+                        job.count_failure("worker_queue_fence", error.code);
+                    })?;
+                }
+                if let Some(record) = &record
+                    && !matches!(job.task, super::job::Task::Prepare { .. })
+                {
                     let capture = job
                         .snapshot
                         .table_capture
@@ -452,7 +491,7 @@ impl Worker {
                         .ok_or_else(unavailable)?;
                     if !match capture.pin_id {
                         Some(pin) => {
-                            super::queue_runtime::request_has_pin(&record, job.table.id, pin)?
+                            super::queue_runtime::request_has_pin(record, job.table.id, pin)?
                         }
                         None => false,
                     } {
@@ -1041,6 +1080,9 @@ async fn worker_process(
             .route("/health/live", get(|| async { (alive, "true") }))
             .with_state(worker.clone());
         startup.set_stage("serve");
+        if let Some(seat) = &seat {
+            *seat.reader.lock().unwrap() = Some(Arc::new(super::reading::Reader::of(&worker)));
+        }
         let stop_serving = async {
             match &seat {
                 Some(seat) => seat.stopped().await,

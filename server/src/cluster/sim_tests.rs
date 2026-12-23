@@ -826,11 +826,24 @@ impl Machine {
         }
     }
 
-    /// A client's request: this machine finds the coordinator and waits for its answer.
+    /// A client's request: this machine answers a read by itself, and for a change it finds the
+    /// coordinator and waits for its answer.
     async fn route(self: Arc<Self>, body: Arc<Vec<u8>>, pace: Duration) -> Option<Answer> {
         let mutation = parse_request(&body).unwrap().operation.is_mutation();
         let end = time::now() + secs(25);
         while time::now() < end {
+            if !mutation && self.is_ready().await {
+                match self.clone().execute(body.clone(), pace).await {
+                    Ok(answer) => {
+                        self.lead.owes_clean_up();
+                        return Some(answer);
+                    }
+                    // Its clock is wrong. The client asks another machine.
+                    Err(error) if crate::storage::is_final(&error) => return None,
+                    Err(_) => time::sleep(ms(250)).await,
+                }
+                continue;
+            }
             let coordinator = match self.lead.load().await {
                 Ok(root) => root.root().scheduler.coordinator_node,
                 Err(_) => None,
@@ -856,6 +869,17 @@ impl Machine {
         }
         None
     }
+    async fn is_ready(&self) -> bool {
+        let root = self.lead.load().await;
+        root.is_ok_and(|root| self.is_ready_in(root.root()))
+    }
+    fn is_ready_in(&self, root: &Control) -> bool {
+        root.nodes.iter().any(|n| {
+            n.node_id == id(self.n)
+                && n.incarnation == *self.incarnation.lock().unwrap()
+                && n.state == NodeState::Ready
+        })
+    }
     /// Work on another machine, for as long as that one does not look dead from here.
     async fn until_dead<T, F>(
         &self,
@@ -878,20 +902,16 @@ impl Machine {
         }
     }
 
-    /// The coordinator runs a request.
+    /// The coordinator runs a change, and any machine a read.
     async fn execute(self: Arc<Self>, body: Arc<Vec<u8>>, pace: Duration) -> Result<Answer> {
         let root = self.lead.load().await?;
         let root = root.root();
-        let mine = root.nodes.iter().any(|n| {
-            n.node_id == id(self.n)
-                && n.incarnation == *self.incarnation.lock().unwrap()
-                && n.state == NodeState::Ready
-        });
+        let mutation = parse_request(&body)?.operation.is_mutation();
         let catalog = self.storage.load_table_namespace().await;
         let catalog = catalog.map_err(|_| unavailable())?;
         let fence = catalog.fence();
-        if !mine
-            || root.scheduler.coordinator_node != Some(id(self.n))
+        if !self.is_ready_in(root)
+            || mutation && root.scheduler.coordinator_node != Some(id(self.n))
             || catalog.is_frozen()
             || fence.scheduler_term != root.scheduler.scheduler_term
         {
@@ -912,7 +932,7 @@ impl Machine {
                     Ok(match rows {
                         Some(rows) => {
                             if ids::random_u64() % 4 == 0 {
-                                self.clone().turn_pages(fence, &held, pace).await;
+                                self.clone().turn_pages(root, fence, &held, pace).await;
                             }
                             Answer::Rows(rows)
                         }
@@ -946,7 +966,7 @@ impl Machine {
         }
         self.queries.fetch_sub(1, Ordering::Relaxed);
     }
-    /// As the coordinator does it for every read it has accepted.
+    /// As a machine does it for every read it answers.
     async fn keep(&self, pins: &[Kept]) {
         loop {
             time::sleep(secs(5)).await;
@@ -1035,9 +1055,16 @@ impl Machine {
         Ok(Some((*root.as_bytes(), rows)))
     }
 
-    /// The client reads the result on in pages. As `continue_result` does it: the reader that the
-    /// query began goes on after it, with pins that keep the same files until a fixed end.
-    async fn turn_pages(self: Arc<Self>, fence: CatalogFence, held: &[HeldPin], pace: Duration) {
+    /// The client reads the result on in pages. As `continue_result` does it, with pins that keep the
+    /// same files until a fixed end: on the coordinator the reader that the query began goes on, and
+    /// another machine has the coordinator read.
+    async fn turn_pages(
+        self: Arc<Self>,
+        root: &Control,
+        fence: CatalogFence,
+        held: &[HeldPin],
+        pace: Duration,
+    ) {
         let load = held
             .iter()
             .map(|held| self.storage.load_reader_pin(held.table, held.pin));
@@ -1054,7 +1081,20 @@ impl Machine {
                 Err(_) => return,
             }
         }
-        reads.follow(&kept);
+        let coordinator = root.scheduler.coordinator_node;
+        if coordinator == Some(id(self.n)) {
+            reads.follow(&kept);
+            self.give_pages(reads, kept, pace);
+        } else if let Some(to) = (0..self.cluster.count).find(|n| Some(id(*n)) == coordinator) {
+            let give = move |machine: Arc<Machine>| async move {
+                let reads = machine.storage.following(&kept);
+                machine.give_pages(reads, kept, pace);
+            };
+            // Without an answer the pins stay until they end.
+            self.cluster.call(self.n, to, secs(5), give).await;
+        }
+    }
+    fn give_pages(self: Arc<Self>, reads: Storage<Bucket>, kept: Vec<ReaderPin>, pace: Duration) {
         let held: Vec<_> = kept.iter().filter_map(ReaderPin::held).collect();
         self.reads(&held);
         let world = self.cluster.world.clone();
@@ -1747,6 +1787,8 @@ impl Client {
                     let other = tables[self.pick(tables.len())].1;
                     if other != table && self.random.next_u64() % 2 == 0 {
                         read.push(other);
+                        // The answers come in this order.
+                        read.sort_unstable();
                     }
                     if roll < 65 {
                         self.save(&read, pace).await;

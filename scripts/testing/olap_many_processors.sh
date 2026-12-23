@@ -40,10 +40,11 @@ if 'import Database, agg, col' in text:
         "create_table(name, {'id': int, 'g': str, 'v': int, 'pad': str}, key='id')": "create_table(model(name))",
         "table.insert_many([{'id': i, 'g': f'g{i % 10}', 'v': i % 1000, 'pad': f'{i:06d}' * 16}":
             "table.insert_many([table_model(id=i, g=f'g{i % 10}', v=i % 1000, pad=f'{i:06d}' * 16)",
-        "table_id=table.id": "table_id=database().table(name).id",
+        "table_id=table.id": "table_id=table.describe().id",
         "group_by('g').aggregate(total=agg.sum('v'))": "select(col('g'), total=col('v').sum())",
         "select('id', 'v').collect()": "select(col('id'), col('v')).collect()",
         "got == [{'id': key, 'v': key % 1000}]": "[vars(row) for row in got] == [{'id': key, 'v': key % 1000}]",
+        "'table_id': table.id": "'table_id': table.describe().id",
         "\ndef group_sums(": """
 def model(name):
     global table_model

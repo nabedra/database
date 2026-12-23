@@ -18,6 +18,7 @@ mod initialization;
 
 mod coordinator;
 pub(crate) mod http;
+pub(crate) mod reading;
 pub mod runtime;
 
 pub(crate) mod queue_runtime;

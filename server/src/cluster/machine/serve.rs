@@ -59,6 +59,8 @@ pub(crate) struct Seat {
     pub(crate) resources: WorkerResources,
     /// The incarnation of the worker that runs now.
     pub(crate) worker: Arc<Mutex<Option<Uuid>>>,
+    /// What answers reads on this machine, since its worker runs.
+    pub(crate) reader: Arc<Mutex<Option<Arc<node::reading::Reader>>>>,
     stop: watch::Receiver<bool>,
 }
 
@@ -428,6 +430,7 @@ impl Running {
             endpoint: self.endpoint.clone(),
             resources: self.resources,
             worker: self.host.worker.clone(),
+            reader: Arc::default(),
             stop,
         };
         let run = over.as_ref().map(|over| over.run);

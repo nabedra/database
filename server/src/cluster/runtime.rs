@@ -503,8 +503,36 @@ impl Api {
         bytes: Vec<u8>,
         context: Option<crate::storage::context::RequestContext>,
         staging: crate::scheduling::MemoryCharge,
-        disconnected: oneshot::Receiver<()>,
+        mut disconnected: oneshot::Receiver<()>,
     ) -> Result<EncodedResponse> {
+        let mut staging = Some(staging);
+        let reader = self.seat.as_ref().and_then(|seat| {
+            let reader = seat.reader.lock().unwrap();
+            reader.clone()
+        });
+        let parsed = protocol::parse_request(&bytes)?;
+        let request = parsed.request_id;
+        if let Some(reader) = reader.filter(|_| {
+            context.is_none() && crate::node::reading::is_answered_here(&parsed.operation)
+        }) {
+            drop(parsed);
+            staging = None;
+            let end = time::now() + receipt_observation::OPERATION_TIMEOUT;
+            let answer = tokio::select! {
+                biased;
+                _ = &mut disconnected => return Ok(receipt_observation::unobserved(request, false)),
+                answer = time::timeout_at(end, reader.answer(request, &bytes, end)) => answer,
+            };
+            match answer {
+                Ok(Some(answer)) => {
+                    // Its pins leave records behind.
+                    self.lead.owes_clean_up();
+                    return Ok(answer);
+                }
+                Ok(None) => {}
+                Err(_) => return Ok(receipt_observation::unobserved(request, false)),
+            }
+        }
         receipt_observation::route(self, bytes, context, staging, disconnected).await
     }
 }

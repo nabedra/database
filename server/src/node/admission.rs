@@ -163,7 +163,23 @@ pub(super) struct DurableView {
     boot: Arc<ReceiverIdentity>,
     observation: OwnershipObservation,
     local: Eligibility,
-    coordinators: Vec<Arc<Sender>>,
+    /// Machines that gave this one parts of their work, each checked when it did.
+    senders: Vec<Arc<Sender>>,
+    /// Every machine that may do so now.
+    members: Vec<Boot>,
+}
+/// One start of a machine.
+type Boot = (Option<Uuid>, Option<Uuid>, Option<Uuid>);
+fn boot_of(sender: &Sender) -> Boot {
+    (sender.node_id(), sender.incarnation(), sender.session_id())
+}
+fn members(root: &crate::cluster::state::Control) -> Vec<Boot> {
+    let work = root.nodes.iter().filter(|n| super::auth::verified_work(n));
+    work.map(|node| {
+        let session = node.session.as_ref().map(|session| session.id);
+        (Some(node.node_id), node.incarnation, session)
+    })
+    .collect()
 }
 /// No Clone or caller-visible constructor. R04c2 owns retained-start issuance.
 #[allow(dead_code)] // R04c will issue the receipt outside the receiver lock.
@@ -283,7 +299,7 @@ impl LocalAdmission {
     fn initialized(&self) -> bool {
         matches!(self.init, InitState::Initialized { .. })
     }
-    pub(super) fn observe(&mut self, view: DurableView) -> Result<(), Refusal> {
+    pub(super) fn observe(&mut self, mut view: DurableView) -> Result<(), Refusal> {
         if self.integrity_failed {
             return Err(Refusal::Ineligible);
         }
@@ -308,15 +324,40 @@ impl LocalAdmission {
         if let Eligibility::Draining(id) | Eligibility::RegisteredDraining(id) = view.local {
             self.observe_drain(&view.boot, id)?;
         }
+        // Several machines give out parts at the same time.
+        for sender in self.durable.iter().flat_map(|old| &old.senders) {
+            if view.members.contains(&boot_of(sender)) && !view.senders.contains(sender) {
+                view.senders.push(sender.clone());
+            }
+        }
+        view.senders.sort_unstable_by_key(|sender| boot_of(sender));
         if self.durable.as_ref().is_none_or(|old| {
             old.observation != view.observation
                 || old.local != view.local
-                || old.coordinators != view.coordinators
+                || old.senders != view.senders
         }) {
             self.evidence.admit()?;
             self.durable = Some(view);
+            self.forget_senders();
         }
         Ok(())
+    }
+    /// A machine that is gone closes nothing any more, so its permits close here.
+    fn forget_senders(&mut self) {
+        let Some(view) = &self.durable else {
+            return;
+        };
+        let mut gone = Vec::new();
+        for d in self.dependencies.iter_mut().flatten() {
+            let sender = &d.binding.coordinator;
+            if *sender != self.coordinator && !view.members.contains(&boot_of(sender)) {
+                d.closing = true;
+                gone.push(d.key);
+            }
+        }
+        for key in gone {
+            self.reap_dependency(key);
+        }
     }
     pub(super) fn observe_drain(
         &mut self,
@@ -348,7 +389,7 @@ impl LocalAdmission {
             return Err(Refusal::Closed);
         }
         if let Some(b) = binding
-            && !v.coordinators.contains(&b.coordinator)
+            && !v.senders.contains(&b.coordinator)
             // Verified local eligibility also proves this boot as coordinator.
             && b.coordinator != self.coordinator
         {
@@ -873,13 +914,14 @@ mod ownership_tests {
                 boot: Arc::new(self.boot()),
                 observation: OwnershipObservation::new(&root).unwrap(),
                 local,
-                coordinators: std::iter::once(&self.sender)
+                senders: std::iter::once(&self.sender)
                     .chain(&self.peers)
                     .filter(|sender| {
                         current(sender).is_some_and(|n| n.state != NodeState::Starting)
                     })
                     .cloned()
                     .collect(),
+                members: members(&root),
             }
         }
         fn core(&self, operations: usize, partitions: usize, queue: usize) -> LocalAdmission {
@@ -1439,7 +1481,7 @@ mod ownership_tests {
         let f = Fixture::new();
         let local = f.core(1, 1, 0);
         let view = checked_view(&f, "operation", &f.root, local.boot()).unwrap();
-        assert!(view.durable.coordinators.is_empty());
+        assert!(view.durable.senders.is_empty());
         assert!(view.eligible.auth().route() == super::super::auth::Route::Operations);
         let binding = Binding {
             coordinator: Arc::new((*f.sender).clone()),
@@ -1921,11 +1963,11 @@ impl DurableRequestView {
             }
             _ => Eligibility::Denied,
         };
-        let mut coordinators = Vec::with_capacity(1);
+        let mut senders = Vec::with_capacity(1);
         if eligible.auth().sender().role() == super::auth::Role::Worker {
             let sender = eligible.auth().sender();
             if super::auth::checked_worker(root, sender).is_ok_and(super::auth::verified_work) {
-                coordinators.push(Arc::new(sender.clone()));
+                senders.push(Arc::new(sender.clone()));
             }
         }
         let membership =
@@ -1937,7 +1979,8 @@ impl DurableRequestView {
                 boot,
                 observation,
                 local,
-                coordinators,
+                senders,
+                members: members(root),
             },
         })
     }
@@ -2197,7 +2240,8 @@ impl StartSubject {
             boot,
             observation,
             local,
-            coordinators: vec![binding.coordinator.clone()],
+            senders: vec![binding.coordinator.clone()],
+            members: members(root),
         };
         Ok(CheckedStart {
             subject: StartSubject {

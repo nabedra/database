@@ -998,7 +998,7 @@ pub(super) fn request_mutation_schema(
     })
 }
 
-/// The pins of the tables that a request reads, in the order it names them.
+/// The pins of the tables that a request reads, as `reader_tables` lists them.
 pub(super) async fn request_reader_pins(
     record: &RequestRecord,
     storage: &Storage<RuntimeStore>,
@@ -3776,37 +3776,15 @@ impl Worker {
         let parsed = crate::protocol::parse_request(&record.body)?;
         let read = !parsed.operation.is_mutation();
         let mut version = record.version;
-        let ids = super::auth::RequestIds {
-            operation: Some(parsed.request_id),
-            digest: Some(http::digest(&record.body)),
-            ..Default::default()
-        };
-        let context = self.signer.context(
-            &root,
-            node,
-            super::auth::Route::Operations,
-            ids,
-            record.body,
-        )?;
-        let mut request = self.signer.request(
-            node.endpoint.as_ref().ok_or_else(unavailable)?,
-            &context,
-            Body::from(context.initial_bytes().to_vec()),
-            false,
-        )?;
-        request.extensions_mut().insert(id.clone());
         let transport = self
             .operation_transport
             .clone()
             .acquire_owned()
             .await
             .map_err(|_| unavailable())?;
-        let response = self.clone().dispatch(request, transport).await?;
-        let status = response.status().as_u16();
-        let body = axum::body::to_bytes(response.into_body(), crate::protocol::MAX_BODY_BYTES)
-            .await
-            .map_err(|_| unavailable())?
-            .to_vec();
+        let (status, body) = self
+            .ask_itself(&root, node, record.body, id.clone(), transport)
+            .await?;
         // Retry a refused job with its original diagnostic. A 503 after
         // acceptance still has unknown outcome until settlement.
         if matches!(status, 429 | 503) {

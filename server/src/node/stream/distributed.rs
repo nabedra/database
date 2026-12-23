@@ -100,6 +100,10 @@ enum Command {
     StreamInstall {
         entry: Box<Entry>,
     },
+    /// The rest of a result that the machine which read it can't keep, as it isn't the coordinator.
+    StreamKeep {
+        entry: Box<Entry>,
+    },
     StreamReset {
         run: Uuid,
         /// The control-root base of the join that sends this reset.
@@ -119,6 +123,7 @@ impl Command {
         match self {
             Self::StreamRequest { .. } => "stream_request",
             Self::StreamInstall { .. } => "stream_install",
+            Self::StreamKeep { .. } => "stream_keep",
             Self::StreamReset { .. } => "stream_reset",
             Self::StreamPage { .. } => "stream_page",
             Self::StreamRelease { .. } => "stream_release",
@@ -299,7 +304,7 @@ async fn exchange<T>(
     reserve_reply: impl FnOnce(usize) -> Result<T, ProtocolError>,
 ) -> Result<(WorkerReply, T), ProtocolError> {
     let cap = match command {
-        Command::StreamInstall { .. } => MAX_RECORD_BYTES + 4096,
+        Command::StreamInstall { .. } | Command::StreamKeep { .. } => MAX_RECORD_BYTES + 4096,
         _ => CONTROL_REQUEST_BYTES,
     };
     let length = queue_transport::encoded_len(command, cap)?;
@@ -494,6 +499,40 @@ impl Driver for WorkerDriver {
         Ok(stored)
     }
 
+    async fn reading(&self) -> Result<Authority, ProtocolError> {
+        let root = self.0.root().await?;
+        if self.0.owns_queue_scheduler(&root) {
+            return self.authority().await;
+        }
+        let authority = self.0.stream_fence(&root).await?;
+        if authority.term != self.1 {
+            return Err(wire::unavailable());
+        }
+        Ok(authority)
+    }
+
+    async fn keep(&self, authority: Authority, entry: Entry) -> Result<Option<Arc<Stored>>, Error> {
+        let root = self.0.root().await?;
+        if self.0.owns_queue_scheduler(&root) {
+            return super::keep_here(self, authority, entry).await.map(Some);
+        }
+        let entry = Box::new(entry);
+        let reply = self
+            .0
+            .stream_exchange(
+                &root,
+                scheduler(&root)?,
+                &Command::StreamKeep { entry },
+                CONTROL_REPLY_BYTES,
+                false,
+            )
+            .await?;
+        match reply.reply {
+            ControlReply::Installed => Ok(None),
+            _ => Err(wire::invalid().into()),
+        }
+    }
+
     fn may_speculate(&self) -> bool {
         let (_, occupied, bytes) = self.pool().scheduler().usage()[0];
         !self.0.queue.has_pending()
@@ -502,7 +541,8 @@ impl Driver for WorkerDriver {
     }
 }
 
-/// Answers a query of a plan for the coordinator, which is the worker that keeps the streams.
+/// Answers a query of a plan. The coordinator keeps what doesn't fit into the first part, and reads it
+/// again when somebody asks for more, unless it is this machine.
 pub(in crate::node) async fn answer(
     worker: &Arc<Worker>,
     term: u64,
@@ -938,7 +978,7 @@ async fn handle(
         &mut worker.queue.seen.lock().unwrap(),
     )?;
     let cap = match expected.as_str() {
-        "stream_install" => MAX_RECORD_BYTES + 4096,
+        "stream_install" | "stream_keep" => MAX_RECORD_BYTES + 4096,
         "stream_request" => CONTROL_REQUEST_BYTES,
         "stream_reset" | "stream_page" | "stream_release" => CONTROL_REPLY_BYTES,
         _ => return Err(wire::invalid()),
@@ -951,7 +991,7 @@ async fn handle(
         _ => worker.cpu.scheduler().charge_memory(0, bytes),
     };
     let decode = match expected.as_str() {
-        "stream_request" | "stream_install" => plan_read_bytes(length),
+        "stream_request" | "stream_install" | "stream_keep" => plan_read_bytes(length),
         _ => 0,
     };
     let _ingress =
@@ -975,7 +1015,7 @@ async fn handle(
     if stale_term {
         return Err(wire::unavailable());
     }
-    if expected == "stream_request" {
+    if matches!(expected.as_str(), "stream_request" | "stream_keep") {
         worker.caught_up(&root).await;
     }
     let (context, delivery) = match &command {
@@ -1128,6 +1168,24 @@ async fn accept(
                 }
             })?;
             worker.install_stream_replica(fence, *entry)?;
+            ControlReply::Installed
+        }
+        Command::StreamKeep { entry } => {
+            // The signature says that a member sends it.
+            if sender.is_none() || !entry.continued() || entry.closed_at.is_some() {
+                return Err(wire::unauthorized().into());
+            }
+            crate::request_queue::admission::validate_context(
+                &root.template,
+                entry.context.as_ref(),
+                now_ms() / 1000,
+            )?;
+            let driver = WorkerDriver(worker.clone(), root.scheduler.scheduler_term);
+            let authority = driver.authority().await?;
+            if entry.run != authority.run || entry.version.term != authority.term {
+                return Err(wire::unavailable().into());
+            }
+            super::keep_here(&driver, authority, *entry).await?;
             ControlReply::Installed
         }
         Command::StreamReset { run, base } => {

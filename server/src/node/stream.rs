@@ -166,6 +166,18 @@ trait Driver: Clone + Send + Sync + 'static {
         previous: Option<Version>,
         dependency: Option<Dependency>,
     ) -> impl Future<Output = Result<Arc<Stored>, Error>> + Send;
+    /// Under which coordinator a query is read that came to this process.
+    fn reading(&self) -> impl Future<Output = Result<Authority, ProtocolError>> + Send {
+        self.authority()
+    }
+    /// Keeps the rest of a result. `None` when another process keeps it.
+    fn keep(
+        &self,
+        authority: Authority,
+        entry: Entry,
+    ) -> impl Future<Output = Result<Option<Arc<Stored>>, Error>> + Send {
+        async move { keep_here(self, authority, entry).await.map(Some) }
+    }
     fn may_speculate(&self) -> bool {
         let (_, occupied, bytes) = self.pool().scheduler().usage()[0];
         occupied < self.pool().resources().max_threads
@@ -1581,7 +1593,7 @@ async fn continue_result<D: Driver>(
     part: &Part,
     reader: Option<Reader>,
 ) -> Result<String, Error> {
-    let authority = driver.authority().await?;
+    let authority = driver.reading().await?;
     let scope = Scope::from_context(context.as_ref())?;
     driver.registry().reap(driver.now());
     let source = driver.source(context.clone()).await?;
@@ -1625,7 +1637,7 @@ async fn continue_result<D: Driver>(
     let next = wire::next_token(authority.run, stream.opened.stream_id, 1);
     let entry = Entry {
         key: Key {
-            scope: scope.clone(),
+            scope,
             id: nabedra_rt::ids::uuid_v4(),
         },
         run: authority.run,
@@ -1647,10 +1659,26 @@ async fn continue_result<D: Driver>(
         kind: Kind::Stream(stream),
         closed_at: None,
     };
+    if let Some(stored) = driver.keep(authority, entry).await? {
+        // The pins of the request go with it.
+        asked.store.storage().follow(stored.entry.pins());
+        *stored.activity.reader.lock().unwrap() = reader;
+        start_prefetch(driver.clone(), authority, stored);
+    }
+    Ok(next)
+}
+
+/// Keeps a new stream in this process and on the machines that would take over from it.
+async fn keep_here<D: Driver>(
+    driver: &D,
+    authority: Authority,
+    entry: Entry,
+) -> Result<Arc<Stored>, Error> {
+    let scope = entry.key.scope.clone();
     let mut attempts = 0;
-    let stored = loop {
+    loop {
         match driver.commit(authority, entry.clone(), None, None).await {
-            Ok(stored) => break stored,
+            Ok(stored) => return Ok(stored),
             Err(Error::Protocol(error)) if error.code == ErrorCode::Overloaded && attempts < 4 => {
                 attempts += 1;
                 let now = driver.now();
@@ -1659,18 +1687,14 @@ async fn continue_result<D: Driver>(
                     driver.registry().reap(driver.now());
                     continue;
                 }
+                let source = driver.source(entry.context.clone()).await?;
                 release_unused(source.storage(), entry.pins()).await;
                 return Err(error.into());
             }
             // Another worker can have it already, so its pins stay until they expire.
             Err(error) => return Err(error),
         }
-    };
-    // The pins of the request go with it.
-    asked.store.storage().follow(stored.entry.pins());
-    *stored.activity.reader.lock().unwrap() = reader;
-    start_prefetch(driver.clone(), authority, stored);
-    Ok(next)
+    }
 }
 
 struct Speculation {

@@ -92,7 +92,7 @@ if sys.argv[1] == 'read':
     print(json.dumps([row.id for row in db.table(Ledger).order_by(Ledger.id).collect()]))
     sys.exit()
 stop, first = sys.argv[2], int(sys.argv[3])
-ledger = db.table('ledger').id
+ledger = db.table(Ledger).describe().id
 said = threading.Lock()
 def outcome(values, request_id):
     """Asks for the outcome of a write by its identity, as a client does after an UnknownOutcomeError."""
@@ -180,6 +180,28 @@ while not os.path.exists('/tmp/stop-watch'):
 print(packets, sorted(found))
 '''
 
+# The clock of the server of one machine is set apart from the others by the milliseconds in a file.
+CLOCK = r'''
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <stdlib.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+int clock_gettime(clockid_t which, struct timespec *now) {
+    int done = syscall(SYS_clock_gettime, which, now), file;
+    char text[32] = {0};
+    if (done || which != CLOCK_REALTIME || (file = open("/tmp/clock-off", O_RDONLY)) < 0) return done;
+    if (read(file, text, sizeof text - 1) > 0) {
+        long long all = now->tv_sec * 1000000000LL + now->tv_nsec + atoll(text) * 1000000LL;
+        now->tv_sec = all / 1000000000LL;
+        now->tv_nsec = all % 1000000000LL;
+    }
+    close(file);
+    return 0;
+}
+'''
+
 # Runs next to a machine and counts what it asks the bucket: every request begins a packet.
 COUNT = r'''
 import json, os, re, socket, sys, time
@@ -227,6 +249,9 @@ def address_of(container, network):
 class Machine:
     made = itertools.count(10)
     subnet = None
+    # What goes before the command that starts a server.
+    serve = ''
+    clock = None
 
     def __init__(self, name, binary, *, access=True, tells=()):
         self.name = PREFIX + name
@@ -237,6 +262,7 @@ class Machine:
             '--memory', '3g', '--cpus', '2',
             '-v', f'{binary}:/usr/local/bin/nabedra-db:ro',
             '-v', f'{ROOT}/orm/python/src/nabedra:/opt/nabedra/nabedra:ro',
+            *(('-v', f'{Machine.clock}:/opt/clock.so:ro') if Machine.clock else ()),
             '-w', '/root', '-e', 'PYTHONPATH=/opt/nabedra', '-e', 'PYTHONDONTWRITEBYTECODE=1',
             '-e', f'AWS_ENDPOINT_URL=http://{PREFIX}store:9000', '-e', 'AWS_REGION=us-east-1',
             '-e', f'AWS_ACCESS_KEY_ID={STORE_KEY}', '-e', f'AWS_SECRET_ACCESS_KEY={secret}',
@@ -314,7 +340,7 @@ class Journey:
                                 capture_output=True, timeout=90)
         seconds = time.time() - began
         if joined.returncode == 0:
-            machine.background(lines[1], 'serve.log')
+            machine.background(Machine.serve + lines[1], 'serve.log')
         return joined, seconds
 
     def works(self, machine, began, within=30):
@@ -348,7 +374,7 @@ class Journey:
             '--tmpfs', '/data:size=2g', '-e', 'RUSTFS_ADDRESS=0.0.0.0:9000',
             '-e', 'RUSTFS_CONSOLE_ENABLE=false', '-e', 'RUSTFS_REGION=us-east-1', '-e', f'RUSTFS_ACCESS_KEY={STORE_KEY}',
             '-e', f'RUSTFS_SECRET_KEY={STORE_SECRET}', RUSTFS)
-        store = address_of(PREFIX + 'store', BUCKET_NETWORK)
+        self.store = store = address_of(PREFIX + 'store', BUCKET_NETWORK)
         for _ in range(100):
             made = run('curl', '-sf', '-X', 'PUT', '--aws-sigv4', 'aws:amz:us-east-1:s3', '--user',
                        f'{STORE_KEY}:{STORE_SECRET}', f'http://{store}:9000/{BUCKET}', check=False)
@@ -360,7 +386,7 @@ class Journey:
         self.first = self.machine('m1')
         self.first.shell(f'nabedra database init --storage s3://{BUCKET}/journey')
         began = time.time()
-        self.first.background('nabedra database serve', 'serve.log')
+        self.first.background(Machine.serve + 'nabedra database serve', 'serve.log')
         while self.first.shell('python3 -c "import urllib.request as r; r.urlopen(\'http://127.0.0.1:8000/health/ready\')"',
                                check=False).returncode:
             assert time.time() - began < 60, 'the first machine never got ready: ' + self.first.log()
@@ -497,13 +523,13 @@ class Journey:
         run('docker', 'restart', '-t', '30', machine.name)
         time.sleep(1)
         began = time.time()
-        machine.background('nabedra database serve', 'serve.log')
+        machine.background(Machine.serve + 'nabedra database serve', 'serve.log')
         took = self.works(machine, began)
         self.record('a machine that restarts is back', took is not None and took <= 30, works_after_seconds=took)
         run('docker', 'kill', machine.name)
         run('docker', 'start', machine.name)
         began = time.time()
-        machine.background('nabedra database serve', 'serve.log')
+        machine.background(Machine.serve + 'nabedra database serve', 'serve.log')
         took = self.works(machine, began)
         self.record('a machine that was killed is back', took is not None and took <= 30, works_after_seconds=took)
         # The next step starts when a query that began after the crash has its answer.
@@ -559,7 +585,7 @@ class Journey:
             def back():
                 for machine in (one, two):
                     run('docker', 'start', machine.name)
-                    machine.background('nabedra database serve', 'serve.log')
+                    machine.background(Machine.serve + 'nabedra database serve', 'serve.log')
             if stays_away:
                 answered_after(time.time(), 60)
             back()
@@ -609,7 +635,7 @@ class Journey:
             stays_away = number * 2 >= self.options.one_crashes
             time.sleep(45 if stays_away else 1)
             run('docker', 'start', dies.name)
-            dies.background('nabedra database serve', 'serve.log')
+            dies.background(Machine.serve + 'nabedra database serve', 'serve.log')
             time.sleep(15 if stays_away else 45)
             witness.shell(f'touch {stop}')
             ended = time.time()
@@ -650,6 +676,75 @@ class Journey:
         self.first.python(WATCH, log='watch.log')
         self.first.python(QUERIES, 'query', log='queries.log')
         time.sleep(20)
+
+    def coordinator(self):
+        """The machine that runs the changes now, by what the bucket says."""
+        root = json.loads(run('curl', '-sf', '--aws-sigv4', 'aws:amz:us-east-1:s3', '--user', f'{STORE_KEY}:{STORE_SECRET}',
+                              f'http://{self.store}:9000/{BUCKET}/journey/cluster/control.json').stdout)
+        named = root['scheduler'].get('coordinator_node')
+        address = next((n['endpoint'] for n in root['nodes'] if n['node_id'] == named), '')
+        return next((m for m in self.machines if f'//{m.address}:' in address), None)
+
+    def clock(self):
+        """One machine's clock is 5 s off, the coordinator's first. It says so and does without, and the others go on."""
+        self.first.shell('touch /tmp/stop-queries')
+        self.first.python(WORK, 'make')
+        for number, off in enumerate((5_000, -5_000)):
+            wrong = self.coordinator() if number == 0 else next(m for m in self.machines if m is not self.coordinator())
+            witness = next(m for m in self.machines if m is not wrong)
+            what = f'{"the coordinator" if number == 0 else "another machine"} is {off / 1000:+.0f} s off'
+            log, stop = f'clock-{number}.log', f'/tmp/stop-clock-{number}'
+            witness.python(WORK, 'work', stop, str((900 + number) * 1_000_000), log=log)
+            time.sleep(5)
+            wrong.shell(f'echo {off} > /tmp/clock-off')
+            began, shown = time.time(), None
+
+            def aheads():
+                listed = json.loads(witness.shell('nabedra database machines --json').stdout)['machines']
+                return {m['address'].rpartition(':')[0]: m['clock_ahead_ms'] for m in listed}
+            asked = f'/tmp/stop-asked-{number}'
+            wrong.python(QUERIES, 'query', asked, log=f'asked-{number}.log')
+            while shown is None and time.time() - began < 60:
+                time.sleep(1)
+                told = {address for address, ahead in aheads().items() if ahead is not None}
+                shown = round(time.time() - began, 1) if told else None
+            time.sleep(15)
+            said = aheads()
+            self.record(f'{what}, and only it is named', shown is not None
+                        and [a for a, ahead in said.items() if ahead is not None] == [wrong.address]
+                        and abs(said[wrong.address] - off) < 1_500, after_seconds=shown, clock_ahead_ms=said)
+            text = witness.shell('nabedra database machines').stdout
+            self.record(f'{what}: the list and its log say what to do', 'timedatectl set-ntp true' in text
+                        and 'timedatectl set-ntp true' in wrong.log(), said=text[-300:])
+            mine = [json.loads(row) for row in wrong.log(f'asked-{number}.log').splitlines() if row.startswith('{')]
+            late = [row for row in mine if row['at'] > began + 5]
+            self.record(f'{what} and refuses queries with the reason', bool(late)
+                        and all('clock' in (row['error'] or '') for row in late), queries=len(late),
+                        errors=sorted({(row['error'] or 'answered')[:300] for row in late})[:3])
+            runs = self.coordinator()
+            self.record(f'{what} and does not run the changes', runs is not None and runs is not wrong,
+                        coordinator=runs and runs.name)
+            wrong.shell('rm /tmp/clock-off')
+            right = time.time()
+            answered = False
+            while not answered and time.time() - right < 60:
+                time.sleep(0.5)
+                rows = [json.loads(row) for row in wrong.log(f'asked-{number}.log').splitlines() if row.startswith('{')]
+                answered = any(row['at'] > right and not row['error'] for row in rows)
+            self.record(f'{what} until it is right, and then answers', answered, after_seconds=round(time.time() - right, 1))
+            wrong.shell(f'touch {asked}')
+            time.sleep(5)
+            witness.shell(f'touch {stop}')
+            ended = time.time()
+            while 'exit ' not in witness.log(log) and time.time() < ended + 60:
+                time.sleep(0.5)
+            rows = [json.loads(row) for row in witness.log(log).splitlines() if row.startswith('{')]
+            errors = [row['error'] for row in rows if row['error']]
+            self.record(f'{what} and the others go on', len(rows) > 50 and not errors, asked=len(rows), errors=errors[:5],
+                        slowest_ms=max(row['ms'] for row in rows))
+        self.first.shell('rm -f /tmp/stop-queries')
+        self.first.python(QUERIES, 'query', log='queries.log')
+        time.sleep(5)
 
     def leave(self):
         # The coordinator has the most to hand over.
@@ -726,8 +821,12 @@ class Journey:
                     in_logs=len(in_logs))
 
     def run(self):
-        self.start()
         steps = self.options.steps.split(',')
+        if 'clock' in steps:
+            Machine.clock = Path(tempfile.mkdtemp()) / 'clock.so'
+            run('cc', '-shared', '-fPIC', '-O1', '-xc', '-o', str(Machine.clock), '-', input=CLOCK)
+            Machine.serve = 'LD_PRELOAD=/opt/clock.so '
+        self.start()
         steps.insert(steps.index('many') if 'many' in steps else len(steps), 'impostor')
         for step in steps:
             if step == 'many':

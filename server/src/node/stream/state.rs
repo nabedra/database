@@ -154,7 +154,7 @@ impl Entry {
     }
 
     /// The rest of a collected result, which nobody closes.
-    fn continued(&self) -> bool {
+    pub(super) fn continued(&self) -> bool {
         matches!(&self.kind, Kind::Stream(stream) if stream.continued)
     }
 

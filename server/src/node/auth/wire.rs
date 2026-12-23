@@ -360,7 +360,7 @@ impl Receiver {
         }
     }
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct RequestIds {
     pub(crate) operation: Option<Uuid>,
     pub(crate) admission: Option<Uuid>,

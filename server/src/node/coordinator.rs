@@ -24,6 +24,7 @@ use crate::{
 };
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 use std::time::Duration;
 mod resources;
 mod settlement;
@@ -39,20 +40,29 @@ fn terminal(d: Decision) -> EncodedResponse {
         body: d.response_body.into_bytes(),
     }
 }
+/// Where an operation comes from that this machine runs.
+pub(super) enum Origin {
+    /// Accepted by the queue. Only the coordinator runs it.
+    Queue(crate::request_queue::RequestKey),
+    /// A read that came to this machine.
+    Here(Arc<super::reading::Here>),
+}
 struct Peers<'a> {
-    worker: &'a std::sync::Arc<Worker>,
-    key: crate::request_queue::RequestKey,
+    worker: &'a Arc<Worker>,
+    origin: Origin,
     data: super::runtime::DataGrant,
     binding: Binding,
     authority: StartSubject,
     digest: String,
     opened: tokio::sync::Mutex<BTreeMap<Uuid, crate::cluster::member::Node>>,
     fence: crate::storage::CatalogFence,
-    queue_binding: job::QueueBinding,
+    queue_binding: Option<job::QueueBinding>,
     sequence: u64,
     cap: usize,
     mutation: bool,
 }
+/// How long a read of this machine waits for another one to take a part of it.
+const OPEN_LIMIT: Duration = Duration::from_secs(2);
 impl Peers<'_> {
     async fn frontier(&self) -> Result<usize> {
         let root = self.worker.root().await?;
@@ -61,11 +71,11 @@ impl Peers<'_> {
     }
     async fn current(&self) -> Result<()> {
         let root = self.worker.root().await?;
-        if self.worker.queue.current_binding(self.key.clone())? != self.queue_binding {
-            return Err(unavailable());
-        }
-        if root.scheduler.scheduler_term != self.fence.scheduler_term
-            || root.scheduler.coordinator_node != self.worker.signer.sender().node_id()
+        // A read of this machine goes on under another coordinator. Its pins hold what it reads.
+        if let Origin::Queue(key) = &self.origin
+            && (Some(self.worker.queue.current_binding(key.clone())?) != self.queue_binding
+                || root.scheduler.scheduler_term != self.fence.scheduler_term
+                || root.scheduler.coordinator_node != self.worker.signer.sender().node_id())
         {
             return Err(unavailable());
         }
@@ -94,57 +104,73 @@ impl Peers<'_> {
         permit: Uuid,
         route: Route,
     ) -> Result<bool> {
-        let root = self.worker.root().await?;
-        let member = root
-            .nodes
-            .iter()
-            .find(|n| {
-                n.node_id == target.node_id
-                    && n.incarnation == target.incarnation
-                    && n.session == target.session
-            })
-            .ok_or_else(unavailable)?
-            .clone();
-        let signer = self.worker.signer.clone();
         let ids = RequestIds {
             operation: Some(self.binding.operation_id()),
             admission: Some(self.binding.admission_id()),
             digest: Some(self.digest.clone()),
             ..Default::default()
         };
-        let endpoint = member.endpoint.clone().ok_or_else(unavailable)?;
-        let context = cpu(&self.worker.control_cpu, move |_| {
-            signer.context(
-                &root,
-                &member,
-                route,
-                ids,
-                serde_json::to_vec(&serde_json::json!({"version":1,"permit_id":permit}))
-                    .map_err(|_| invalid())?,
-            )
-        })
-        .await?;
-        let reply = http::small_exchange(
-            &self.worker.client,
-            &self.worker.signer,
-            context,
-            &endpoint,
-            &self.worker.storage,
-            &self.worker.control_cpu,
-        )
-        .await?;
-        match route {
-            Route::DependencyOpen => reply
-                .dependency()
-                .filter(|d| d.permit_id() == permit)
-                .map(|_| true)
-                .ok_or_else(unavailable),
-            Route::DependencyClose => reply
-                .close()
-                .filter(|d| d.permit_id() == permit)
-                .map(|d| d.closed())
-                .ok_or_else(unavailable),
-            _ => Err(invalid()),
+        control(self.worker, ids, target, permit, route).await
+    }
+    /// Has a part of a read of this machine closed where it ran. The read doesn't wait for that: its
+    /// pins keep the files, and nothing depends on whether the part has ended. `held` is what this
+    /// machine counts as used there until it is over.
+    fn close_later(
+        &self,
+        target: crate::cluster::member::Node,
+        permit: Uuid,
+        held: impl Send + 'static,
+    ) {
+        let worker = Arc::downgrade(self.worker);
+        let ids = RequestIds {
+            operation: Some(self.binding.operation_id()),
+            admission: Some(self.binding.admission_id()),
+            digest: Some(self.digest.clone()),
+            ..Default::default()
+        };
+        nabedra_rt::task::spawn(async move {
+            let _held = held;
+            let mut pause = Duration::from_millis(50);
+            while let Some(worker) = worker.upgrade() {
+                let close = control(
+                    &worker,
+                    ids.clone(),
+                    &target,
+                    permit,
+                    Route::DependencyClose,
+                );
+                if matches!(close.await, Ok(true)) {
+                    return;
+                }
+                let over = |root: crate::cluster::state::Control| {
+                    root.nodes
+                        .iter()
+                        .find(|node| node.node_id == target.node_id)
+                        .is_none_or(|node| {
+                            use crate::cluster::member::NodeState;
+                            node.incarnation != target.incarnation
+                                || matches!(node.state, NodeState::Lost | NodeState::Stopped)
+                        })
+                };
+                if worker.root().await.is_ok_and(over) {
+                    return;
+                }
+                drop(worker);
+                nabedra_rt::time::sleep(pause).await;
+                pause = (pause * 2).min(Duration::from_secs(5));
+            }
+        });
+    }
+    /// Returns when the others no longer hear from a machine.
+    async fn falls_silent(&self, target: Uuid) {
+        let Some(seat) = &self.worker.seat else {
+            return std::future::pending().await;
+        };
+        let mut news = seat.directory.news();
+        while seat.directory.answers(target) {
+            if news.changed().await.is_err() {
+                return std::future::pending().await;
+            }
         }
     }
     async fn settlement_evidence(
@@ -224,14 +250,19 @@ impl Peers<'_> {
         // Dedicated child dependencies include self-targeted work. Closing the
         // operation's primary permit would wait for this coordinator itself.
         *may_exist = true;
-        self.opened.lock().await.insert(permit, member.clone());
-        if !self
-            .control(&member, permit, Route::DependencyOpen)
-            .await
-            .inspect_err(|error| {
-                job.count_failure("coordinator_dependency_open", error.code);
-            })?
-        {
+        let open = self.control(&member, permit, Route::DependencyOpen);
+        let opened = if let Origin::Here(_) = self.origin {
+            // It is read here when the other machine takes nothing.
+            nabedra_rt::time::timeout(OPEN_LIMIT, open)
+                .await
+                .unwrap_or_else(|_| Err(unavailable()))
+        } else {
+            self.opened.lock().await.insert(permit, member.clone());
+            open.await
+        };
+        if !opened.inspect_err(|error| {
+            job.count_failure("coordinator_dependency_open", error.code);
+        })? {
             job.count_failure("coordinator_dependency_open", ErrorCode::StorageUnavailable);
             return Err(unavailable());
         }
@@ -339,6 +370,61 @@ impl Peers<'_> {
         Ok(*result)
     }
 }
+/// Opens or closes a permit for a part on another machine.
+async fn control(
+    worker: &Worker,
+    ids: RequestIds,
+    target: &crate::cluster::member::Node,
+    permit: Uuid,
+    route: Route,
+) -> Result<bool> {
+    let root = worker.root().await?;
+    let member = root
+        .nodes
+        .iter()
+        .find(|n| {
+            n.node_id == target.node_id
+                && n.incarnation == target.incarnation
+                && n.session == target.session
+        })
+        .ok_or_else(unavailable)?
+        .clone();
+    let signer = worker.signer.clone();
+    let endpoint = member.endpoint.clone().ok_or_else(unavailable)?;
+    let context = cpu(&worker.control_cpu, move |_| {
+        signer.context(
+            &root,
+            &member,
+            route,
+            ids,
+            serde_json::to_vec(&serde_json::json!({"version":1,"permit_id":permit}))
+                .map_err(|_| invalid())?,
+        )
+    })
+    .await?;
+    let reply = http::small_exchange(
+        &worker.client,
+        &worker.signer,
+        context,
+        &endpoint,
+        &worker.storage,
+        &worker.control_cpu,
+    )
+    .await?;
+    match route {
+        Route::DependencyOpen => reply
+            .dependency()
+            .filter(|d| d.permit_id() == permit)
+            .map(|_| true)
+            .ok_or_else(unavailable),
+        Route::DependencyClose => reply
+            .close()
+            .filter(|d| d.permit_id() == permit)
+            .map(|d| d.closed())
+            .ok_or_else(unavailable),
+        _ => Err(invalid()),
+    }
+}
 /// A worker answers 429 only for a job it did not execute (its memory was
 /// short): a definite, retryable overload. Any other failure stays unknown.
 fn job_status_error(status: u16) -> ProtocolError {
@@ -412,7 +498,7 @@ impl Peers<'_> {
         let request_id = job.operation_id;
         let job_id = job.job_id;
         let count = matches!(&job.task, Task::Scan { .. });
-        let result = async {
+        let part = async {
             child.ready().await.map_err(|_| unavailable())?;
             self.job(
                 member.clone(),
@@ -423,12 +509,25 @@ impl Peers<'_> {
                 &mut verified_settled,
             )
             .await
-        }
-        .await;
+        };
+        let here = matches!(self.origin, Origin::Here(_));
+        let result = if here {
+            tokio::select! {
+                result = part => result,
+                () = self.falls_silent(member.node_id) => Err(unavailable()),
+            }
+        } else {
+            part.await
+        };
         if count && let Err(error) = &result {
             super::count_failure(request_id, Some(job_id), "coordinator_dispatch", error.code);
         }
-        let child = if may_exist {
+        let child = if here {
+            if may_exist {
+                self.close_later(member, permit, (!verified_settled).then_some(grant));
+            }
+            child
+        } else if may_exist {
             if verified_settled {
                 // A checked result through EOF proves the remote task settled.
                 // Dependency cleanup still remains owned through its close reply.
@@ -439,10 +538,9 @@ impl Peers<'_> {
                 // The queue actor remains the single owner while uncertain
                 // children settle; stop dependent dispatch without inventing a
                 // terminal result or changing this attempt's captured identity.
-                let _ = self
-                    .worker
-                    .mark_reconciling(self.key.clone(), self.queue_binding)
-                    .await;
+                if let (Origin::Queue(key), Some(binding)) = (&self.origin, self.queue_binding) {
+                    let _ = self.worker.mark_reconciling(key.clone(), binding).await;
+                }
                 self.settle_dependency(&member, permit, grant, child, false)
                     .await
             }
@@ -502,6 +600,16 @@ fn table_error(err: StorageError) -> ProtocolError {
 }
 
 impl Peers<'_> {
+    async fn pins(
+        &self,
+        record: &crate::request_queue::RequestRecord,
+        storage: &DataStorage,
+    ) -> Result<Vec<ReaderPin>> {
+        match &self.origin {
+            Origin::Here(here) => Ok(here.pins.clone()),
+            Origin::Queue(_) => super::queue_runtime::request_reader_pins(record, storage).await,
+        }
+    }
     async fn namespace(&self, storage: &DataStorage) -> Result<LoadedTableNamespace> {
         let ns = storage
             .load_table_namespace()
@@ -519,8 +627,8 @@ impl Peers<'_> {
 }
 
 pub(super) async fn execute(
-    worker: &std::sync::Arc<Worker>,
-    key: crate::request_queue::RequestKey,
+    worker: &Arc<Worker>,
+    origin: Origin,
     data: super::runtime::DataGrant,
     binding: Binding,
     authority: StartSubject,
@@ -529,22 +637,31 @@ pub(super) async fn execute(
     bytes: Box<[u8]>,
     lease: &mut PayloadLease,
 ) -> Result<EncodedResponse> {
-    let queue_binding = worker.queue.current_binding(key.clone())?;
+    let (queue_binding, sequence) = match &origin {
+        Origin::Queue(key) => (
+            Some(worker.queue.current_binding(key.clone())?),
+            worker
+                .queue
+                .request_sequence(key.clone())
+                .ok_or_else(unavailable)?,
+        ),
+        Origin::Here(here) => (None, here.record.sequence),
+    };
     let mutation = request.operation.is_mutation();
     let peers = Peers {
         worker,
-        key: key.clone(),
+        origin,
         data,
         binding,
         authority,
         digest: http::digest(&bytes),
         opened: tokio::sync::Mutex::new(BTreeMap::new()),
         fence: crate::storage::CatalogFence {
-            run_id: queue_binding.run_id,
-            scheduler_term: queue_binding.scheduler_term,
+            run_id: record.run_id,
+            scheduler_term: record.scheduler_term,
         },
         queue_binding,
-        sequence: worker.queue.request_sequence(key).ok_or_else(unavailable)?,
+        sequence,
         cap: worker
             .ready
             .prepared
@@ -557,11 +674,15 @@ pub(super) async fn execute(
     };
     let count = matches!(&request.operation, Operation::Count(_));
     let mut result = execute_inner(&peers, record, request, &bytes, lease).await;
-    if matches!(&result, Err(error) if error.code == ErrorCode::StorageUnavailable)
-        && let Ok(Some(super::queue_runtime::QueueCapture::Reader { tables })) =
-            super::queue_runtime::queue_capture(record)
-    {
-        let held = tables.iter().map(super::queue_runtime::ReadCapture::held);
+    if matches!(&result, Err(error) if error.code == ErrorCode::StorageUnavailable) {
+        let held: Vec<_> = match (&peers.origin, super::queue_runtime::queue_capture(record)) {
+            (Origin::Here(here), _) => here.pins.iter().filter_map(ReaderPin::held).collect(),
+            (_, Ok(Some(super::queue_runtime::QueueCapture::Reader { tables }))) => tables
+                .iter()
+                .map(super::queue_runtime::ReadCapture::held)
+                .collect(),
+            _ => Vec::new(),
+        };
         if peers.data.storage().any_ended(held).await {
             result = Err(crate::storage::pin_ended());
         }
@@ -618,7 +739,7 @@ async fn execute_inner(
         }
         Operation::DescribeFiles(p) => ExecuteResult::files(p).await?,
         Operation::Export(p) => {
-            let pins = super::queue_runtime::request_reader_pins(record, &storage).await?;
+            let pins = peers.pins(record, &storage).await?;
             let source = peers.worker.owners.fork_source(lease);
             let scans = Scans {
                 peers,
@@ -635,7 +756,7 @@ async fn execute_inner(
             ExecuteResult::Exported(Box::pin(exported).await?)
         }
         op @ (Operation::Collect(_) | Operation::Count(_) | Operation::Explain(_)) => {
-            let pins = super::queue_runtime::request_reader_pins(record, &storage).await?;
+            let pins = peers.pins(record, &storage).await?;
             let scans = Scans {
                 peers,
                 pins: &pins,
@@ -657,12 +778,13 @@ async fn execute_inner(
             .await;
         }
         Operation::Get(payload) => {
-            let pin = super::queue_runtime::request_reader_pins(record, &storage)
+            let pin = peers
+                .pins(record, &storage)
                 .await?
                 .pop()
                 .ok_or_else(unavailable)?;
             // The queue owns this replicated pin across attempts and extends it.
-            let pinned = std::sync::Arc::new(storage.following(std::slice::from_ref(&pin)));
+            let pinned = Arc::new(storage.following(std::slice::from_ref(&pin)));
             return get(peers, &pinned, &pin, id, payload, lease).await;
         }
         _ => return Err(invalid()),
@@ -1083,7 +1205,7 @@ fn envelope(
         _ => None,
     };
     JobEnvelope {
-        queue_binding: Some(peers.queue_binding),
+        queue_binding: peers.queue_binding,
         version: job::CAPTURED_JOB_VERSION,
         cluster_id: peers.worker.ready.prepared.input.value.cluster_id,
         operation_id: peers.binding.operation_id(),
@@ -1123,7 +1245,7 @@ fn owner_error(err: OwnerError) -> ProtocolError {
 /// Reads the file that has the key on one worker.
 async fn get(
     peers: &Peers<'_>,
-    storage: &std::sync::Arc<DataStorage>,
+    storage: &Arc<DataStorage>,
     pin: &ReaderPin,
     id: Uuid,
     payload: protocol::KeyPayload,
@@ -1252,10 +1374,14 @@ impl Scans<'_> {
                         away.put(leaf, &files, arrived);
                     }
                     // The attempt can't go on, or nobody knows whether it does.
-                    Err(error) if error.code == ErrorCode::StorageUnavailable => {
+                    Err(error)
+                        if error.code == ErrorCode::StorageUnavailable
+                            && matches!(peers.origin, Origin::Queue(_)) =>
+                    {
                         failure.get_or_insert(error);
                     }
-                    // They are read here, where there is more room and the error names the column.
+                    // They are read here, where there is more room and the error names the column. A
+                    // read of this machine goes on without the others when it has to.
                     Err(_) => full = true,
                 }
             }
