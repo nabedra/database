@@ -1264,10 +1264,12 @@ impl Client {
         );
         let request = uuid::Builder::from_random_bytes(*request.as_bytes()).into_uuid();
         let body = json!({"request_id": request, "operation": operation, "payload": payload});
+        let body = body.to_string().into_bytes();
+        parse_request(&body).expect("a request that the server knows");
         let began = time::now();
-        let answer = self.ask(body.to_string().into_bytes(), pace).await;
+        let answer = self.ask(body, pace).await;
         let mut truth = self.cluster.truth.lock().unwrap();
-        if operation == "table.collect" {
+        if operation == "query.collect" {
             truth.reads += 1;
         } else {
             truth.writes.push(time::elapsed(began));
@@ -1337,7 +1339,7 @@ impl Client {
             truth.acknowledged.get(&table).cloned().unwrap_or_default()
         };
         let payload = json!({"table_id": table, "query": {"select": null, "filter": null, "group_by": null, "aggregates": null, "order_by": null, "limit": null}});
-        let answer = self.send("table.collect", payload, pace).await;
+        let answer = self.send("query.collect", payload, pace).await;
         let mut truth = self.cluster.truth.lock().unwrap();
         let wrong = match answer {
             Answer::Rows { root, rows } => {
