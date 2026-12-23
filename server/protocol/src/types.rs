@@ -43,7 +43,7 @@ pub struct Typed {
 }
 
 /// The types a primary key can have.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum KeyType {
     #[serde(rename = "text")]
     Utf8,
@@ -171,15 +171,6 @@ impl Serialize for Typed {
 impl<'de> Deserialize<'de> for Typed {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         Self::parse(&String::deserialize(d)?).map_err(serde::de::Error::custom)
-    }
-}
-impl<'de> Deserialize<'de> for KeyType {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        match String::deserialize(d)?.as_str() {
-            "utf8" => Ok(Self::Utf8),
-            "int64" => Ok(Self::Int64),
-            other => Err(serde::de::Error::unknown_variant(other, &["utf8", "int64"])),
-        }
     }
 }
 

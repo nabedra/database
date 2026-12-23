@@ -77,6 +77,8 @@ normal = ["nabedra-rt", "nabedra-check"]
 [planned.nabedra-kv]
 normal = ["nabedra-rt"]
 
+[planned.nabedra-columnar]
+
 [planned.nabedra-swim]
 normal = ["nabedra-rt"]
 

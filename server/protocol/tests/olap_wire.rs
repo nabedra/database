@@ -92,15 +92,12 @@ fn column_mutations_round_trip_and_check_the_resolved_schema() {
         assert!(parsed.operation.is_mutation());
         parsed.operation.validate_for_table(&table).unwrap();
         assert_eq!(serde_json::to_value(parsed).unwrap(), wire);
-        // OLTP never drops a column, and one that it adds can be empty.
-        assert_eq!(
-            parse_oltp_request(&bytes(&wire)).unwrap_err().code,
-            if name == "table.add_column" {
-                ErrorCode::ValidationError
-            } else {
-                ErrorCode::UnsupportedOperation
-            }
-        );
+        // OLTP never drops a column.
+        let oltp = parse_oltp_request(&bytes(&wire)).map_err(|error| error.code);
+        match name {
+            "table.add_column" => assert!(oltp.is_ok()),
+            _ => assert_eq!(oltp.unwrap_err(), ErrorCode::UnsupportedOperation),
+        }
     }
 
     for (name, payload) in [
