@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The OLAP-015 check for one kind of query. The kind is in the request id of the run, as in
 #   t15-sort-<sha7>-<time>, t15-group-..., t15-join-..., t15-window-...
-# With "pilot" in it, a tenth of the data and 100 MiB for each task.
+# With "pilot" in it, a tenth of the data and 100 MiB for each task. With "-memory-" or "-disk-" in
+# it, only the queries with enough temporary disk, or only those with 1 GB of it.
 # The sort run also builds the negative control, a server whose sort estimates text by its average
 # length, from a temporary copy; the checkout is not touched.
 # Needs cargo, Docker, Python 3.11 or later and about 70 GB of free disk. Arguments go to check.py.
@@ -17,6 +18,9 @@ for one in sort group join window; do
   case "-$request-" in *"-$one-"*) kind=$one ;; esac
 done
 [ -n "$kind" ] || { echo "the request id names no kind of query: $request"; exit 1; }
+# A full run does not fit in one job of six hours, so it is two: t15-sort-memory-... and t15-sort-disk-...
+part=all
+case "-$request-" in *-memory-*) part=memory ;; *-disk-*) part=disk ;; esac
 size=()
 budget=16200
 case "$request" in *pilot*) size=(--pilot --rows 4000000 --huge 500); budget=4800 ;; esac
@@ -54,7 +58,7 @@ build() { # directory name
 }
 build "$root" nabedra-db
 control=()
-if [ "$kind" = sort ]; then
+if [ "$kind" = sort ] && [ "$part" != disk ]; then
   mkdir -p "$work/tree"
   git -C "$root" archive HEAD | tar -x -C "$work/tree"
   python3 - "$work/tree/server/columnar/src/operators/sort.rs" <<'PY'
@@ -104,5 +108,5 @@ docker version --format 'docker {{.Server.Version}}'
 docker pull -q ubuntu:24.04
 df -h "$work"
 
-PYTHONDONTWRITEBYTECODE=1 "$work/venv/bin/python" -u "$helper/check.py" --kind "$kind" \
+PYTHONDONTWRITEBYTECODE=1 "$work/venv/bin/python" -u "$helper/check.py" --kind "$kind" --part "$part" \
   --binary "$work/bin/nabedra-db" "${control[@]}" --work "$work" --out "$out" --budget "$budget" "${size[@]}" "$@"

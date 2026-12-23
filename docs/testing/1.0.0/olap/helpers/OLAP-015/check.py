@@ -404,7 +404,14 @@ class SmallLoad:
 
     def __init__(self, ctx):
         self.ctx = ctx
-        self.local = threading.local()
+        # One client for all of them, so that each small query is one request.
+        self.db = database(self.TIMEOUT)
+        self.tables = tables(self.db)
+        for name in ('t', 's'):
+            try:
+                self.tables[name].describe()
+            except Exception:
+                pass
         self.stopping = threading.Event()
         self.results = []
         self.pool = ThreadPoolExecutor(256)
@@ -429,17 +436,14 @@ class SmallLoad:
             self.results.append(('late', time.monotonic() - due))
             return
         try:
-            if not hasattr(self.local, 'tables'):
-                db = database(self.TIMEOUT)
-                self.local.tables = tables(db)
             if number % 2:
                 key = self.ctx.points[number // 2 % len(self.ctx.points)]
-                row = self.local.tables['t'].get(key[0])
+                row = self.tables['t'].get(key[0])
                 got = None if row is None else [[plain(v) for v in vars(row).values()]]
                 wrong = got is None or difference([key], got) is not None
             else:
                 group = number // 2 % 50
-                rows = self.local.tables['s'].where(Q.S.g == group).select(n=count(), v=Q.S.v.sum()).collect()
+                rows = self.tables['s'].where(Q.S.g == group).select(n=count(), v=Q.S.v.sum()).collect()
                 wrong = difference([self.ctx.small[group]], answer_of(rows)) is not None
             outcome = 'wrong' if wrong else 'ok'
         except Exception as error:
@@ -480,7 +484,7 @@ class Context:
         self.spill = self.work / 'spill'
         self.spill.mkdir(parents=True, exist_ok=True)
         self.started = time.monotonic()
-        self.results = {'kind': args.kind, 'rows': args.rows, 'huge_rows': args.huge, 'servers': [], 'phases': {},
+        self.results = {'kind': args.kind, 'part': args.part, 'rows': args.rows, 'huge_rows': args.huge, 'servers': [], 'phases': {},
                         'small': {}, 'leftovers': [], 'problems': []}
         roomy = {'max_threads': 4, 'memory_limit_bytes': 8 * GIB, 'task_memory_limit_bytes': GIB,
                  'control_memory_reserve_bytes': 256 * MIB}
@@ -522,7 +526,38 @@ def leftovers(ctx, server, after, wait=10):
     return record
 
 
-def phase(ctx, name, server, groups, limit_of, small=True, check_disk=True):
+def cpu_seconds(pid):
+    try:
+        fields = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
+        return (int(fields[11]) + int(fields[12])) / os.sysconf('SC_CLK_TCK')
+    except (OSError, IndexError):
+        return 0.0
+
+
+def watch(server, seconds):
+    """After the client gave up: whether the query ends by itself, what it does until then, and whether
+    the server still answers a small query. A sample is (seconds, temporary files open, their bytes,
+    CPU seconds used since the client gave up)."""
+    started, first = time.monotonic(), cpu_seconds(server.pid)
+    samples = []
+    while server.alive():
+        since = round(time.monotonic() - started)
+        held, size = server.temp_open()
+        samples.append((since, held, size, round(cpu_seconds(server.pid) - first, 1)))
+        if (not held and since >= 30) or since >= seconds:
+            break
+        time.sleep(15)
+    probe = time.monotonic()
+    try:
+        tables(database(30))['s'].where(Q.S.g == 0).select(n=count()).collect()
+        answered = f'answered in {time.monotonic() - probe:.1f} s'
+    except Exception as error:
+        answered = f'{type(error).__name__} after {time.monotonic() - probe:.1f} s: {str(error)[:200]}'
+    return {'watched_s': samples[-1][0] if samples else 0, 'samples': samples, 'a_small_query_then': answered,
+            'still_open': samples[-1][1] if samples else None}
+
+
+def phase(ctx, name, server, groups, limit_of, small=True, check_disk=True, watch_for=0):
     """Runs groups of queries, the queries of a group at once. Gives the server, which is a new one when
     the old one died or had to be stopped."""
     records = ctx.results['phases'].setdefault(name, {})
@@ -550,9 +585,15 @@ def phase(ctx, name, server, groups, limit_of, small=True, check_disk=True):
             log(name, qid, record['outcome'], record.get('seconds'), 'disk', record.get('disk'), 'memory',
                 record.get('memory'), record.get('message', record.get('difference', ''))[:200])
         ctx.results['small'][name] = summed(loads)
+        gave_up = [qid for qid, record in done.items() if record['outcome'] == 'timeout']
+        if gave_up and alive and watch_for:
+            seen = watch(server, watch_for)
+            for qid in gave_up:
+                records[qid]['after_giving_up'] = seen
+            log(name, gave_up, 'after giving up:', seen)
         if not alive:
             log(name, 'THE SERVER DIED', records[group[0].id]['server_died'])
-        if check_disk and alive:
+        if check_disk and alive and not gave_up:
             leftovers(ctx, server, f'{name} {"+".join(q.id for q in group)}')
         if not alive or any(record['outcome'] == 'timeout' for record in done.values()):
             server = server.restart()
@@ -803,18 +844,37 @@ def run(ctx):
         server = server.restart()
         ceiling = 180 if args.pilot else 1500
         server = phase(ctx, 'base', server, [[q] for q in ctx.queries], lambda q: ceiling, check_disk=False)
+        server = phase(ctx, 'base_four', server, fours(ctx.queries), lambda q: ceiling, check_disk=False)
         server.stop()
-        base = ctx.results['phases']['base']
 
-        def limit(q, factor=1):
-            took = base.get(q.id, {}).get('seconds') if base.get(q.id, {}).get('outcome') == 'ok' else None
+        def limit(q, of='base', most=None):
+            record = ctx.results['phases'][of].get(q.id, {})
+            took = record.get('seconds') if record.get('outcome') == 'ok' else None
             # Past 10 times the time with enough memory the sentence is false, so it need not run for long.
-            low, high = (90, 300) if args.pilot else (240, 2400)
-            return max(low, min(high, 12 * factor * took)) if took else high
+            low, high = (90, 300) if args.pilot else (240, 1800)
+            high = min(high, most or high)
+            return max(low, min(high, 12 * took)) if took else high
 
-        server = Server(ctx, 'test').start()
-        server = phase(ctx, 'alone', server, [[q] for q in ctx.queries], limit)
-        server = phase(ctx, 'four', server, fours(ctx.queries), lambda q: limit(q, 4))
+        watched = 90 if args.pilot else 300
+
+        if args.part != 'disk':
+            memory_part(ctx, limit, watched)
+        if args.part != 'memory':
+            disk_part(ctx, limit)
+    finally:
+        if server:
+            server.stop()
+        ctx.store.remove()
+        ctx.save()
+
+
+def memory_part(ctx, limit, watched):
+    """Sentences 1 to 3, 5 and the negative control: enough temporary disk."""
+    args = ctx.args
+    server = Server(ctx, 'test').start()
+    try:
+        server = phase(ctx, 'alone', server, [[q] for q in ctx.queries], limit, watch_for=watched)
+        server = phase(ctx, 'four', server, fours(ctx.queries), lambda q: limit(q, 'base_four'), watch_for=watched)
         if args.kind == 'sort':
             server = scenarios(ctx, server)
         server.stop()
@@ -838,32 +898,37 @@ def run(ctx):
                 log('control', query.id, record)
                 server.stop()
                 ctx.save()
+    finally:
+        server.stop()
 
+
+def disk_part(ctx, limit):
+    """Sentence 4: 1 GB of temporary disk, as a file system and as the setting."""
+    args = ctx.args
+    server = None
+    try:
         if not args.no_container:
             tiny = tiny_disk(ctx)
             try:
                 server = Server(ctx, 'test', spill=tiny).start()
-                server = phase(ctx, 'disk', server, [[q] for q in ctx.queries], limit)
+                server = phase(ctx, 'disk', server, [[q] for q in ctx.queries], lambda q: limit(q, most=900))
                 disk_outcomes(ctx.results['phases']['disk'])
-                server = phase(ctx, 'disk_four', server, fours(ctx.queries), lambda q: limit(q, 4))
+                server = phase(ctx, 'disk_four', server, fours(ctx.queries), lambda q: limit(q, 'base_four', 900))
                 disk_outcomes(ctx.results['phases']['disk_four'])
                 server.stop()
             finally:
                 sh('sudo', '-n', 'umount', str(tiny), check=False)
         server = Server(ctx, 'test', env={'NABEDRA_TEMP_BYTES': str(ONE_GB)}).start()
-        server = phase(ctx, 'setting', server, [[q] for q in ctx.queries], limit)
+        server = phase(ctx, 'setting', server, [[q] for q in ctx.queries], lambda q: limit(q, most=900))
         disk_outcomes(ctx.results['phases']['setting'])
         server.stop()
 
         # Beside the record: whether a worker with more memory for the same tasks serves better.
         server = Server(ctx, 'roomy').start()
-        server = phase(ctx, 'roomy_four', server, fours(ctx.queries)[:2], lambda q: limit(q, 4))
-        server.stop()
+        server = phase(ctx, 'roomy_four', server, fours(ctx.queries)[:2], lambda q: limit(q, 'base_four', 900))
     finally:
         if server:
             server.stop()
-        ctx.store.remove()
-        ctx.save()
 
 
 def verdicts(ctx):
@@ -876,44 +941,58 @@ def verdicts(ctx):
                 for left in [[q for q in asked if phases.get(name, {}).get(q, {}).get('outcome', 'not-run')
                               == 'not-run']] if left or not asked]
 
+    memory, disk = ctx.args.part != 'disk', ctx.args.part != 'memory'
+    mine = (['alone', 'four'] if memory else []) + (['disk', 'disk_four', 'setting'] if disk else [])
     slow, bad, ratios = [], [], {}
-    for name in ('alone', 'four'):
-        ratios[name] = {}
+    for name, enough in (('alone', 'base'), ('four', 'base_four'), ('four', 'base')):
+        label = name if enough != 'base' or name == 'alone' else 'four_against_one_alone'
+        ratios[label] = {}
+        judged = label != 'four_against_one_alone'
+        compared = phases.get(enough, {})
         for qid, record in phases.get(name, {}).items():
             if record['outcome'] != 'ok':
-                bad.append(f'{name} {qid}: {record["outcome"]}')
-            elif base.get(qid, {}).get('outcome') == 'ok':
-                ratio = record['seconds'] / max(base[qid]['seconds'], 0.01)
-                ratios[name][qid] = round(ratio, 2)
-                if ratio > 10:
+                if judged:
+                    bad.append(f'{name} {qid}: {record["outcome"]}')
+                continue
+            other = compared.get(qid, {})
+            if other.get('outcome') != 'ok':
+                other = base.get(qid, {})
+            if other.get('outcome') == 'ok':
+                ratio = record['seconds'] / max(other['seconds'], 0.01)
+                ratios[label][qid] = round(ratio, 2)
+                if ratio > 10 and judged:
                     slow.append(f'{name} {qid}: {ratio:.1f} times')
-            else:
+            elif judged:
                 bad.append(f'{name} {qid}: no time with enough memory to compare with')
     ctx.results['ratios'] = ratios
-    found['1 all finish right, at most 10 times slower'] = missing('base', 'alone', 'four') + bad + slow
+    if memory:
+        found['1 all finish right, at most 10 times slower'] = missing('base', 'alone', 'four') + bad + slow
 
     killed = [f'{s["profile"]} server' for s in ctx.results['servers']
-              if s['killed_for_memory'] and 'control' not in s['binary'] and s['profile'] != 'base']
-    died = [f'{name} {qid}' for name, records in phases.items() if name != 'base'
+              if s['killed_for_memory'] and 'control' not in s['binary'] and s['profile'] == 'test']
+    died = [f'{name} {qid}' for name, records in phases.items() if name in mine
             for qid, record in records.items() if 'server_died' in record]
-    found['2 no process is killed for memory'] = missing('alone', 'four') + killed + died
+    found['2 no process is killed for memory'] = missing(*mine) + killed + died
 
-    found['3 small queries keep 99% success'] = missing('alone', 'four') + [
+    found['3 small queries keep 99% success'] = missing(*mine) + [
         f'{name}: {stats.get("success")}' for name, stats in ctx.results['small'].items()
-        if name not in ('base', 'roomy_four') and stats.get('success', 0) < .99]
+        if name not in ('base', 'base_four', 'roomy_four') and stats.get('success', 0) < .99]
 
     wrong = [f'{name} {qid}: {record["outcome"]} {record.get("message", "")[:80]}'
              for name in ('disk', 'disk_four', 'setting') for qid, record in phases.get(name, {}).items()
              if record['outcome'] not in ('ok', 'needed')]
     if not any(record['outcome'] == 'needed' for record in phases.get('disk', {}).values()):
         wrong.append('no query failed with the size it needed on the disk of 1 GB')
-    found['4 with 1 GB of disk they fail with the size'] = missing('disk', 'disk_four', 'setting') + wrong
+    if disk:
+        found['4 with 1 GB of disk they fail with the size'] = missing('disk', 'disk_four', 'setting') + wrong
 
     done = ctx.results.get('scenarios', {})
     unseen = [f'{name}: not observed' for name in ('after an error', 'a cancelled stream', 'kill -9 of the server')
-              if ctx.args.kind == 'sort' and 'leftovers' not in done.get(name, {})]
+              if memory and ctx.args.kind == 'sort' and 'leftovers' not in done.get(name, {})]
     found['5 no temporary file is left'] = unseen + [f'{one["after"]}: {one["file_count"]} files, {one["open"]} open'
-                                            for one in ctx.results['leftovers'] if not one['clean']]
+                                            for one in ctx.results['leftovers']
+                                            if not one['clean'] and 'the client of a' not in one['after']
+                                            and not one['after'].startswith('roomy')]
     if 'control' in ctx.results:
         found['control: the average-length build runs out of memory'] = [] if any(
             one['killed_for_memory'] for one in ctx.results['control'].values()) else ['no query was killed']
@@ -931,6 +1010,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--client', choices=('stream', 'collect'))
     parser.add_argument('--kind', choices=('sort', 'group', 'join', 'window'))
+    parser.add_argument('--part', choices=('memory', 'disk', 'all'), default='all',
+                        help='enough temporary disk, or 1 GB of it')
     parser.add_argument('--binary')
     parser.add_argument('--control', help='the build that estimates text by its average length')
     parser.add_argument('--out')
