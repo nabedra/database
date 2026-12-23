@@ -18,7 +18,8 @@ for one in sort group join window; do
 done
 [ -n "$kind" ] || { echo "the request id names no kind of query: $request"; exit 1; }
 size=()
-case "$request" in *pilot*) size=(--pilot --rows 4000000 --huge 500) ;; esac
+budget=16200
+case "$request" in *pilot*) size=(--pilot --rows 4000000 --huge 500); budget=4800 ;; esac
 
 # The runner is used once. What it brings for other languages makes room for the data.
 if [ -n "${GITHUB_ACTIONS:-}" ]; then
@@ -42,6 +43,11 @@ nproc; free -g
 python3 -m venv "$work/venv"
 "$work/venv/bin/pip" install -q duckdb==2.0.1 pyarrow==27.0.0 boto3 pytz "$root/orm/python"
 
+# A runner can come with the toolchain half installed, which rustup cannot add to.
+if [ -n "${GITHUB_ACTIONS:-}" ]; then
+  toolchain() { rustup toolchain install 1.94.1 --profile minimal -c clippy -c rustfmt; }
+  toolchain || { rustup toolchain uninstall 1.94.1 && toolchain; }
+fi
 build() { # directory name
   cargo build --locked --release --manifest-path "$1/server/Cargo.toml" --bin nabedra-db
   cp "$target/release/nabedra-db" "$work/bin/$2"
@@ -99,4 +105,4 @@ docker pull -q ubuntu:24.04
 df -h "$work"
 
 PYTHONDONTWRITEBYTECODE=1 "$work/venv/bin/python" -u "$helper/check.py" --kind "$kind" \
-  --binary "$work/bin/nabedra-db" "${control[@]}" --work "$work" --out "$out" --budget 16200 "${size[@]}" "$@"
+  --binary "$work/bin/nabedra-db" "${control[@]}" --work "$work" --out "$out" --budget "$budget" "${size[@]}" "$@"

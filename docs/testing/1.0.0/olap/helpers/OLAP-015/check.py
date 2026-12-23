@@ -423,6 +423,11 @@ class SmallLoad:
             number += 1
 
     def one(self, number, due):
+        # One that waited its whole time for a free sender has failed, and sending it would only
+        # keep the check busy after the load stopped.
+        if time.monotonic() - due > self.TIMEOUT:
+            self.results.append(('late', time.monotonic() - due))
+            return
         try:
             if not hasattr(self.local, 'tables'):
                 db = database(self.TIMEOUT)
@@ -804,7 +809,7 @@ def run(ctx):
         def limit(q, factor=1):
             took = base.get(q.id, {}).get('seconds') if base.get(q.id, {}).get('outcome') == 'ok' else None
             # Past 10 times the time with enough memory the sentence is false, so it need not run for long.
-            low, high = (120, 900) if args.pilot else (240, 2400)
+            low, high = (90, 300) if args.pilot else (240, 2400)
             return max(low, min(high, 12 * factor * took)) if took else high
 
         server = Server(ctx, 'test').start()
