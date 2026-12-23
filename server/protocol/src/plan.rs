@@ -496,6 +496,12 @@ impl Json {
     }
 
     fn count(&self, what: &str) -> Result<u64> {
+        // More than there can be is as good as the most.
+        if let Self::Number(number) = self
+            && number.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return Ok(number.parse::<i64>().unwrap_or(i64::MAX) as u64);
+        }
         let number = self.whole(what)?;
         u64::try_from(number)
             .map_err(|_| PlanError::new(format!("{what} can't be negative, and it is {number}")))
