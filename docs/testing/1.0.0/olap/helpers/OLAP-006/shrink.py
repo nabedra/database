@@ -54,6 +54,10 @@ class Shrinker:
     def attempt(self, query, steps, verdict):
         if time.monotonic() > self.until:
             return None
+        # A select() that has lost its last total would no longer group in the ORM, as it still does in SQL.
+        if any(isinstance(s, queries.Project) and s.mode == "group" and not any(queries.is_total(e) for _, e in s.items)
+               for s in steps):
+            return None
         try:
             made = query.with_steps(steps)
         except (queries.Refused, KeyError, ValueError):

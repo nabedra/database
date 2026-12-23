@@ -175,11 +175,13 @@ def rank(fn, g, rows):
     """A function that only exists over other rows."""
     rng = g.rng
     if fn in ("row_number", "rank", "dense_rank"):
-        return Total(fn, I64, (), lambda x: f"{fn}()", lambda x, o: f"{fn}(){o}", lambda x, o: f"{fn}(){o}", bound=rows)
+        # PySpark numbers rows with 32 bits, and an int of the ORM has 64.
+        return Total(fn, I64, (), lambda x: f"{fn}()", lambda x, o: f"{fn}(){o}",
+                     lambda x, o: f"CAST({fn}(){o} AS BIGINT)", bound=rows)
     if fn == "buckets":
         n = rng.choice([1, 2, 3, 4, 10, 1000])
         return Total(fn, I64, (), lambda x: f"buckets({n})", lambda x, o: f"ntile({n}){o}",
-                     lambda x, o: f"ntile({n}){o}", bound=n)
+                     lambda x, o: f"CAST(ntile({n}){o} AS BIGINT)", bound=n)
     a = g.arg(SCALAR, p=0.15)
     if a is None:
         return None
