@@ -951,7 +951,9 @@ mod tests {
             let body =
                 json!({"request_id": request_id, "operation": operation, "payload": payload})
                     .to_string();
-            assert!(protocol::parse_request(body.as_bytes()).is_ok(), "{body}");
+            // OLAP takes the same request, except that its queries are plans.
+            let olap = protocol::parse_request(body.as_bytes());
+            assert_eq!(olap.is_ok(), !operation.starts_with("query."), "{body}");
             let (status, result) = send(app.clone(), body).await;
             assert_eq!(status, 400, "{operation}: {result}");
             assert_eq!(result["request_id"], json!(request_id));

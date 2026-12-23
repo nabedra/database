@@ -255,24 +255,16 @@ fn null_predicates_follow_sql_truth_tables() {
             Some(true),
         ),
     ] {
-        let wire = request_wire(
-            "query.collect",
-            json!({"table_id": TABLE_ID, "query": query_wire(filter)}),
-        );
-        let request = parse_request(&bytes(&wire)).unwrap();
-        assert_eq!(serde_json::to_value(&request).unwrap(), wire);
-        request.operation.validate_for_table(&descriptor()).unwrap();
-        let Operation::Collect(payload) = request.operation else {
-            panic!("expected collect");
-        };
-        let predicate = payload.query.filter.as_ref().unwrap();
+        let query: Query = serde_json::from_value(query_wire(filter)).unwrap();
+        let predicate = query.filter.as_ref().unwrap();
+        predicate.validate(&descriptor().schema).unwrap();
         for row in [&absent, &explicit] {
             assert_eq!(
                 evaluate_predicate(predicate, row),
                 expected,
                 "{predicate:?}"
             );
-            assert_eq!(matches_filter(&payload.query, row), expected == Some(true));
+            assert_eq!(matches_filter(&query, row), expected == Some(true));
         }
     }
     let is_null = serde_json::from_value(json!({"op":"is_null","column":"quantity"})).unwrap();

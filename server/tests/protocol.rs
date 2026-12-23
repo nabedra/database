@@ -6,9 +6,15 @@ use serde_json::{Value, json};
 
 const ID: &str = "67e55044-10b1-426f-9247-bb680e5fe0c8";
 fn request(op: &str, payload: Value) -> Result<Request, ProtocolError> {
-    parse_request(
-        &serde_json::to_vec(&json!({"request_id":ID,"operation":op,"payload":payload})).unwrap(),
-    )
+    let body = json!({"request_id":ID,"operation":op,"payload":payload});
+    parse(op, &serde_json::to_vec(&body).unwrap())
+}
+/// Queries of version 1 are the ones of OLTP.
+fn parse(op: &str, body: &[u8]) -> Result<Request, ProtocolError> {
+    match op.starts_with("query.") {
+        true => parse_oltp_request(body),
+        false => parse_request(body),
+    }
 }
 fn table() -> TableDescriptor {
     serde_json::from_value(json!({"id":ID,"name":"users","schema":{"id":"utf8","age":"int64","score":"float64","active":"bool"},"key":"id","format":"parquet"})).unwrap()
@@ -16,7 +22,6 @@ fn table() -> TableDescriptor {
 fn query(filter: Value, limit: Value) -> Value {
     json!({"select":null,"filter":filter,"group_by":null,"aggregates":null,"order_by":null,"limit":limit})
 }
-#[cfg(feature = "oltp")] // it asks with queries of version 1
 #[test]
 fn operation_roundtrips_and_error_envelopes() {
     let row = json!({"id":"a","age":24,"score":1.5,"active":true});
@@ -61,10 +66,7 @@ fn operation_roundtrips_and_error_envelopes() {
             serde_json::to_value(&req).unwrap(),
             json!({"request_id":ID,"operation":op,"payload":payload})
         );
-        assert_eq!(
-            serde_json::from_slice::<Request>(&serde_json::to_vec(&req).unwrap()).unwrap(),
-            req
-        );
+        assert_eq!(parse(op, &serde_json::to_vec(&req).unwrap()).unwrap(), req);
     }
     let error = ProtocolError::new(
         ErrorCode::OutcomeUnknown,
@@ -241,7 +243,6 @@ fn schema_rows_and_exact_scalars() {
     assert!(validate_scalar(&Scalar::Float64(f64::NAN), &ColumnType::Float64).is_ok());
     assert!(validate_scalar(&Scalar::Int64(1), &ColumnType::Float64).is_err());
 }
-#[cfg(feature = "oltp")] // it asks with queries of version 1
 #[test]
 fn query_depth_and_limits_are_enforced() {
     let t = table();
@@ -305,7 +306,6 @@ fn query_depth_and_limits_are_enforced() {
     );
 }
 
-#[cfg(feature = "oltp")] // it asks with queries of version 1
 #[test]
 fn query_limit_accepts_unbounded_integer_wire_syntax() {
     let long_integer = "9".repeat(4096);
@@ -340,19 +340,14 @@ fn query_limit_accepts_unbounded_integer_wire_syntax() {
         r#"{"$serde_json::private::RawValue":"18446744073709551616"}"#,
     ];
     for op in ["query.collect", "query.count", "query.explain"] {
-        let parse_limit = |literal: &str, oltp: bool| {
+        let parse_limit = |literal: &str| {
             let raw = format!(
                 r#"{{"request_id":"{ID}","operation":"{op}","payload":{{"table_id":"{ID}","query":{{"select":null,"filter":null,"group_by":null,"aggregates":null,"order_by":null,"limit":{literal}}}}}}}"#
             );
-            if oltp {
-                nabedra_database_server::protocol::parse_oltp_request(raw.as_bytes())
-            } else {
-                parse_request(raw.as_bytes())
-            }
+            parse(op, raw.as_bytes())
         };
         for literal in accepted {
-            let parsed =
-                parse_limit(literal, false).unwrap_or_else(|e| panic!("{op} {literal}: {e}"));
+            let parsed = parse_limit(literal).unwrap_or_else(|e| panic!("{op} {literal}: {e}"));
             let (Operation::Collect(p) | Operation::Count(p) | Operation::Explain(p)) =
                 &parsed.operation
             else {
@@ -368,11 +363,10 @@ fn query_limit_accepts_unbounded_integer_wire_syntax() {
                 literal.parse::<u64>().ok(),
                 "{op} {literal}"
             );
-            assert_eq!(parse_limit(literal, true).unwrap(), parsed);
         }
         for literal in rejected {
             assert_eq!(
-                parse_limit(literal, false).unwrap_err().code,
+                parse_limit(literal).unwrap_err().code,
                 ErrorCode::ValidationError,
                 "{op} {literal}"
             );
@@ -380,7 +374,6 @@ fn query_limit_accepts_unbounded_integer_wire_syntax() {
     }
 }
 
-#[cfg(feature = "oltp")] // it asks with queries of version 1
 #[test]
 fn scalar_syntax_survives_rows_and_nested_predicates() {
     // Lists and records are read by the type of their column, and nothing compares with them.
@@ -414,23 +407,25 @@ fn scalar_syntax_survives_rows_and_nested_predicates() {
             r#"{{"table_id":"{ID}","query":{{"select":null,"filter":{filter},"group_by":null,"aggregates":null,"order_by":null,"limit":null}}}}"#
         );
         for (op, payload) in [("table.insert", row), ("query.collect", q)] {
-            let expected = expected
-                .clone()
-                .filter(|value| op == "table.insert" || !matches!(value, Scalar::Nested(_)));
+            let expected = expected.clone().filter(|value| {
+                op == "table.insert" || !matches!(value, Scalar::Nested(_) | Scalar::Null)
+            });
             let raw = format!(r#"{{"request_id":"{ID}","operation":"{op}","payload":{payload}}}"#);
-            let parsed = parse_request(raw.as_bytes());
+            let parsed = parse(op, raw.as_bytes());
             // Adjacent enum tags may appear after their payload on the wire.
             let operation_json = format!(r#"{{"payload":{payload},"operation":"{op}"}}"#);
-            assert_eq!(
-                serde_json::from_str::<Operation>(&operation_json).is_ok(),
-                expected.is_some(),
-                "operation {literal}"
-            );
-            assert_eq!(
-                serde_json::from_str::<Request>(&raw).is_ok(),
-                expected.is_some(),
-                "request {literal}"
-            );
+            if op == "table.insert" {
+                assert_eq!(
+                    serde_json::from_str::<Operation>(&operation_json).is_ok(),
+                    expected.is_some(),
+                    "operation {literal}"
+                );
+                assert_eq!(
+                    serde_json::from_str::<Request>(&raw).is_ok(),
+                    expected.is_some(),
+                    "request {literal}"
+                );
+            }
             if let Some(expected) = &expected {
                 let parsed = parsed.unwrap_or_else(|e| panic!("{op} {literal}: {e}"));
                 let mut t = table();
@@ -491,7 +486,6 @@ fn scalar_syntax_survives_rows_and_nested_predicates() {
 }
 
 /// O01/O21: request limits and scalar counts do not inherit OLAP table caps.
-#[cfg(feature = "oltp")] // it asks with queries of version 1
 #[test]
 fn count_requests_and_results_have_no_legacy_table_ceiling() {
     for n in [100_001_u64, 1 << 40, u64::MAX] {
@@ -515,9 +509,8 @@ fn count_requests_and_results_have_no_legacy_table_ceiling() {
     }
 }
 
-#[cfg(feature = "oltp")] // it asks with queries of version 1
 #[test]
-fn nullable_descriptor_rows_and_predicates_use_the_olap_wire_contract() {
+fn nullable_descriptor_and_rows_use_the_olap_wire_contract() {
     let descriptor = json!({
         "id": ID, "name": "users", "schema": {"id":"utf8","age":"int64"},
         "key":"id", "format":"parquet", "nullable_columns":["age"],
@@ -536,21 +529,14 @@ fn nullable_descriptor_rows_and_predicates_use_the_olap_wire_contract() {
     invalid = table.clone();
     invalid.nullable_columns.insert("id".into());
     assert!(invalid.validate().is_err());
-    for op in ["is_null", "is_not_null"] {
-        let payload =
-            json!({"table_id":ID,"query":query(json!({"op":op,"column":"age"}),Value::Null)});
-        let req = request("query.collect", payload.clone()).unwrap();
-        req.operation.validate_for_table(&table).unwrap();
-        assert_eq!(serde_json::to_value(req).unwrap()["payload"], payload);
+    for filter in [
+        json!({"op":"is_null","column":"age"}),
+        json!({"op":"eq","column":"age","value":null}),
+    ] {
+        let payload = json!({"table_id":ID,"query":query(filter, Value::Null)});
+        assert_eq!(
+            request("query.collect", payload).unwrap_err().code,
+            ErrorCode::ValidationError
+        );
     }
-    let payload = json!({"table_id":ID,"query":query(json!({"op":"eq","column":"age","value":null}), Value::Null)});
-    let req = request("query.collect", payload.clone()).unwrap();
-    req.operation.validate_for_table(&table).unwrap();
-    assert_eq!(serde_json::to_value(&req).unwrap()["payload"], payload);
-    assert_eq!(
-        parse_oltp_request(&serde_json::to_vec(&req).unwrap())
-            .unwrap_err()
-            .code,
-        ErrorCode::ValidationError
-    );
 }
