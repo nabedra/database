@@ -619,8 +619,10 @@ impl Sorted {
     ) -> Result<(Self, Vec<Change>), ProtocolError> {
         let (request, bytes) = (pool.request_id(), pool.resources().task_memory_limit_bytes);
         let (store, handle) = (store.clone(), tokio::runtime::Handle::current());
+        // The rows have memory of their own, so the files are written in that of this job.
+        let budget = Budget::of_job(pool, bytes, pool.resources().max_threads);
         pool.submit_request(request, 1, bytes, move |_, runtime| {
-            let changes = self.write(&store, runtime, handle, &shards, equal, to)?;
+            let changes = self.write(&store, runtime, handle, &budget, &shards, equal, to)?;
             Ok((self, changes))
         })
         .await?
@@ -628,11 +630,13 @@ impl Sorted {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write<B: ObjectStore + 'static, S: Store<B>>(
         &self,
         store: &S,
         runtime: &WorkerRuntime,
         handle: tokio::runtime::Handle,
+        budget: &Arc<Budget>,
         shards: &[IndexedShard],
         equal: Equal,
         to: To,
@@ -641,7 +645,6 @@ impl Sorted {
         let told = |error| super::told(error, &self.running.temp);
         let largest = shards.iter().map(|shard| shard.file.byte_size).max();
         let taken = largest.unwrap_or(0) as usize;
-        let budget = &self.running.budget;
         let mut sender = Sender::new(store, handle, table.id, to, budget, taken)?;
         let mut new = Ahead {
             table,
