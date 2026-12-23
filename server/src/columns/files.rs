@@ -37,7 +37,11 @@ use parquet::{
     },
     schema::types::Type,
 };
-use std::{ops::Range, sync::Arc};
+use std::{
+    ops::Range,
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::Arc,
+};
 
 /// What the end of a file says about it.
 pub struct Foreign {
@@ -56,6 +60,10 @@ pub enum Footer {
 impl Foreign {
     /// Reads the last bytes of a file with `length` bytes.
     pub fn from_end(end: &Bytes, length: u64) -> Result<Footer, ProtocolError> {
+        guarded(|| Self::parse(end, length))
+    }
+
+    fn parse(end: &Bytes, length: u64) -> Result<Footer, ProtocolError> {
         let mut reader = ParquetMetaDataReader::new();
         match reader.try_parse_sized(end, length) {
             Ok(()) => {}
@@ -157,6 +165,10 @@ impl Foreign {
     /// The smallest and the largest value of a column in a row group, when the file says them and they
     /// mean the same everywhere.
     pub fn bounds(&self, group: usize, column: usize) -> Option<(ArrayRef, ArrayRef)> {
+        guarded(|| Ok(self.read_bounds(group, column))).ok()?
+    }
+
+    fn read_bounds(&self, group: usize, column: usize) -> Option<(ArrayRef, ArrayRef)> {
         let Column { name, ty, .. } = self.columns[column].as_ref().ok()?;
         // Nobody says whether there is a NaN, and old files compare text by signed bytes.
         if matches!(
@@ -211,9 +223,10 @@ impl Foreign {
             group,
             source: source.clone(),
         };
-        let reader =
+        let reader = guarded(|| {
             ParquetRecordBatchReader::try_new_with_row_groups(&levels, &rows, batch_rows, None)
-                .map_err(unreadable)?;
+                .map_err(unreadable)
+        })?;
         // The crate gives them in the order of the file.
         let mut order: Vec<usize> = columns.to_vec();
         order.sort_unstable();
@@ -225,7 +238,7 @@ impl Foreign {
             columns: found,
             order,
             schema: Arc::new(Schema::new(schema)),
-            reader,
+            reader: Some(reader),
             left: self.rows(group),
         })
     }
@@ -291,14 +304,19 @@ pub struct GroupRows {
     /// Where each column is in what the crate gives.
     order: Vec<usize>,
     schema: Arc<Schema>,
-    reader: ParquetRecordBatchReader,
+    /// Gone after an error.
+    reader: Option<ParquetRecordBatchReader>,
     /// Rows that have to come yet.
     left: usize,
 }
 
 impl GroupRows {
     fn give(&mut self) -> Result<Option<RecordBatch>, ProtocolError> {
-        let Some(batch) = self.reader.next() else {
+        let Some(mut reader) = self.reader.take() else {
+            return Ok(None);
+        };
+        let next = guarded(|| Ok(reader.next().map(|batch| (batch, reader))))?;
+        let Some((batch, reader)) = next else {
             return match self.left {
                 0 => Ok(None),
                 _ => Err(damaged()),
@@ -315,6 +333,7 @@ impl GroupRows {
             .zip(&self.columns)
             .map(|(at, column)| convert(batch.column(*at), &column.ty, &column.name))
             .collect::<Result<Vec<_>, _>>()?;
+        self.reader = Some(reader);
         let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
         RecordBatch::try_new_with_options(self.schema.clone(), columns, &options)
             .map(Some)
@@ -371,6 +390,10 @@ impl FileReader {
         // Says which codec it is when it can't be read.
         let length = self.source.pieces.length();
         self.file.ranges(self.group, &every, length)?;
+        // A query looks at these first.
+        for column in &every {
+            self.file.bounds(self.group, *column);
+        }
         self.group += 1;
         let rows = self
             .file
@@ -396,6 +419,11 @@ impl Iterator for FileReader {
             };
         }
     }
+}
+
+/// The Parquet crate stops with a panic at some damaged files. For a query that is an error like others.
+fn guarded<T>(work: impl FnOnce() -> Result<T, ProtocolError>) -> Result<T, ProtocolError> {
+    catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|_| Err(damaged()))
 }
 
 fn unreadable(error: impl std::fmt::Display) -> ProtocolError {

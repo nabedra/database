@@ -52,8 +52,8 @@ pub fn count_text(
                 range: size * part / parts..size * (part + 1) / parts,
                 size,
                 packed,
-                skip: if part == 0 { file.skip } else { 0 },
-                skipped_lines: if part == 0 { file.skipped_lines } else { 0 },
+                skip: file.skip,
+                skipped_lines: file.skipped_lines,
             },
             file.dialect,
         );

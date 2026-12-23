@@ -147,6 +147,7 @@ pub(crate) struct Part {
     /// The size of the whole file.
     pub size: u64,
     pub packed: Packed,
+    /// The rows of the file start after so many bytes and lines.
     pub skip: usize,
     pub skipped_lines: u64,
 }
@@ -182,6 +183,8 @@ impl Chunks {
             skipped_lines,
         } = part;
         let until = (range.end < size).then_some(range.end);
+        let names = skip as u64 > range.start;
+        let skip = skip.saturating_sub(range.start as usize);
         let end = match until {
             Some(end) => size.min(end + REST_BYTES),
             None => size,
@@ -197,11 +200,12 @@ impl Chunks {
             dialect,
             held: Vec::new(),
             at: range.start,
-            inside: range.start != 0,
+            inside: range.start != 0 && !names,
             skip,
             until,
-            lines: skipped_lines,
-            ended: false,
+            lines: if names { skipped_lines } else { 0 },
+            // The first row starts in a later part.
+            ended: names && until.is_some_and(|until| skip as u64 + range.start > until),
             ask,
             end,
             size,
@@ -232,11 +236,6 @@ impl Chunks {
                 self.held.drain(..skip);
                 self.at += skip as u64;
                 self.skip = 0;
-                // The names are longer than this part, and the next one has the rows after them.
-                if self.until.is_some_and(|until| self.at > until) {
-                    self.ended = true;
-                    return Ok(None);
-                }
             }
             if self.inside {
                 let Some(end) = first(&self.held, b'\n') else {

@@ -209,8 +209,8 @@ impl Reader {
                         range: range.clone(),
                         size: self.outside.files[number].size,
                         packed: file.packed,
-                        skip: if part == 0 { file.skip } else { 0 },
-                        skipped_lines: if part == 0 { file.skipped_lines } else { 0 },
+                        skip: file.skip,
+                        skipped_lines: file.skipped_lines,
                     },
                     file.dialect,
                 );

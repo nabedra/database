@@ -5,7 +5,7 @@ use nabedra_database_server::{
     storage::{ClusterCatalog, StorageError},
 };
 use nabedra_protocol::plan_query::PlanText;
-use std::io::Read;
+use std::{io::Read, panic, sync::Once};
 
 /// Returns `accept` or `reject`.
 pub fn fuzz_olap_operation(data: &[u8]) -> String {
@@ -116,8 +116,24 @@ pub fn fuzz_olap_snappy(data: &[u8]) -> String {
     }
 }
 
+/// The Parquet crate panics at some damaged files, which the reader gives as an error. libFuzzer would
+/// stop at the panic itself.
+fn let_the_reader_catch_panics() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let before = panic::take_hook();
+        panic::set_hook(Box::new(move |info| {
+            let of_a_crate = |at: &panic::Location| at.file().contains("/registry/src/");
+            if !info.location().is_some_and(of_a_crate) {
+                before(info);
+            }
+        }));
+    });
+}
+
 /// Returns the number of rows and columns, or `reject`.
 pub fn fuzz_olap_parquet(data: &[u8]) -> String {
+    let_the_reader_catch_panics();
     let Ok(reader) = FileReader::open(data.to_vec().into(), 1024) else {
         return "reject".to_owned();
     };

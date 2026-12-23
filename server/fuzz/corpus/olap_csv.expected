@@ -1,6 +1,7 @@
 bad_rows.csv	4 rows, 2 bad
 bom_crlf.csv	2 rows, 0 bad
 empty.csv	0 rows, 0 bad
+names_after_blank.csv	0 rows, 0 bad
 no_names.csv	3 rows, 0 bad
 odd_quotes.csv	4 rows, 0 bad
 plain.csv	3 rows, 0 bad
