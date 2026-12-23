@@ -765,7 +765,7 @@ impl Work {
         }
         let schema = &self.scan.table.descriptor.schema;
         let rows = shard.file.row_count;
-        let fixed: Vec<_> = schema.values().map(|ty| fixed_width(ty)).collect();
+        let fixed: Vec<_> = schema.values().map(fixed_width).collect();
         let known: u64 = fixed.iter().flatten().map(|width| width * rows).sum();
         let others = fixed.iter().filter(|width| width.is_none()).count() as u64;
         let other = size.saturating_sub(known) / others.max(1);

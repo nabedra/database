@@ -333,7 +333,7 @@ fn first(keys: &ArrayRef, start: usize, key: &Key) -> usize {
 impl ColumnFile {
     /// The pages that can have a key, by their rows.
     pub(crate) fn rows_near(&self, table: &TableDescriptor, key: &Key) -> Vec<Range<usize>> {
-        let every = vec![0..self.rows()];
+        let every = std::iter::once(0..self.rows()).collect();
         let Some(column) = table.schema.position(&table.key) else {
             return every;
         };

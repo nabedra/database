@@ -759,10 +759,10 @@ impl GroupsPart {
                     *left -= rows;
                     Some((Vec::new(), rows))
                 }
-                Counted::Rows(rows) => match rows.next().transpose().map_err(told)? {
-                    Some(batch) => Some((batch.columns().to_vec(), batch.num_rows())),
-                    None => None,
-                },
+                Counted::Rows(rows) => {
+                    let batch = rows.next().transpose().map_err(told)?;
+                    batch.map(|batch| (batch.columns().to_vec(), batch.num_rows()))
+                }
             };
             let Some((own, rows)) = batch else {
                 self.now = None;

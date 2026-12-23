@@ -626,7 +626,7 @@ impl ColumnFile {
             })
             .collect();
         let mut builder = builder.with_projection(mask).with_batch_size(BATCH_ROWS);
-        if *rows != [0..self.rows] {
+        if rows != std::slice::from_ref(&(0..self.rows)) {
             builder = builder.with_row_selection(RowSelection::from_consecutive_ranges(
                 rows.iter().filter(|range| !range.is_empty()).cloned(),
                 self.rows,
