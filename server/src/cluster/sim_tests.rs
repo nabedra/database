@@ -716,7 +716,7 @@ impl Machine {
         let _serial = self.lead.changes.lock().await;
         let loaded = self.lead.load().await?;
         let owner = self.lead.owner()?;
-        let proof = verify_enrollment(&enrollment(self.n, me)).map_err(|_| unavailable())?;
+        let proof = verify_enrollment(&enrollment(self.n, me)).expect("a good enrollment");
         match registration_plan(loaded.root(), owner, &proof, ids::uuid_v4()) {
             Ok(RegistrationPlan::Existing(_)) => Ok(()),
             Ok(RegistrationPlan::Change(candidate)) => {
@@ -1199,7 +1199,7 @@ fn first_root() -> Control {
         .fingerprint()
         .unwrap();
     let root = json!({"version":2,"cluster_id":cluster_id(),"name":"Fleet",
-        "config":{"generation":1,"worker_semantic_fingerprint":"d".repeat(64),"storage_fingerprint":"a".repeat(64),"auth_fingerprint":"b".repeat(64),"template_fingerprint":fingerprint,"lifecycle_fingerprint":"c".repeat(64),"adapter_contract":null},
+        "config":{"generation":2,"worker_semantic_fingerprint":"d".repeat(64),"storage_fingerprint":"a".repeat(64),"auth_fingerprint":"b".repeat(64),"template_fingerprint":fingerprint,"lifecycle_fingerprint":"c".repeat(64),"adapter_contract":null},
         "provisioning":"external","template":template,"timing":Timing::default(),"revision":1,"change_id":Uuid::from_u128(2),
         "policy":{"revision":1,"mode":"fixed","desired":0,"min_nodes":0,"max_nodes":0},
         "controller":{"owner_id":null,"epoch":0,"lease_state":"released","lease_until_ms":null},
