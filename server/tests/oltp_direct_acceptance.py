@@ -42,6 +42,7 @@ sys.path[:0] = [str(HERE), str(HERE.parents[1] / 'orm/python/src')]
 from oltp_direct_cluster import (DATABASE, EXECUTION, WORKERS, Http, Rf1Serve, Rf3Cluster, call, operation,
                                  uid, write_json)
 from nabedra import Database, NotFoundError, col
+from oltp_tables import create_table, open_table
 
 ROOT = HERE.parents[1]
 ORM_TS = ROOT / 'orm/typescript/dist/index.js'
@@ -201,7 +202,7 @@ def suite_rf1(args, output):
                 return {'serve': server.stats()}
 
             def create(url, table):
-                Database(url=url, token=server.token, database=DATABASE, timeout=30).create_table(table, SCHEMA, key='id')
+                create_table(Database(url=url, token=server.token, database=DATABASE, timeout=30), table, SCHEMA, key='id')
             deadline = time.monotonic() + 60
             while mode and not (server.stats().get('direct_capability') or {}).get('active'):
                 assert time.monotonic() < deadline, 'RF1 never activated data.direct.v1'
@@ -228,7 +229,7 @@ def d09_rf1(server):
     bound its retained Data replicas: SIGKILL under direct write load, cold start, every
     acknowledged write present and every acknowledged id replayed."""
     db = Database(url=server.url, token=server.token, database=DATABASE, timeout=30)
-    table = db.create_table('d09_rf1', {'id': int, 'value': int}, key='id')
+    table = create_table(db, 'd09_rf1', {'id': int, 'value': int}, key='id')
     stop, lock, history = threading.Event(), threading.Lock(), []
     keys = iter(range(1_000_000))
 
@@ -262,7 +263,7 @@ def d09_rf1(server):
         assert time.monotonic() < deadline, 'data.direct.v1 inactive after the cold start'
         time.sleep(0.25)
     before = server.stats()
-    table = Database(url=server.url, token=server.token, database=DATABASE, timeout=30).table('d09_rf1')
+    table = open_table(Database(url=server.url, token=server.token, database=DATABASE, timeout=30), 'd09_rf1')
     missing = [body for body in acknowledged if table.get(body['payload']['row']['id']) != body['payload']['row']]
     assert not missing, missing[:5]
     client = Http(server.url, server.token, 30)
@@ -385,8 +386,8 @@ def suite_cluster(args, output, rf1_reference):
         api_on, api_off = cluster.api_urls['api1'], cluster.api_urls['api2']
 
         def create(url, table):
-            Database(url=url, token=token, database=DATABASE, ca_file=str(ca) if url.startswith('https') else None,
-                     timeout=30).create_table(table, SCHEMA, key='id')
+            create_table(Database(url=url, token=token, database=DATABASE, ca_file=str(ca) if url.startswith('https') else None,
+                     timeout=30), table, SCHEMA, key='id')
         # Queued operations (table.create/describe) are served only through the queue
         # owner's worker endpoint; other workers answer 401 (pre-existing, see report).
         owner = queue_owner(cluster)
@@ -396,7 +397,7 @@ def suite_cluster(args, output, rf1_reference):
         api_stats = api_gateway_stats(cluster, token, ca)
         # Direct point operations through a non-owner worker gateway need no owner.
         db_owner = Database(url=api_on, token=token, database=DATABASE, ca_file=str(ca), timeout=30)
-        probe = db_owner.create_table('d01_non_owner', {'id': int, 'value': int}, key='id')
+        probe = create_table(db_owner, 'd01_non_owner', {'id': int, 'value': int}, key='id')
         non_owner = {}
         for name in WORKERS:
             if name == owner:
@@ -421,7 +422,7 @@ def suite_cluster(args, output, rf1_reference):
                    steps=len(reference))
 
         db = Database(url=api_on, token=token, database=DATABASE, ca_file=str(ca), timeout=30)
-        kv = db.create_table('d_kv', {'id': int, 'value': int}, key='id')
+        kv = create_table(db, 'd_kv', {'id': int, 'value': int}, key='id')
         api = Http(api_on, token, 30, ca)
 
         # D03 ------------------------------------------------------------------------------
@@ -522,7 +523,7 @@ def d11_index(url, token, ca, admin, stats):
         assert code == 200, ('storage.index.status', code, reply)
         return reply['data']['state']
     db = Database(url=url, token=token, database=DATABASE, ca_file=str(ca) if ca else None, timeout=30)
-    table = db.create_table('d11_index', {'id': int, 'category': int, 'label': str}, key='id')
+    table = create_table(db, 'd11_index', {'id': int, 'category': int, 'label': str}, key='id')
     seed_count = 64
     expected = {key: {'id': key, 'category': key % 8, 'label': f'seed-{key}'} for key in range(seed_count)}
     table.insert_many(list(expected.values()))
@@ -619,11 +620,11 @@ def d11_index(url, token, ca, admin, stats):
             acknowledged_rows += len(acknowledged)
             errors += refused
     after = stats()
-    rows = table.where(col('id') >= 0).collect()
+    rows = table.where(col.id >= 0).collect()
     assert len(rows) == len(expected) and {row['id']: row for row in rows} == expected, rows
     plans = {}
     for category in range(8):
-        selected = table.where(col('category') == category)
+        selected = table.where(col.category == category)
         indexed = selected.collect()
         plans[category] = selected.explain()
         assert 'by_category' in plans[category], plans[category]
@@ -661,7 +662,7 @@ def admin_owner(cluster, name, payload, request_id=None):
 
 def d11_drop(cluster, url, token, ca, *, writer_count=4):
     db = Database(url=url, token=token, database=DATABASE, ca_file=str(ca), timeout=30)
-    table = db.create_table('d11_drop', {'id': int, 'value': int}, key='id')
+    table = create_table(db, 'd11_drop', {'id': int, 'value': int}, key='id')
     stop, lock = threading.Event(), threading.Lock()
     history, counter = [], [0]
     dropped_at = [None]
@@ -707,8 +708,8 @@ def d11_drop(cluster, url, token, ca, *, writer_count=4):
         raise AssertionError('the dropped table is still readable')
     except NotFoundError:
         pass
-    recreated = db.create_table('d11_drop', {'id': int, 'value': int}, key='id')
-    assert recreated.id != table.id and recreated.query().count() == 0
+    recreated = create_table(db, 'd11_drop', {'id': int, 'value': int}, key='id')
+    assert recreated.id != table.id and recreated.count() == 0
     report('D11-drop', writes=len(history), acknowledged=sum(entry[3] == 200 for entry in history),
            sent_after_drop=len(after_drop), succeeded_after_drop=0, after_drop_codes=codes,
            recreated_rows=0)
@@ -785,7 +786,7 @@ def suite_d05(args, output):
         token, ca = cluster.auth['data_token'], cluster.ca
         url = cluster.api_urls['api1']
         db = Database(url=url, token=token, database=DATABASE, ca_file=str(ca), timeout=30)
-        kv = db.create_table('d05', {'id': int, 'value': int}, key='id')
+        kv = create_table(db, 'd05', {'id': int, 'value': int}, key='id')
         kv.insert({'id': 500, 'value': 0})
         api = Http(url, token, 40, ca)
         queued = Http(cluster.api_urls['api2'], token, 40, ca)
@@ -939,7 +940,7 @@ def d10(cluster, kv, token, ca):
 
 def d09(cluster, token, ca, output):
     db = Database(url=cluster.api_urls['api1'], token=token, database=DATABASE, ca_file=str(ca), timeout=30)
-    table = db.create_table('d09', {'id': int, 'value': int}, key='id')
+    table = create_table(db, 'd09', {'id': int, 'value': int}, key='id')
     stop, lock, history = threading.Event(), threading.Lock(), []
     keys = iter(range(1_000_000))
     gateways = [(cluster.api_urls['api1'], ca), (cluster.api_urls['api2'], ca), (cluster.urls['w1'], None),
@@ -977,7 +978,7 @@ def d09(cluster, token, ca, output):
     capability = cluster.wait_direct_active()
     before = cluster.all_stats()
     db = Database(url=cluster.api_urls['api1'], token=token, database=DATABASE, ca_file=str(ca), timeout=30)
-    table = db.table('d09')
+    table = open_table(db, 'd09')
     missing = [body for body in acknowledged if table.get(body['payload']['row']['id']) != body['payload']['row']]
     assert not missing, missing[:5]
     api = Http(cluster.api_urls['api1'], token, 30, ca)
@@ -1019,7 +1020,7 @@ def g6(cluster, token, ca):
     worker has a new certificate, no peer pinned in a running gateway remains, so it needs the new cluster
     connection: the refusal is recorded and the gateways are restarted with it."""
     db = Database(url=cluster.api_urls['api1'], token=token, database=DATABASE, ca_file=str(ca), timeout=30)
-    table = db.create_table('g6', {'id': int, 'value': int}, key='id')
+    table = create_table(db, 'g6', {'id': int, 'value': int}, key='id')
     status, reply = call(cluster.api_urls['api1'], '/v1/operations', insert_body(table.id, 1, 1), token=token, ca=ca)
     assert status == 200, (status, reply)
     phases = {}
@@ -1106,7 +1107,7 @@ def suite_barriers(args, output):
         cluster.wait_direct_active()
         token, ca = cluster.auth['data_token'], cluster.ca
         db = Database(url=cluster.api_urls['api1'], token=token, database=DATABASE, ca_file=str(ca), timeout=30)
-        table = db.create_table('d_barrier', {'id': int, 'value': int}, key='id')
+        table = create_table(db, 'd_barrier', {'id': int, 'value': int}, key='id')
         table.insert({'id': 0, 'value': 0})
 
         # D12 --------------------------------------------------------------------------------
@@ -1169,8 +1170,8 @@ def suite_barriers(args, output):
         retry = call(cluster.api_urls['api2'], '/v1/operations', body, token=token, ca=ca)
         again = call(cluster.urls[[name for name in WORKERS if name != leader][0]], '/v1/operations', body, token=token)
         # api1 is gone: read through the other gateway from now on.
-        table = Database(url=cluster.api_urls['api2'], token=token, database=DATABASE, ca_file=str(ca),
-                         timeout=30).table('d_barrier')
+        table = open_table(Database(url=cluster.api_urls['api2'], token=token, database=DATABASE, ca_file=str(ca),
+                         timeout=30), 'd_barrier')
         after = cluster.all_stats()
         assert retry == again == (200, {'request_id': request_id, 'data': None}), (retry, again)
         assert table.get(2000) == {'id': 2000, 'value': 7}
@@ -1220,7 +1221,7 @@ def suite_quorum(args, output):
         cluster.wait_direct_active()
         token, ca = cluster.auth['data_token'], cluster.ca
         db = Database(url=cluster.api_urls['api1'], token=token, database=DATABASE, ca_file=str(ca), timeout=30)
-        table = db.create_table('d04', {'id': int, 'value': int}, key='id')
+        table = create_table(db, 'd04', {'id': int, 'value': int}, key='id')
         api = Http(cluster.api_urls['api1'], token, 30, ca)
         leader = leader_of(cluster, lambda: api.exchange('/v1/operations', insert_body(table.id, 1, 1)))
         followers = [name for name in WORKERS if name != leader]

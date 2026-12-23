@@ -4,12 +4,14 @@ mod query_limit;
 
 pub use crate::{
     ExactCount,
+    plan_query::{NextPayload, PlanPayload, PlanText, ResultFormat},
     schema::Schema,
     tables::ColumnsPayload,
     types::{ColumnType, KeyType, Typed},
 };
 use crate::{
-    plan::{BadRows, FileFormat, Plan},
+    plan::{BadRows, FileFormat},
+    plan_query,
     tables::{AddColumnWire, CreateWire},
     types::shorten,
 };
@@ -17,7 +19,7 @@ pub use query_limit::QueryLimit;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned};
 use serde_json::{Value, value::RawValue};
 use std::collections::{BTreeMap, BTreeSet};
-use std::{fmt, sync::Arc};
+use std::fmt;
 use uuid::Uuid;
 
 pub const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
@@ -376,70 +378,6 @@ pub struct QueryPayload {
     pub query: Query,
 }
 
-/// A plan with the text it came in, which is how it travels between workers.
-#[derive(Debug, Clone)]
-pub struct PlanText {
-    json: Arc<str>,
-    plan: Arc<Plan>,
-}
-impl PlanText {
-    pub fn parse(json: &str) -> Result<Self, ProtocolError> {
-        Ok(Self {
-            plan: Arc::new(Plan::parse(json.as_bytes())?),
-            json: json.into(),
-        })
-    }
-    pub fn json(&self) -> &str {
-        &self.json
-    }
-    pub fn plan(&self) -> &Plan {
-        &self.plan
-    }
-}
-impl PartialEq for PlanText {
-    fn eq(&self, other: &Self) -> bool {
-        self.json == other.json
-    }
-}
-impl Serialize for PlanText {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let raw: &RawValue = serde_json::from_str(&self.json).map_err(serde::ser::Error::custom)?;
-        raw.serialize(serializer)
-    }
-}
-impl<'de> Deserialize<'de> for PlanText {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let raw = Box::<RawValue>::deserialize(d)?;
-        Self::parse(raw.get()).map_err(serde::de::Error::custom)
-    }
-}
-
-/// How the values of a result are written.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ResultFormat {
-    #[default]
-    Json,
-    Arrow,
-}
-impl ResultFormat {
-    fn is_json(&self) -> bool {
-        *self == Self::Json
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct PlanPayload {
-    pub plan: PlanText,
-    #[serde(skip_serializing_if = "ResultFormat::is_json")]
-    pub format: ResultFormat,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct NextPayload {
-    pub next: String,
-}
-
 /// What `query.save` does with a table that is there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -496,45 +434,6 @@ fn validate_path(path: &str) -> Result<(), ProtocolError> {
         )));
     }
     Ok(())
-}
-
-/// Longer than any `next` that a server gives.
-const MAX_NEXT_BYTES: usize = 256;
-
-/// What `query.collect`, `query.count` and `query.explain` take from an OLAP client.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AskWire {
-    plan: Option<Box<RawValue>>,
-    next: Option<String>,
-    format: Option<ResultFormat>,
-}
-fn decode_ask(name: &str, raw: &RawValue) -> Result<Operation, ProtocolError> {
-    let collect = name == "query.collect";
-    let takes = if collect {
-        "query.collect takes a \"plan\", with \"format\": \"arrow\" for Arrow, or \"next\" alone"
-    } else {
-        "query.count and query.explain take a \"plan\" alone"
-    };
-    let ask: AskWire = deserialize_object(&mut serde_json::Deserializer::from_str(raw.get()))
-        .map_err(|_| invalid(takes))?;
-    match (ask.plan, ask.next, ask.format) {
-        (None, Some(next), None) if collect && (1..=MAX_NEXT_BYTES).contains(&next.len()) => {
-            Ok(Operation::Next(NextPayload { next }))
-        }
-        (Some(plan), None, format) if collect || format.is_none() => {
-            let payload = PlanPayload {
-                plan: PlanText::parse(plan.get())?,
-                format: format.unwrap_or_default(),
-            };
-            Ok(match name {
-                "query.collect" => Operation::CollectPlan(payload),
-                "query.count" => Operation::CountPlan(payload),
-                _ => Operation::ExplainPlan(payload),
-            })
-        }
-        _ => Err(invalid(takes)),
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -632,7 +531,8 @@ pub fn parse_request(bytes: &[u8]) -> Result<Request, ProtocolError> {
     decode_request(parse_raw_request(bytes)?, false)
 }
 
-/// Reject OLAP-only operations and values before general validation.
+/// Reject OLAP-only operations and values, and the older forms of tables, rows and queries, before
+/// general validation.
 pub fn parse_oltp_request(bytes: &[u8]) -> Result<Request, ProtocolError> {
     decode_request(parse_raw_request(bytes)?, true)
 }
@@ -657,16 +557,18 @@ fn decode_request(raw: RawRequest, oltp: bool) -> Result<Request, ProtocolError>
     if oltp
         && matches!(
             raw.operation.as_str(),
-            "table.add_column" | "table.drop_column" | "table.list_page" | "table.describe_id"
+            "table.drop_column" | "table.list_page" | "table.describe_id"
         )
     {
         return Err(unsupported_operation());
     }
     let mut operation = decode_operation(&raw.operation, &raw.payload, oltp)?;
     if oltp {
-        if let Operation::InsertColumns(columns) = operation {
-            operation = Operation::InsertMany(columns.into_rows()?);
-        }
+        operation = match operation {
+            Operation::InsertColumns(columns) => Operation::InsertMany(columns.into_rows()?),
+            Operation::Next(p) => Operation::CollectPlan(PlanPayload::resume(&p.next)?),
+            operation => operation,
+        };
         operation.validate_oltp()?;
     }
     operation.validate()?;
@@ -677,24 +579,39 @@ fn decode_request(raw: RawRequest, oltp: bool) -> Result<Request, ProtocolError>
 }
 fn decode_operation(name: &str, p: &RawValue, oltp: bool) -> Result<Operation, ProtocolError> {
     let operation = match name {
-        "table.create" => Operation::Create(payload::<CreateWire>(p)?.try_into()?),
+        "table.create" => {
+            let wire = payload::<CreateWire>(p)?;
+            if oltp {
+                wire.refuse_older()?;
+            }
+            Operation::Create(wire.try_into()?)
+        }
         "table.describe" => Operation::Describe(payload(p)?),
         "table.list" => Operation::List(payload(p)?),
         "table.list_page" => Operation::ListPage(payload(p)?),
         "table.describe_id" => Operation::DescribeId(payload(p)?),
         "table.drop" => Operation::Drop(payload(p)?),
-        "table.add_column" => Operation::AddColumn(payload::<AddColumnWire>(p)?.try_into()?),
+        "table.add_column" => {
+            let wire = payload::<AddColumnWire>(p)?;
+            if oltp {
+                wire.refuse_older()?;
+            }
+            Operation::AddColumn(wire.try_into()?)
+        }
         "table.drop_column" => Operation::DropColumn(payload(p)?),
         "table.insert" => Operation::Insert(payload(p)?),
-        "table.insert_many" => payload::<InsertManyWire>(p)?.try_into()?,
+        "table.insert_many" => {
+            let wire = payload::<InsertManyWire>(p)?;
+            if oltp && wire.rows.is_some() {
+                return Err(insert_many_form());
+            }
+            wire.try_into()?
+        }
         "table.get" => Operation::Get(payload(p)?),
         "table.update" => Operation::Update(payload(p)?),
         "table.upsert" => Operation::Upsert(payload(p)?),
         "table.delete" => Operation::Delete(payload(p)?),
-        "query.collect" | "query.count" | "query.explain" if !oltp => decode_ask(name, p)?,
-        "query.collect" => Operation::Collect(payload(p)?),
-        "query.count" => Operation::Count(payload(p)?),
-        "query.explain" => Operation::Explain(payload(p)?),
+        "query.collect" | "query.count" | "query.explain" => plan_query::decode(name, p)?,
         "query.save" if !oltp => Operation::Save(payload(p)?),
         "table.load" if !oltp => Operation::Load(payload(p)?),
         "table.export" if !oltp => Operation::Export(payload(p)?),
@@ -702,6 +619,11 @@ fn decode_operation(name: &str, p: &RawValue, oltp: bool) -> Result<Operation, P
         _ => return Err(unsupported_operation()),
     };
     Ok(operation)
+}
+fn insert_many_form() -> ProtocolError {
+    invalid(
+        "table.insert_many takes \"columns\" with the names and \"values\" with a list for each",
+    )
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -727,9 +649,7 @@ impl TryFrom<InsertManyWire> for Operation {
                 columns,
                 values,
             })),
-            _ => Err(invalid(
-                "table.insert_many takes \"columns\" with the names and \"values\" with a list for each",
-            )),
+            _ => Err(insert_many_form()),
         }
     }
 }
@@ -802,7 +722,6 @@ impl Operation {
 
     /// Engine restrictions for OLTP admission, including constructed operations.
     pub fn validate_oltp(&self) -> Result<(), ProtocolError> {
-        let has_null = |row: &Row| row.values().any(|value| matches!(value, Scalar::Null));
         let rows: &mut dyn Iterator<Item = &Row> = match self {
             Self::Insert(p) | Self::Upsert(p) => &mut std::iter::once(&p.row),
             Self::InsertMany(p) => &mut p.rows.iter(),
@@ -820,60 +739,38 @@ impl Operation {
                 )));
             }
         }
-        let null_value = match self {
-            Self::AddColumn(_)
-            | Self::DropColumn(_)
+        let only_oltp_types = |name: &str, ty: &ColumnType| match ty.legacy_name() {
+            Some(_) => Ok(()),
+            None => Err(invalid(format!(
+                "column \"{}\": an OLTP table takes text, int, float and bool, not {ty}",
+                shorten(name)
+            ))),
+        };
+        match self {
+            Self::DropColumn(_)
             | Self::ListPage(_)
             | Self::DescribeId(_)
             | Self::Save(_)
             | Self::Load(_)
             | Self::Export(_)
-            | Self::DescribeFiles(_) => {
-                return Err(unsupported_operation());
+            | Self::DescribeFiles(_) => Err(unsupported_operation()),
+            Self::InsertColumns(_) => Err(invalid("an OLTP table takes its rows one by one")),
+            Self::Collect(_) | Self::Count(_) | Self::Explain(_) => {
+                Err(invalid("an OLTP table takes its queries as a plan"))
             }
-            Self::InsertColumns(_) => {
-                return Err(invalid("an OLTP table takes its rows one by one"));
+            Self::Create(p) => p
+                .schema
+                .iter()
+                .try_for_each(|(name, ty)| only_oltp_types(name, ty)),
+            Self::AddColumn(p) => only_oltp_types(&p.column, &p.column_type),
+            Self::CollectPlan(p) if p.format == ResultFormat::Arrow => Err(invalid(
+                "an answer as Arrow needs an OLAP table. Leave \"format\" out",
+            )),
+            Self::CollectPlan(p) | Self::CountPlan(p) | Self::ExplainPlan(p) => {
+                Ok(p.plan.plan().check_oltp()?)
             }
-            Self::Create(p) if p.schema.values().any(|ty| ty.legacy_name().is_none()) => {
-                let (name, ty) = p
-                    .schema
-                    .iter()
-                    .find(|(_, ty)| ty.legacy_name().is_none())
-                    .expect("a column that was just seen");
-                return Err(invalid(format!(
-                    "column \"{}\": an OLTP table takes text, int, float and bool, not {ty}",
-                    shorten(name)
-                )));
-            }
-            Self::Create(p) if p.schema.is_declared() && !p.nullable_columns.is_empty() => {
-                let name = p
-                    .nullable_columns
-                    .first()
-                    .expect("a column that was just seen");
-                return Err(invalid(format!(
-                    "column \"{}\": an OLTP table has no columns that can be empty, so its type is {} \
-                     without the ?",
-                    shorten(name),
-                    p.schema[name]
-                )));
-            }
-            Self::Create(p) if !p.nullable_columns.is_empty() => {
-                return Err(invalid(
-                    "nullable columns are only supported by the OLAP engine",
-                ));
-            }
-            Self::Insert(p) | Self::Upsert(p) => has_null(&p.row),
-            Self::InsertMany(p) => p.rows.iter().any(has_null),
-            Self::Update(p) => has_null(&p.values),
-            Self::Collect(p) | Self::Count(p) | Self::Explain(p) => return p.query.validate_oltp(),
-            _ => false,
-        };
-        if null_value {
-            return Err(invalid(
-                "null row values are only supported by the OLAP engine",
-            ));
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     /// Checks independent of catalog resolution. Call again for constructed values.
@@ -899,9 +796,9 @@ impl Operation {
             Self::Save(p) => {
                 validate_identifier(&p.name)?;
                 match &p.job {
-                    Some(job) if !(1..=MAX_JOB_BYTES).contains(&job.len()) => Err(invalid(format!(
-                        "the name of a job has 1 to {MAX_JOB_BYTES} bytes"
-                    ))),
+                    Some(job) if !(1..=MAX_JOB_BYTES).contains(&job.len()) => Err(invalid(
+                        format!("the name of a job has 1 to {MAX_JOB_BYTES} bytes"),
+                    )),
                     _ => Ok(()),
                 }
             }
@@ -932,6 +829,7 @@ impl Operation {
             Self::Load(p) => p.table_id,
             Self::Export(p) => p.table_id,
             Self::Collect(p) | Self::Count(p) | Self::Explain(p) => p.table_id,
+            // The runner checks a plan against its tables, one or more.
             _ => return Ok(()),
         };
         if id != table.id {
@@ -980,27 +878,37 @@ impl Operation {
         }
     }
 
-    /// [`Self::validate_for_table`] for an OLTP table, whose floats are finite: its indexes order them.
-    pub fn validate_for_oltp_table(&self, table: &TableDescriptor) -> Result<(), ProtocolError> {
-        self.validate_for_table(table)?;
-        let finite = |row: &Row| match row.iter().find(|(name, value)| {
-            match (value, table.schema.get(name)) {
-                (Scalar::Utf8(_), Some(ColumnType::Float64)) => true,
-                (Scalar::Float64(value), _) => !value.is_finite(),
-                _ => false,
+    /// [`Self::validate_for_table`] for an OLTP table. It keeps the values it is sent, so a whole
+    /// number in a float column becomes a float here. Its floats are finite: its indexes order them.
+    pub fn validate_for_oltp_table(
+        &mut self,
+        table: &TableDescriptor,
+    ) -> Result<(), ProtocolError> {
+        let settle = |row: &mut Row| {
+            for (name, value) in row {
+                if table.schema.get(name) != Some(&ColumnType::Float64) {
+                    continue;
+                }
+                match value {
+                    Scalar::Int64(whole) => *value = Scalar::Float64(*whole as f64),
+                    Scalar::Float64(number) if number.is_finite() => {}
+                    Scalar::Float64(_) | Scalar::Utf8(_) => {
+                        return Err(invalid(format!(
+                            "column \"{name}\": a float of an OLTP table is a finite number"
+                        )));
+                    }
+                    _ => {}
+                }
             }
-        }) {
-            Some((name, _)) => Err(invalid(format!(
-                "column \"{name}\": a float of an OLTP table is a finite number"
-            ))),
-            None => Ok(()),
+            Ok(())
         };
         match self {
-            Self::Insert(p) | Self::Upsert(p) => finite(&p.row),
-            Self::InsertMany(p) => p.rows.iter().try_for_each(finite),
-            Self::Update(p) => finite(&p.values),
-            _ => Ok(()),
+            Self::Insert(p) | Self::Upsert(p) => settle(&mut p.row)?,
+            Self::InsertMany(p) => p.rows.iter_mut().try_for_each(settle)?,
+            Self::Update(p) => settle(&mut p.values)?,
+            _ => {}
         }
+        self.validate_for_table(table)
     }
 }
 
@@ -1357,17 +1265,6 @@ impl Query {
         self.group_by.is_some() || self.aggregates.is_some()
     }
 
-    /// Check OLTP engine restrictions before general query validation.
-    pub fn validate_oltp(&self) -> Result<(), ProtocolError> {
-        if self.is_aggregate() {
-            return Err(invalid("aggregates are only supported by the OLAP engine"));
-        }
-        if let Some(filter) = &self.filter {
-            filter.validate_oltp_at(1)?;
-        }
-        Ok(())
-    }
-
     pub fn validate_structure(&self) -> Result<(), ProtocolError> {
         if self.is_aggregate() {
             let aggregates = self
@@ -1498,21 +1395,6 @@ fn compared_type<'a>(schema: &'a Schema, column: &str) -> Result<&'a ColumnType,
 impl Predicate {
     pub fn validate(&self, schema: &Schema) -> Result<(), ProtocolError> {
         self.validate_at(Some(schema), 1)
-    }
-    fn validate_oltp_at(&self, depth: usize) -> Result<(), ProtocolError> {
-        if depth > MAX_PREDICATE_DEPTH {
-            return Err(invalid("predicate depth exceeds 32"));
-        }
-        let null_predicate = || invalid("null predicates are only supported by the OLAP engine");
-        match self {
-            Self::Comparison(p) if matches!(p.value, Scalar::Null) => Err(null_predicate()),
-            Self::Null(_) => Err(null_predicate()),
-            Self::Comparison(_) => Ok(()),
-            Self::Logical(LogicalPredicate::And { args } | LogicalPredicate::Or { args }) => args
-                .iter()
-                .try_for_each(|arg| arg.validate_oltp_at(depth + 1)),
-            Self::Logical(LogicalPredicate::Not { arg }) => arg.validate_oltp_at(depth + 1),
-        }
     }
     fn validate_at(&self, schema: Option<&Schema>, depth: usize) -> Result<(), ProtocolError> {
         if depth > MAX_PREDICATE_DEPTH {

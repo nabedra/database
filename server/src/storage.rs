@@ -80,6 +80,10 @@ impl ObjectKey {
     pub fn bootstrap() -> Self {
         Self("cluster/bootstrap.json".into())
     }
+    /// The machines of a database and the tokens that let new ones in.
+    pub fn machines() -> Self {
+        Self("cluster/machines.json".into())
+    }
     pub fn heartbeat(incarnation: Uuid) -> Self {
         Self(format!("cluster/heartbeats/{incarnation}.json"))
     }
@@ -150,7 +154,10 @@ impl ObjectKey {
     }
     /// A list of the files that were loaded into a table, named by the SHA-256 of its bytes.
     pub fn loaded_files(table: Uuid, hash: &[u8; 32]) -> Self {
-        Self(format!("tables/{table}/loaded/{}", decision_index::hex(hash)))
+        Self(format!(
+            "tables/{table}/loaded/{}",
+            decision_index::hex(hash)
+        ))
     }
     pub fn range_index_key(table: Uuid, hash: &[u8; 32]) -> Self {
         Self(format!(
@@ -162,6 +169,7 @@ impl ObjectKey {
         self.0 == "catalog.json"
             || self.0 == "cluster/control.json"
             || self.0 == "cluster/bootstrap.json"
+            || self.0 == "cluster/machines.json"
             || self.0.starts_with("cluster/heartbeats/")
             || self.0.starts_with("table-control/heads/")
             || self.0.starts_with("table-control/stream-pin-activity/")
@@ -200,6 +208,9 @@ impl ObjectKey {
         }
         if path == "cluster/bootstrap.json" {
             return Ok(Self::bootstrap());
+        }
+        if path == "cluster/machines.json" {
+            return Ok(Self::machines());
         }
         if let Some(hash) = path
             .strip_prefix("decision-index/")
@@ -471,33 +482,33 @@ pub(crate) async fn collect(
     mut download: Download,
     max_bytes: usize,
 ) -> Result<Object, StorageError> {
-        let mut bytes = Vec::new();
-        // Keep the scratch buffer out of the future embedded in each caller.
-        let mut chunk = vec![0_u8; READ_BYTES.min(max_bytes.saturating_add(1))];
-        loop {
-            // Probe at most one byte beyond the remaining budget to detect excess
-            // without buffering an unbounded body, including when max_bytes is zero.
-            let capacity = chunk
-                .len()
-                .min(max_bytes.saturating_sub(bytes.len()).saturating_add(1));
-            let read = download
-                .body
-                .read(&mut chunk[..capacity])
-                .await
-                .map_err(|_| StorageError::Unavailable)?;
-            if read == 0 {
-                break;
-            }
-            if read > max_bytes.saturating_sub(bytes.len()) {
-                return Err(StorageError::LimitExceeded);
-            }
-            bytes.extend_from_slice(&chunk[..read]);
+    let mut bytes = Vec::new();
+    // Keep the scratch buffer out of the future embedded in each caller.
+    let mut chunk = vec![0_u8; READ_BYTES.min(max_bytes.saturating_add(1))];
+    loop {
+        // Probe at most one byte beyond the remaining budget to detect excess
+        // without buffering an unbounded body, including when max_bytes is zero.
+        let capacity = chunk
+            .len()
+            .min(max_bytes.saturating_sub(bytes.len()).saturating_add(1));
+        let read = download
+            .body
+            .read(&mut chunk[..capacity])
+            .await
+            .map_err(|_| StorageError::Unavailable)?;
+        if read == 0 {
+            break;
         }
-        Ok(Object {
-            bytes,
-            etag: download.etag,
-        })
+        if read > max_bytes.saturating_sub(bytes.len()) {
+            return Err(StorageError::LimitExceeded);
+        }
+        bytes.extend_from_slice(&chunk[..read]);
     }
+    Ok(Object {
+        bytes,
+        etag: download.etag,
+    })
+}
 
 pub struct Storage<B> {
     backend: B,

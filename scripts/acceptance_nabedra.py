@@ -160,7 +160,7 @@ def run(args, report):
             try:
                 current.wait(timeout=15)
                 if validate:
-                    check(current.returncode == -signal.SIGTERM, 'CLI did not preserve graceful SIGTERM')
+                    check(current.returncode == 0, 'the server did not end well after SIGTERM')
                     check(reaped(owned), 'CLI left an owned child behind')
                 if reaped(owned):
                     owned = []
@@ -195,8 +195,7 @@ def run(args, report):
                 owned = []
                 report['phase'] = 'cold-start' if cold else 'startup'
                 process = subprocess.Popen([*cli, 'database', 'serve', '--config',
-                    str(root / 'nabedra-database.json'), '--local-workers', '1',
-                    '--threads-per-worker', '2', *(['--cold-start'] if cold else [])],
+                    str(root / 'nabedra-database.json'), *(['--cold-start'] if cold else [])],
                     env=env, stdout=subprocess.PIPE, stderr=diagnostics)
                 message = announcement(process)
                 check(message.get('event') == 'nabedra.serve.launched', 'incorrect startup event')
@@ -208,13 +207,13 @@ def run(args, report):
                         deadline=min(deadline, time.monotonic() + 5))
                     ready = [n for n in status['nodes'] if n['state'] == 'ready']
                     report['enrollment'] = dict(ready=len(ready),
-                        newly_enrolled=sum(n['node_id'] not in seen_workers for n in ready))
-                    if len(ready) == 1 and ready[0]['node_id'] not in seen_workers:
+                        newly_enrolled=sum(n['incarnation'] not in seen_workers for n in ready))
+                    if len(ready) == 1 and ready[0]['incarnation'] not in seen_workers:
                         check(len(ready) == 1 and ready[0]['resources']['max_threads'] == 2,
                               'worker did not advertise two compute threads')
-                        seen_workers.add(ready[0]['node_id'])
+                        seen_workers.add(ready[0]['incarnation'])
                         owned = child_pids(process.pid)
-                        check(len(owned) == 2, 'expected exactly one API and one worker')
+                        check(not owned, 'the server must be one process')
                         # Membership can precede fresh API routing observations. Probe
                         # only a read before the once-only data assertions begin.
                         probe = Database(url=url, token=auth['data_token'], timeout=2)

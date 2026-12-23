@@ -35,16 +35,16 @@ Follow the [getting-started guide](../README.md#get-started) to install the
 Grant bucket-level `s3:ListBucket` plus object reads and conditional writes
 under the prefix. See [S3 permissions](reference.md#s3-permissions).
 
-Set up a fixed database once. Replace the storage URL and region with yours.
+Set up a database once. Replace the storage URL with yours.
 
 ```sh
-nabedra database init --mode fixed --storage s3://your-bucket/nabedra/ \
-  --region eu-west-1 --output nabedra-database.json --non-interactive
-nabedra database serve --config nabedra-database.json
+nabedra database init --storage s3://your-bucket/nabedra
+nabedra database serve
 ```
 
-`init` sets each worker to four threads, a 3 GiB memory budget and a 1 GiB
-task ceiling, so use a host with at least 4 GiB of RAM.
+The machine measures its processors and memory. Use one with at least 4 GiB
+of RAM. To add another, run `nabedra database invite` and then the two lines
+that it prints on the new machine.
 
 Keep the config and protected auth file. Set `NABEDRA_TOKEN` to the auth
 file's `data_token` in a second terminal. Wait for `/health/ready` to
@@ -68,9 +68,7 @@ its coordinator answers a readiness sample. See the
 [readiness details](reference.md#health-requests-and-shutdown).
 
 Stop with Ctrl-C or SIGTERM. The server stops admitting work and attempts
-to drain. After every API and worker process from the previous run stops,
-start the same config with `--cold-start`. That fences the old run and opens
-committed data with a fresh queue. See the [CLI guide](cli-and-serverless.md#configure-and-run)
+to drain. Start it again with the same command. See the [CLI guide](cli-and-serverless.md#configure-and-run)
 for startup and recovery.
 
 For a native server with a worker in the same process, follow the

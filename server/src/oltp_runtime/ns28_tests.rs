@@ -1,6 +1,9 @@
 //! NS28: scenarios the deleted standalone engine tests named, now on the pool path.
 //! Every request goes through `WorkerRuntime` and its HTTP application, as `serve` does.
-use super::worker_runtime::WorkerRuntime;
+use super::{
+    test_wire::{insert_many, plan, rows},
+    worker_runtime::WorkerRuntime,
+};
 use crate::{
     config::{ExecutionConfig, WorkerResources},
     oltp::pool::{OltpPool, PoolIdentity, SharedResourceConfig, WorkerSharedResources},
@@ -22,7 +25,10 @@ const ADMIN: &str = "ns28-admin";
 struct Directory(PathBuf);
 impl Directory {
     fn new(label: &str) -> Self {
-        Self(std::env::temp_dir().join(format!("nabedra-ns28-{label}-{}", nabedra_rt::ids::uuid_v4())))
+        Self(std::env::temp_dir().join(format!(
+            "nabedra-ns28-{label}-{}",
+            nabedra_rt::ids::uuid_v4()
+        )))
     }
 }
 impl Drop for Directory {
@@ -76,8 +82,9 @@ fn row(id: i64, rank: f64, text: &str) -> Value {
     json!({"id":id,"rank":rank,"text":text,"active":true})
 }
 
-fn query(table_id: &Value, filter: Value, order: Value, select: Value, limit: Value) -> Value {
-    json!({"table_id":table_id,"query":{"filter":filter,"group_by":null,"aggregates":null,"order_by":order,"select":select,"limit":limit}})
+/// `select` of the key alone, which is column 0.
+fn keys() -> Value {
+    json!({"do":"select","columns":[["id",["col",0]]]})
 }
 
 async fn create(app: &Router, name: &str) -> Value {
@@ -85,7 +92,7 @@ async fn create(app: &Router, name: &str) -> Value {
         app,
         "table.create",
         json!({"name":name,
-        "schema":{"id":"int64","rank":"float64","text":"utf8","active":"bool"},
+        "columns":[["id","int"],["rank","float"],["text","text"],["active","bool"]],
         "key":"id","format":"parquet"}),
     )
     .await;
@@ -161,10 +168,10 @@ async fn o01_o03_o04_o07_o08_o10_pool_path_thirteen_operations_types_order_confl
             data(
                 &app,
                 "table.insert_many",
-                json!({"table_id":id,"rows":[
+                insert_many(&id, json!([
                     row(i64::MIN, -0.0, "min"), row(i64::MAX, 1.0, "max"),
                     row(0, 0.0, "zero"), row(4, 9.0, "four"),
-                ]})
+                ]))
             )
             .await,
             json!(4)
@@ -178,11 +185,11 @@ async fn o01_o03_o04_o07_o08_o10_pool_path_thirteen_operations_types_order_confl
             Value::Null
         );
 
-        // O01/O03: JSON cannot carry a nonfinite float64; an overflowing literal
+        // O01/O03: JSON cannot carry a nonfinite float; an overflowing literal
         // is refused before it can apply, for single rows and batches.
         for (operation, payload) in [
             ("table.insert", format!(r#"{{"table_id":{id},"row":{{"id":9,"rank":1e400,"text":"inf","active":true}}}}"#)),
-            ("table.insert_many", format!(r#"{{"table_id":{id},"rows":[{{"id":9,"rank":-1e400,"text":"inf","active":true}}]}}"#)),
+            ("table.insert_many", format!(r#"{{"table_id":{id},"columns":["id","rank","text","active"],"values":[[9],[-1e400],["inf"],[true]]}}"#)),
         ] {
             let body = format!(
                 r#"{{"request_id":"{}","operation":"{operation}","payload":{payload}}}"#,
@@ -200,42 +207,33 @@ async fn o01_o03_o04_o07_o08_o10_pool_path_thirteen_operations_types_order_confl
 
         // O04: default key order, descending ties in ascending key order, top-k,
         // and/or/not filters, count with limit, signed zero equality.
-        let all = query(&id, Value::Null, Value::Null, json!(["id"]), Value::Null);
+        let all = plan(&id, json!([keys()]));
         assert_eq!(
-            data(&app, "query.collect", all.clone()).await,
+            rows(&data(&app, "query.collect", all.clone()).await),
             json!([{"id":i64::MIN},{"id":-1},{"id":0},{"id":4},{"id":i64::MAX}])
         );
-        let ordered = query(
+        let ordered = plan(
             &id,
-            Value::Null,
-            json!({"column":"rank","desc":true}),
-            json!(["id"]),
-            json!(4),
+            json!([{"do":"sort","by":[["desc",["col",1]]]}, {"do":"limit","rows":4}, keys()]),
         );
         assert_eq!(
-            data(&app, "query.collect", ordered).await,
+            rows(&data(&app, "query.collect", ordered).await),
             json!([{"id":4},{"id":i64::MAX},{"id":i64::MIN},{"id":-1}])
         );
-        let filtered = query(
+        let filtered = plan(
             &id,
-            json!({"op":"and","args":[{"op":"ge","column":"id","value":-1},
-                {"op":"not","arg":{"op":"or","args":[{"op":"eq","column":"id","value":4},
-                    {"op":"eq","column":"active","value":false}]}}]}),
-            Value::Null,
-            json!(["id"]),
-            json!(2),
+            json!([{"do":"where","all":[["ge",["col",0],["int","-1"]],
+                ["not",["or",["eq",["col",0],["int","4"]],["not",["col",3]]]]]},
+                {"do":"limit","rows":2}, keys()]),
         );
         assert_eq!(
-            data(&app, "query.collect", filtered.clone()).await,
+            rows(&data(&app, "query.collect", filtered.clone()).await),
             json!([{"id":-1},{"id":0}])
         );
         assert_eq!(data(&app, "query.count", filtered).await, json!(2));
-        let zero = query(
+        let zero = plan(
             &id,
-            json!({"op":"eq","column":"rank","value":-0.0}),
-            Value::Null,
-            Value::Null,
-            Value::Null,
+            json!([{"do":"where","all":[["eq",["col",1],["float",-0.0]]]}]),
         );
         assert_eq!(data(&app, "query.count", zero).await, json!(3));
 
@@ -274,13 +272,7 @@ async fn o01_o03_o04_o07_o08_o10_pool_path_thirteen_operations_types_order_confl
             data(&app, "table.delete", json!({"table_id":id,"key":3})).await,
             json!(false)
         );
-        let point = query(
-            &id,
-            json!({"op":"eq","column":"id","value":-1}),
-            Value::Null,
-            Value::Null,
-            Value::Null,
-        );
+        let point = plan(&id, json!([{"do":"where","all":[["eq",["col",0],["int","-1"]]]}]));
         let explanation = data(&app, "query.explain", point.clone()).await;
         assert!(
             explanation
@@ -290,7 +282,7 @@ async fn o01_o03_o04_o07_o08_o10_pool_path_thirteen_operations_types_order_confl
             "{explanation}"
         );
         assert_eq!(
-            data(&app, "query.collect", point).await,
+            rows(&data(&app, "query.collect", point).await),
             json!([row(-1, 0.0, "changed")])
         );
 
@@ -299,9 +291,7 @@ async fn o01_o03_o04_o07_o08_o10_pool_path_thirteen_operations_types_order_confl
             refused(
                 &app,
                 "table.insert_many",
-                json!({"table_id":id,"rows":[
-                    row(2, 0.0, "prefix"), row(4, 0.0, "conflict"),
-                ]})
+                insert_many(&id, json!([row(2, 0.0, "prefix"), row(4, 0.0, "conflict")]))
             )
             .await,
             json!("conflict")
@@ -333,12 +323,7 @@ async fn o01_o03_o04_o07_o08_o10_pool_path_thirteen_operations_types_order_confl
             Value::Null
         );
         assert_eq!(
-            data(
-                &app,
-                "query.count",
-                query(&id, Value::Null, Value::Null, Value::Null, Value::Null)
-            )
-            .await,
+            data(&app, "query.count", plan(&id, json!([]))).await,
             json!(6)
         );
 
@@ -365,7 +350,7 @@ async fn o01_o03_o04_o07_o08_o10_pool_path_thirteen_operations_types_order_confl
 /// Replaces `o21_growth_past_old_row_and_byte_limits_is_streamed_and_survives_reopen`
 /// and the database-binding half of `o07_o08_o10_atomic_conflicts_stable_replays_and_database_binding`:
 /// one table grows past 100,000 rows and 64 MiB through the pool path, keeps exact
-/// count/get/range semantics after a cold restart, and still bounds collected results.
+/// count/get/range semantics after a cold restart, and gives a large result in parts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "O21 growth takes 15-30 minutes in a debug build; run with --ignored --exact"]
 async fn o10_o21_pool_path_growth_past_old_row_and_byte_limits_survives_cold_restart() {
@@ -384,13 +369,13 @@ async fn o10_o21_pool_path_growth_past_old_row_and_byte_limits_survives_cold_res
         let total = 110_001_i64;
         let mut overloaded = 0_u64;
         for first in (0..total).step_by(5000) {
-            let rows: Vec<_> = (first..(first + 5000).min(total))
+            let batch: Value = (first..(first + 5000).min(total))
                 .map(|key| row(key, (key % 7) as f64, &text))
                 .collect();
             // Admission sheds load with a not-applied 429 while earlier batches
             // still hold replica queue bytes; a client resubmits the same identity.
             let request_id = nabedra_rt::ids::uuid_v4();
-            let payload = json!({"table_id":id,"rows":rows});
+            let payload = insert_many(&id, batch);
             let reply = loop {
                 let (status, reply) =
                     send(&app, request_id, "table.insert_many", payload.clone()).await;
@@ -445,31 +430,42 @@ async fn o10_o21_pool_path_growth_past_old_row_and_byte_limits_survives_cold_res
             data(&app, "table.get", json!({"table_id":id,"key":100_000})).await,
             row(100_000, 5.0, &text)
         );
-        let all = query(&id, Value::Null, Value::Null, Value::Null, Value::Null);
+        let all = plan(&id, json!([]));
         assert_eq!(data(&app, "query.count", all.clone()).await, json!(total));
         eprintln!("O21 full count after {} ms", nabedra_rt::time::elapsed(started).as_millis());
-        assert_eq!(
-            refused(&app, "query.collect", all).await,
-            json!("limit_exceeded")
-        );
+        // Every row comes once and in order, in parts that each fit in an answer.
+        let (mut part, mut parts, mut seen) = (all, 0, 0_i64);
+        loop {
+            let answer = data(&app, "query.collect", part).await;
+            for key in answer["values"][0].as_array().unwrap() {
+                assert_eq!(*key, json!(seen));
+                seen += 1;
+            }
+            parts += 1;
+            if answer["next"].is_null() {
+                break;
+            }
+            part = json!({"next":answer["next"]});
+        }
+        assert_eq!(seen, total);
+        assert!(parts > 1);
+        eprintln!("O21 {parts} parts after {} ms", nabedra_rt::time::elapsed(started).as_millis());
         assert_eq!(
             data(
                 &app,
                 "query.count",
-                query(&id, Value::Null, Value::Null, Value::Null, json!(100_001))
+                plan(&id, json!([{"do":"limit","rows":100_001}]))
             )
             .await,
             json!(100_001)
         );
-        let range = query(
+        let range = plan(
             &id,
-            json!({"op":"ge","column":"id","value":100_000}),
-            Value::Null,
-            json!(["id"]),
-            json!(3),
+            json!([{"do":"where","all":[["ge",["col",0],["int","100000"]]]},
+                {"do":"limit","rows":3}, keys()]),
         );
         assert_eq!(
-            data(&app, "query.collect", range).await,
+            rows(&data(&app, "query.collect", range).await),
             json!([{"id":100_000},{"id":100_001},{"id":100_002}])
         );
         runtime.drain().await.unwrap();

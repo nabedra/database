@@ -33,6 +33,14 @@ impl Schema {
         })
     }
 
+    /// The same columns in the same order, in a table that speaks the `columns` form.
+    pub fn into_declared(self) -> Self {
+        Self {
+            declared: true,
+            ..self
+        }
+    }
+
     /// Whether the table speaks the `columns` form.
     pub fn is_declared(&self) -> bool {
         self.declared

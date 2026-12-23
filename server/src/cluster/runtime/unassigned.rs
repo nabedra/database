@@ -82,17 +82,33 @@ impl Api {
         .await;
     }
 
-    pub(super) async fn probe_starting_workers(
+    pub(super) async fn join_starting(
         &self,
         base: LoadedControl,
         stop: &tokio::sync::watch::Receiver<bool>,
     ) {
+        let root = base.root();
+        if root.scheduler.coordinator_node.is_some() {
+            let _ = self.join_waiting(&base).await;
+            return;
+        }
+        // Existing Ready holders may own this run's queue. The vacant
+        // repair task first authenticates those copies or retires stale
+        // registrations. A Starting worker cannot skip the join seal.
+        if !crate::node::queue_runtime::members(root).is_empty() {
+            return;
+        }
         let _ = probe_member_groups(
             base,
             ProbeMembers::StartingRegistrations,
             || *stop.borrow(),
             || self.load(),
-            |base, member| async move { self.probe(&base, member).await },
+            |base, member| async move {
+                if base.root().scheduler.coordinator_node.is_some() {
+                    return Err(unavailable());
+                }
+                self.probe_unassigned(&base, member).await
+            },
         )
         .await;
     }
@@ -123,8 +139,7 @@ impl ProbeMembers {
     fn width(self) -> usize {
         match self {
             Self::VacantHolders => 4,
-            // A warm registration may briefly seal the live scheduler's
-            // queue while copying it. Keep those probes serialized.
+            // Only one of them can fill the vacancy. The others then copy its queue.
             Self::StartingRegistrations => 1,
         }
     }

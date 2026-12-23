@@ -362,7 +362,7 @@ impl Peers<'_> {
         let view = self
             .worker
             .remote_scheduler
-            .view(&root)
+            .view(&root, self.worker.seat.as_ref())
             .inspect_err(|error| {
                 job.count_failure("coordinator_placement_view", error.code);
             })?;
@@ -821,6 +821,9 @@ async fn mutate(
     if let Operation::Create(payload) = &request.operation {
         return create(peers, storage, &request, bytes, &binding, budget, payload).await;
     }
+    if let Operation::Save(payload) = &request.operation {
+        return save(peers, storage, &request, bytes, lease, &binding, payload).await;
+    }
     let id = binding.table_id();
     let operation = &request.operation;
     for attempt in 1..=CAS_ATTEMPTS {
@@ -871,6 +874,55 @@ async fn mutate(
         }
     }
     Err(unknown())
+}
+
+async fn save(
+    peers: &Peers<'_>,
+    storage: &DataStorage,
+    request: &Request,
+    bytes: &[u8],
+    lease: &mut PayloadLease,
+    binding: &TableRequestBinding,
+    payload: &protocol::SavePayload,
+) -> Result<EncodedResponse> {
+    use super::queue_runtime::{pin_at_one_moment, plan_tables, release_pin};
+    let pins = pin_at_one_moment(storage, &plan_tables(payload.plan.plan()), |table| {
+        storage.pin_table_reader(table, peers.fence, nabedra_rt::ids::uuid_v4())
+    })
+    .await?;
+    let answer = async {
+        let scans = Scans {
+            peers,
+            pins: &pins,
+            source: peers
+                .worker
+                .owners
+                .fork_source(lease)
+                .map_err(owner_error)?,
+        };
+        let guard = || -> std::pin::Pin<Box<dyn Future<Output = _> + Send + '_>> {
+            Box::pin(peers.current())
+        };
+        let save = engine::Save {
+            store: peers.data.storage(),
+            pool: &peers.worker.cpu,
+            target: partition_size(peers)?,
+            fence: peers.fence,
+            others: Some(&scans),
+            guard: &guard,
+        };
+        Box::pin(save.save(request, bytes, payload, binding, &pins)).await
+    }
+    .await;
+    for pin in &pins {
+        release_pin(storage, pin.snapshot().descriptor.id, pin.pin_id()).await;
+    }
+    answer
+}
+
+fn partition_size(peers: &Peers<'_>) -> Result<crate::partition_size::PartitionSize> {
+    let template = &peers.worker.ready.prepared.input.value.template;
+    template.partition_size.parse().map_err(|_| invalid())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1060,7 +1112,11 @@ async fn get(
     if snapshot::is_large(table, &shard.file) {
         let (store, pool) = (peers.data.storage(), &peers.worker.cpu);
         let row = engine::plan::one_row(&store, pool, table, &shard, payload.key).await?;
-        return Ok(response::encode_success(id, &ExecuteResult::Row(row), false));
+        return Ok(response::encode_success(
+            id,
+            &ExecuteResult::Row(row),
+            false,
+        ));
     }
     let task = Task::Get {
         file: shard.file.into(),
@@ -1110,7 +1166,8 @@ impl Scans<'_> {
         let peers = self.peers;
         let mut away = Away::default();
         let root = peers.worker.root().await?;
-        let nodes = peers.worker.remote_scheduler.view(&root)?.nodes;
+        let seat = peers.worker.seat.as_ref();
+        let nodes = peers.worker.remote_scheduler.view(&root, seat)?.nodes;
         if nodes.len() < 2 {
             return Ok(away);
         }
@@ -1208,16 +1265,7 @@ async fn write_shards(
     let index =
         engine::open_accounted_index(storage, &peers.worker.cpu, table.id, &snapshot.index, false)
             .await?;
-    let target: crate::partition_size::PartitionSize = peers
-        .worker
-        .ready
-        .prepared
-        .input
-        .value
-        .template
-        .partition_size
-        .parse()
-        .map_err(|_| invalid())?;
+    let target = partition_size(peers)?;
     let (tasks, batch_len) = plan_write(&index, table, operation, target.bytes() as u64).await?;
     drop(index);
     if tasks.is_empty() {

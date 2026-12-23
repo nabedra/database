@@ -526,28 +526,28 @@ async fn u02_m02_real_process_full_protocol_body_copies_and_joins_with_default_t
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn u02_real_transport_preserves_maximum_logical_predicate_depth_and_rejects_one_over() {
+async fn u02_real_transport_preserves_maximum_expression_depth_and_rejects_one_over() {
     timeout(Duration::from_secs(35),async {
         let cluster=Cluster::new(false).await;
         let make=|id:Uuid,depth:usize| {
-            let mut predicate=serde_json::json!({"op":"eq","column":"id","value":"needle"});
-            for _ in 1..depth {predicate=serde_json::json!({"op":"and","args":[predicate]});}
-            serde_json::json!({"request_id":id,"operation":"query.count","payload":{
-                "table_id":Uuid::from_u128(99),"query":{"select":null,"filter":predicate,"group_by":null,"aggregates":null,"order_by":null,"limit":null}}}).to_string()
+            let mut condition=serde_json::json!(["is_null",["col",0]]);
+            for _ in 2..depth {condition=serde_json::json!(["not",condition]);}
+            serde_json::json!({"request_id":id,"operation":"query.count","payload":{"plan":{
+                "version":2,"from":{"table":Uuid::from_u128(99)},"steps":[{"do":"where","all":[condition]}]}}}).to_string()
         };
         let valid=Uuid::new_v4();
-        let raw=make(valid,nabedra_database_server::protocol::MAX_PREDICATE_DEPTH);
+        let raw=make(valid,nabedra_protocol::plan::MAX_EXPRESSION_DEPTH);
         assert_eq!(cluster.processes[0].ok(Admin::Admit{body:raw.clone()}).await["status"],202);
         let copied=cluster.processes[1].ok(Admin::Inspect{request_id:valid,run_id:None}).await;
         assert_eq!(copied["body"],raw); assert_eq!(copied["accepted"],true);
         let target=WorkerIdentity::from(&cluster.processes[1].config.local);
         assert_eq!(cluster.processes[0].ok(Admin::PeerState{target,request_id:valid}).await["state"]["request_id"],valid.to_string());
         let excessive=Uuid::new_v4();
-        let rejected=cluster.processes[0].call(Admin::Admit{body:make(excessive,nabedra_database_server::protocol::MAX_PREDICATE_DEPTH+1)}).await;
+        let rejected=cluster.processes[0].call(Admin::Admit{body:make(excessive,nabedra_protocol::plan::MAX_EXPRESSION_DEPTH+1)}).await;
         assert_eq!(rejected["error"]["code"],"validation_error");
         for process in &cluster.processes {
             assert!(process.ok(Admin::Inspect{request_id:excessive,run_id:None}).await["record"].is_null());
         }
-        println!("queue_process: U02 logical predicate depth32 copied over real mTLS; depth33 rejected before queue installation");
+        println!("queue_process: U02 an expression 64 deep copied over real mTLS; one 65 deep rejected before queue installation");
     }).await.expect("bounded predicate process fixture");
 }

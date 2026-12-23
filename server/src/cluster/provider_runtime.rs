@@ -477,30 +477,7 @@ impl Api {
                         && Some(n.node_id) != root.scheduler.coordinator_node
                 }) {
                     let node_id = node.node_id;
-                    let Reply::Joined { token } = self.queue_call(Command::Seal).await? else {
-                        return Err(unavailable());
-                    };
-                    let candidate = drain::begin_drain(
-                        root,
-                        owner,
-                        node_id,
-                        ids::uuid_v4(),
-                        now_ms(),
-                        ids::uuid_v4(),
-                    )
-                    .map_err(|_| unavailable())?;
-                    let changed = match candidate {
-                        drain::DrainPlan::Change(c) => self
-                            .drain_publish(loaded, c)
-                            .await
-                            .and_then(exact)
-                            .map(|_| ()),
-                        drain::DrainPlan::Existing(_) => Ok(()),
-                    };
-                    // Unseal only after every survivor acknowledged its complete copy.
-                    let unsealed = self.queue_call(Command::Unseal { token }).await;
-                    changed?;
-                    unsealed?;
+                    self.drain_holder(loaded, owner, node_id).await?;
                 }
             } else if eligible.len() == 1
                 && root.policy.mode == PolicyMode::Fixed
@@ -531,24 +508,7 @@ impl Api {
                     self.queue_call(Command::Unseal { token }).await?;
                     return Ok(());
                 };
-                let plan = drain::begin_drain(
-                    root,
-                    owner,
-                    node_id,
-                    ids::uuid_v4(),
-                    now_ms(),
-                    ids::uuid_v4(),
-                )
-                .map_err(|_| unavailable())?;
-                let changed = match plan {
-                    drain::DrainPlan::Change(c) => self
-                        .drain_publish(loaded, c)
-                        .await
-                        .and_then(exact)
-                        .map(|_| ()),
-                    drain::DrainPlan::Existing(_) => Ok(()),
-                };
-                if let Err(error) = changed {
+                if let Err(error) = self.drain_now(loaded, owner, node_id).await {
                     let _ = self.queue_call(Command::Unseal { token }).await;
                     return Err(error);
                 }
@@ -557,6 +517,48 @@ impl Api {
             }
         }
         Ok(())
+    }
+
+    /// Starts to drain a queue holder that is not the coordinator.
+    pub(super) async fn drain_holder(
+        &self,
+        loaded: LoadedControl,
+        owner: Owner,
+        node_id: Uuid,
+    ) -> Result<()> {
+        let Reply::Joined { token } = self.queue_call(Command::Seal).await? else {
+            return Err(unavailable());
+        };
+        let changed = self.drain_now(loaded, owner, node_id).await;
+        // The survivors keep the copies that they have. The queue goes on without the other one.
+        let unsealed = self.queue_call(Command::Unseal { token }).await;
+        changed?;
+        unsealed.map(|_| ())
+    }
+
+    pub(super) async fn drain_now(
+        &self,
+        loaded: LoadedControl,
+        owner: Owner,
+        node_id: Uuid,
+    ) -> Result<()> {
+        let plan = drain::begin_drain(
+            loaded.root(),
+            owner,
+            node_id,
+            ids::uuid_v4(),
+            now_ms(),
+            ids::uuid_v4(),
+        )
+        .map_err(|_| unavailable())?;
+        match plan {
+            drain::DrainPlan::Change(c) => self
+                .drain_publish(loaded, c)
+                .await
+                .and_then(exact)
+                .map(|_| ()),
+            drain::DrainPlan::Existing(_) => Ok(()),
+        }
     }
 
     async fn provider_drain(&self, node_id: Uuid) -> Result<()> {

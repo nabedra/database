@@ -1,6 +1,5 @@
 //! RF3 queue copies and authenticated witnesses over the worker transport.
 
-use serde::{Deserialize, Serialize};
 use super::*;
 use crate::oltp::pool::ChargedBytes;
 use crate::{
@@ -15,6 +14,7 @@ use crate::{
     protocol::{self, Key, Operation},
 };
 use futures_util::{StreamExt, stream::FuturesUnordered};
+use nabedra_rt::time::{Instant, sleep, timeout_at};
 use scoped_store::{
     PreparedScopedPayload, PreparedScopedTerminal, PreparedScopedTransfer, ScopedAdmissionPermit,
     ScopedCopyAck, ScopedCopyQuorum, ScopedCopyStamp, ScopedLocalEpoch, ScopedQueueStore,
@@ -22,9 +22,9 @@ use scoped_store::{
     placement_digest, scoped_inventory, validate_scoped_payload_header,
     validate_scoped_terminal_header,
 };
+use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::{future::Future, time::Duration};
-use nabedra_rt::time::{Instant, sleep, timeout_at};
 
 pub(super) struct ScopedPayloadReaders {
     pub(super) rpc_group: GroupIdentity,
@@ -1305,8 +1305,7 @@ impl QueueEndpoint {
         let current = self
             .scoped_payload_placement(session, scope, record.payload_header())
             .await?;
-        scoped_store::validate_terminal_repair(&record, &current)
-            .map_err(QueueError::protocol)?;
+        scoped_store::validate_terminal_repair(&record, &current).map_err(QueueError::protocol)?;
         let (_, _, section_lengths) = record.terminal_claim().map_err(QueueError::protocol)?;
         Ok(ReceivePlan {
             class: TrafficClass::QueueData,

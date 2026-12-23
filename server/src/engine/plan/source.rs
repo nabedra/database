@@ -9,7 +9,10 @@ use crate::{
     protocol::{ErrorCode, Key, Outcome, ProtocolError, Row, TableDescriptor},
     scheduling::MemoryCharge,
     snapshot::{ColumnFile, Ending},
-    storage::{IndexedShard, KeyRange, ObjectKey, ObjectStore, ReaderPin, Storage, StorageError, TableSnapshot},
+    storage::{
+        IndexedShard, KeyRange, ObjectKey, ObjectStore, ReaderPin, Storage, StorageError,
+        TableSnapshot,
+    },
     worker_pool::WorkerPool,
 };
 use bytes::Bytes;
@@ -264,10 +267,7 @@ pub(crate) async fn one_row<B: ObjectStore, S: Store<B>>(
     let first = vec![ending(size)];
     let more: More = more;
     let came = gather(store, table.id, shard, Pieces::of(size), first, Some(more)).await?;
-    let opened = opened
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .take();
+    let opened = opened.lock().unwrap_or_else(PoisonError::into_inner).take();
     let (table, shard, kept) = (table.clone(), shard.clone(), store.kept().cloned());
     let bytes = charge.bytes();
     pool.submit_buffered(request, 1, vec![charge], bytes, move |_, _| {

@@ -384,9 +384,8 @@ impl WorkerPool {
             work();
             Ok(())
         });
-        let polled = std::pin::pin!(tokio::task::unconstrained(submitted)).poll(
-            &mut std::task::Context::from_waker(std::task::Waker::noop()),
-        );
+        let polled = std::pin::pin!(tokio::task::unconstrained(submitted))
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
         matches!(polled, std::task::Poll::Ready(Ok(_)))
     }
     pub async fn submit_precharged<T, F>(

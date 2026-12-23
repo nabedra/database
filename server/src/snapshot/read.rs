@@ -1,10 +1,14 @@
 use super::{
     budget::{self, Decoded},
     check_envelope, footer, key_ref, limit, logical_field, range_contains, row_base, scalar,
-    stored, stored_validation, sums::Sums,
+    stored, stored_validation,
+    sums::Sums,
 };
 use crate::{
-    columns::{self, pieces::{self, Pieces}},
+    columns::{
+        self,
+        pieces::{self, Pieces},
+    },
     protocol::{self, ColumnId, ProtocolError, Row, TableDescriptor},
     storage::PartitionFile,
 };
@@ -464,7 +468,11 @@ impl ColumnFile {
     pub(crate) fn with(&self, more: &Pieces) -> Result<Self, ProtocolError> {
         let mut file = self.clone();
         for (start, bytes) in more.parts() {
-            if !self.sums.as_ref().is_some_and(|sums| sums.matches(*start, bytes)) {
+            if !self
+                .sums
+                .as_ref()
+                .is_some_and(|sums| sums.matches(*start, bytes))
+            {
                 return Err(stored());
             }
             file.pieces.add(*start, bytes.clone());

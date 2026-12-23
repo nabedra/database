@@ -30,8 +30,9 @@ sys.path[:0] = [str(ROOT / 'scripts'), str(ROOT / 'orm/python/src')]
 from acceptance_nodes import announcement
 from acceptance_nabedra import child_pids, reaped
 from acceptance_oltp import RESOURCES_TEST_EXE, TRANSPORT_TEST_EXE, native_assertion_targets
-from nabedra import Database
+from nabedra import Database, col
 from nabedra._cli_config import protected_write
+from oltp_tables import create_table, open_table, plain
 from oltp_direct_cluster import Http, IDENTITY_FIELDS, Rf3Cluster, WORKERS, call, operation, write_json
 from oltp_process import Server, raw, terminal
 
@@ -102,7 +103,7 @@ def exact_receipt(exchange, run, request, result, timeout=60, *, allow_lane_over
                     error = dict(code='overloaded', message=message, outcome='not_applied')
                     assert body == dict(expected, state='failed', result=None, error=error), body
                 else:
-                    assert body == expected, body
+                    assert dict(body, result=plain(body['result'])) == expected, body
                 return body
             assert body['state'] in ('queued', 'running', 'committing', 'reconciling'), body
             assert body == dict(expected, state=body['state'], result=None), body
@@ -283,10 +284,10 @@ def retirement_and_committed_cold_replay(binary):
             server.start()
             db = Database(url=server.url, token=server.token, database=server.database)
             create = dict(request_id=str(uuid.uuid4()), operation='table.create',
-                payload=dict(name='durable', schema={'id': 'utf8', 'value': 'int64'}, key='id', format='parquet'))
+                payload=dict(name='durable', columns=[['id', 'text'], ['value', 'int']], key='id', format='parquet'))
             status, original = raw(server.url, '/v1/operations', create, token=server.token)
             assert status == 200, original
-            table = db.table('durable')
+            table = open_table(db, 'durable')
             table.insert({'id': 'one', 'value': 7})
             read = dict(request_id=str(uuid.uuid4()), operation='table.get', payload=dict(table_id=table.id, key='one'))
             status, accepted = raw(server.url, '/v1/requests', read, token=server.token)
@@ -313,7 +314,7 @@ def retirement_and_committed_cold_replay(binary):
             assert server.run_id != previous
             assert raw(server.url, '/v1/operations', create, token=server.token) == (200, original)
             db = Database(url=server.url, token=server.token, database=server.database)
-            assert db.table('durable').get('one') == {'id': 'one', 'value': 7}
+            assert open_table(db, 'durable').get('one') == {'id': 'one', 'value': 7}
             assert raw(server.url, '/v1/requests', read, token=server.token)[0] == 404
         finally:
             server.stop()
@@ -324,7 +325,7 @@ def cli_supervisor(binary):
     with tempfile.TemporaryDirectory(prefix='nabedra-public-cli-') as directory:
         with RuntimeServer(binary, directory, cli=True) as server:
             db = Database(url=server.url, token=server.token, database=server.database)
-            table = db.create_table('cli', {'id': str, 'value': int}, key='id')
+            table = create_table(db, 'cli', {'id': str, 'value': int}, key='id')
             table.insert({'id': 'one', 'value': 1})
             assert table.get('one') == {'id': 'one', 'value': 1}
             assert raw(server.url, '/v1/runtime/stats', token='invalid')[0] == 401
@@ -422,7 +423,7 @@ def gateway_process(binary):
             gateway_stats = gateway.stats()
             assert gateway_stats['queue']['accepted_records'] == 0, gateway_stats
             db = Database(url=gateway.url, token=worker.token, database='test', timeout=20)
-            table = db.create_table('gateway', {'id': str, 'value': int}, key='id')
+            table = create_table(db, 'gateway', {'id': str, 'value': int}, key='id')
             table.insert({'id': 'one', 'value': 7})
             assert table.get('one') == {'id': 'one', 'value': 7}
             first = db.submit('table.get', dict(table_id=table.id, key='one')).wait(timeout=20)
@@ -459,13 +460,13 @@ def gateway_process(binary):
                 operation='api.enroll', payload=dict(expected=old_identity, next=api)), token=auth['admin_token'])
             assert status == 200, rotated
             direct = Database(url=worker.url, token=worker.token, database='test', timeout=20)
-            direct.table('gateway').update('one', {'value': 9})
+            open_table(direct, 'gateway').update('one', {'value': 9})
             gateway.start()
             assert gateway.run_id == previous_run == worker.run_id
             restarted = Database(url=gateway.url, token=worker.token, database='test', timeout=20)
             recovered = restarted.receipt(pending.run_id, pending.request_id).wait(timeout=20)
             assert recovered.result == {'id': 'one', 'value': 7}, recovered.result
-            assert restarted.table('gateway').get('one') == {'id': 'one', 'value': 9}
+            assert open_table(restarted, 'gateway').get('one') == {'id': 'one', 'value': 9}
             assert not list(gateway_root.rglob('CURRENT')), 'API opened a local data pool'
             print(json.dumps(dict(variation='api-only-kill-enrollment-cas-restart', status='passed',
                 same_worker_run=True, original_result=True, api_has_data_pool=False)), flush=True)
@@ -501,11 +502,11 @@ def snapshot_log_pressure(binary):
         try:
             server.start()
             db = Database(url=server.url, token='test-token', database='test', timeout=20)
-            table = db.create_table('log_pressure', {'id': str, 'value': int}, key='id')
+            table = create_table(db, 'log_pressure', {'id': str, 'value': int}, key='id')
             for number in range(200):
                 table.insert({'id': str(number), 'value': number})
                 assert table.delete(str(number)) is True
-            assert table.query().count() == 0
+            assert table.count() == 0
             table.drop()
             assert db.tables() == []
             status, stats = raw(server.url, '/v1/runtime/stats')
@@ -827,7 +828,7 @@ def queue_survival(binary, test_executable):
         directories = [cluster.barrier_dir(name) for name in WORKERS]
         db = Database(cluster.api_urls['api1'], cluster.auth['data_token'], database='test',
                       ca_file=str(cluster.ca), timeout=30)
-        table = db.create_table('same_run', {'id': str, 'value': int}, key='id')
+        table = create_table(db, 'same_run', {'id': str, 'value': int}, key='id')
         original_row = dict(id='seed', value=1)
         table.insert(original_row)
         read = operation('table.get', dict(table_id=table.id, key='seed'))
@@ -945,12 +946,12 @@ def queue_survival(binary, test_executable):
                     release(directory, request)
             exact_receipt(restored.exchange, run, read, original_row)
             exact_receipt(restored.exchange, run, mutation, None)
-        recovered = Database(cluster.api_urls['api2'], cluster.auth['data_token'], database='test',
-                             ca_file=str(cluster.ca), timeout=30).table('same_run')
+        recovered = open_table(Database(cluster.api_urls['api2'], cluster.auth['data_token'], database='test',
+                             ca_file=str(cluster.ca), timeout=30), 'same_run')
         assert recovered.get('seed') == dict(id='seed', value=2)
         assert recovered.get('once') == dict(id='once', value=3)
         assert recovered.get('no_quorum') is None
-        assert recovered.query().count() == 2
+        assert recovered.count() == 2
         prepare_rolling_restart(cluster, owner, survivor)
         launch_retained(cluster, owner)
         same_run_ready(cluster, run, WORKERS, 3)
@@ -1004,7 +1005,7 @@ def disk_pressure_settlement(test_executable):
         try:
             with server, closing(Http(server.url, server.token)) as client:
                 db = Database(server.url, server.token, database='test', timeout=30)
-                table = db.create_table('disk_pressure', {'id': str, 'value': int}, key='id')
+                table = create_table(db, 'disk_pressure', {'id': str, 'value': int}, key='id')
                 commit, abort = [operation('table.insert', dict(table_id=table.id, row=dict(id=key, value=1)))
                                  for key in ('commit', 'abort')]
                 gates(server.root, [(commit, 'prepared'), (abort, 'prepared')])
@@ -1051,7 +1052,7 @@ def disk_pressure_settlement(test_executable):
                     assert table.get('commit') == dict(id='commit', value=1)
                     assert table.get('abort') is None
                     assert table.get('blocked') is None
-                    assert table.query().count() == 1
+                    assert table.count() == 1
                     table.drop()
                     assert db.tables() == []
                     queue = server.stats()['queue']
@@ -1073,11 +1074,10 @@ def load_conservation(test_executable):
         server.execution.update(max_pending_requests=64, result_retention_ms=600_000)
         with server:
             db = Database(server.url, server.token, database='test', timeout=30)
-            source = db.create_table('stable', {'id': int, 'value': int}, key='id')
-            output = db.create_table('writes', {'id': int, 'value': int}, key='id')
+            source = create_table(db, 'stable', {'id': int, 'value': int}, key='id')
+            output = create_table(db, 'writes', {'id': int, 'value': int}, key='id')
             rows = [dict(id=index, value=index * 2) for index in range(256)]
             assert source.insert_many(rows) == len(rows)
-            query = dict(select=None, filter=None, group_by=None, aggregates=None, order_by=None, limit=None)
             jobs = []
             for index in range(1000):
                 if index % 8 == 0:
@@ -1089,7 +1089,7 @@ def load_conservation(test_executable):
                     request = operation('table.get', dict(table_id=source.id, key=row['id']))
                     expected = row
                 else:
-                    request = operation('query.count', dict(table_id=source.id, query=query))
+                    request = operation('query.count', source.plan())
                     expected = len(rows)
                 jobs.append((index, request, expected))
             baseline = server.stats()['queue']
@@ -1170,7 +1170,7 @@ def load_conservation(test_executable):
             assert {request['operation'] for request in succeeded} == {'table.insert', 'table.get', 'query.count'}
             expected_rows = [request['payload']['row'] for request in succeeded
                              if request['operation'] == 'table.insert']
-            assert output.query().order_by('id').collect() == expected_rows
+            assert output.order_by(col.id).collect() == expected_rows
             rss_high_water = None
             proc_status = Path(f'/proc/{server.process.pid}/status')
             if proc_status.is_file():
@@ -1188,7 +1188,7 @@ def simultaneous_admission(binary, test_executable):
         directories = [cluster.barrier_dir(name) for name in WORKERS]
         db = Database(cluster.api_urls['api1'], cluster.auth['data_token'], database='test',
                       ca_file=str(cluster.ca), timeout=30)
-        table = db.create_table('ids', {'id': str, 'value': int}, key='id')
+        table = create_table(db, 'ids', {'id': str, 'value': int}, key='id')
         request = operation('table.insert', dict(table_id=table.id, row=dict(id='one', value=8)))
         for directory in directories:
             gates(directory, [(request, 'queued')])
@@ -1224,7 +1224,7 @@ def simultaneous_admission(binary, test_executable):
             exact_receipt(client.exchange, run, request, None)
             assert table.get('one') == dict(id='one', value=8)
             assert table.get('wrong') is None
-            assert table.query().count() == 1
+            assert table.count() == 1
         assert (owner / f"attempts-{request['request_id']}").read_text().splitlines() == [
             'queued', 'observation-refused']
         decision = json.loads((owner / f"decision-{request['request_id']}.json").read_text())
@@ -1321,13 +1321,12 @@ def reservation_reply_loss(cluster, owner, table):
         exact_receipt(client.exchange, cluster.run_id, request, None)
     db = Database(cluster.api_urls['api2'], cluster.auth['data_token'], database='test',
                   ca_file=str(cluster.ca), timeout=30)
-    assert db.table('ids').query().order_by('id').collect() == [dict(id='one', value=8), dict(id='reserved', value=11)]
+    assert open_table(db, 'ids').order_by(col.id).collect() == [dict(id='one', value=8), dict(id='reserved', value=11)]
     evidence('O13', 'lost-reservation-reply', fields=sorted(reservation), original_run=reservation['original_run'])
 
 
 def transient_receipt_observation(cluster, owner, table, *, exhaust=False):
-    query = dict(select=None, filter=None, group_by=None, aggregates=None, order_by=None, limit=None)
-    request = operation('query.count', dict(table_id=table.id, query=query))
+    request = operation('query.count', table.plan())
     request_id = request['request_id']
     gates(owner, [(request, 'observation-refused')])
     fault_prefix = 'lose-all-observations' if exhaust else 'lose-observation'
@@ -1461,7 +1460,7 @@ def rf1_direct_recovery(test_executable):
         with server:
             assert wait_direct_active(server)['direct_oltp'] == DIRECT
             db = Database(server.url, server.token, database='test', timeout=30)
-            table = db.create_table('cold_direct', {'id': str, 'value': int}, key='id')
+            table = create_table(db, 'cold_direct', {'id': str, 'value': int}, key='id')
             writes = direct_writes(table.id)
             if not writes:
                 table.insert(dict(id='rollback', value=4))
@@ -1473,11 +1472,11 @@ def rf1_direct_recovery(test_executable):
             server.start(cold_start=True)
             assert server.run_id != old_run
             assert wait_direct_active(server)['direct_oltp'] == DIRECT
-            table = Database(server.url, server.token, database='test', timeout=30).table('cold_direct')
+            table = open_table(Database(server.url, server.token, database='test', timeout=30), 'cold_direct')
             with closing(Http(server.url, server.token)) as client:
                 assert_direct_recovery(client.exchange, table, old_run, writes,
                                        lambda: (server.stats().get('direct') or {}).get('entries_proposed', 0))
-            assert table.query().count() == 1
+            assert table.count() == 1
             if not writes:
                 assert table.get('rollback') == dict(id='rollback', value=4)
 
@@ -1492,7 +1491,7 @@ def rf3_cold_recovery(binary, test_executable):
         assert all(status['direct_oltp'] == DIRECT for status in cluster.wait_direct_active().values())
         db = Database(cluster.api_urls['api1'], cluster.auth['data_token'], database='test',
                       ca_file=str(cluster.ca), timeout=30)
-        table = db.create_table('cold_rf3', {'id': str, 'value': int}, key='id')
+        table = create_table(db, 'cold_rf3', {'id': str, 'value': int}, key='id')
         queued = {stage: operation('table.insert', dict(table_id=table.id, row=dict(id=stage, value=index)))
                   for index, stage in enumerate(('queued', 'prepared', 'committed'), start=1)}
         writes = direct_writes(table.id)
@@ -1548,8 +1547,8 @@ def rf3_cold_recovery(binary, test_executable):
         cluster.apis['api1'].stop()
         cluster.start_api('api1', DIRECT)
         assert all(status['direct_oltp'] == DIRECT for status in cluster.wait_direct_active().values())
-        table = Database(cluster.api_urls['api1'], cluster.auth['data_token'], database='test',
-                         ca_file=str(cluster.ca), timeout=30).table('cold_rf3')
+        table = open_table(Database(cluster.api_urls['api1'], cluster.auth['data_token'], database='test',
+                         ca_file=str(cluster.ca), timeout=30), 'cold_rf3')
         with closing(gateway(cluster)) as client:
             exact_receipt(client.exchange, run, committed, None)
             assert client.exchange('/v1/operations', committed) == (200, dict(
@@ -1561,7 +1560,7 @@ def rf3_cold_recovery(binary, test_executable):
             assert_direct_recovery(client.exchange, table, run, writes, lambda: sum(
                 (stats.get('direct') or {}).get('entries_proposed', 0)
                 for stats in cluster.all_stats().values()))
-        assert table.query().count() == 1 + bool(writes)
+        assert table.count() == 1 + bool(writes)
         assert table.get('committed') == dict(id='committed', value=3)
         assert table.get('prepared') is table.get('queued') is None
         for stage, request in queued.items():
@@ -1597,7 +1596,7 @@ def failure_boundaries(test_executable):
             try:
                 server.start()
                 db = Database(url=server.url, token=server.token, database='test', timeout=20)
-                table = db.create_table('recovery', {'id': str, 'value': int}, key='id')
+                table = create_table(db, 'recovery', {'id': str, 'value': int}, key='id')
                 table.insert({'id': 'seed', 'value': 1})
                 operation = dict(request_id=server.barrier_request,
                     operation='table.insert' if kind == 'mutation' else 'table.get',
@@ -1622,7 +1621,7 @@ def failure_boundaries(test_executable):
                     server.start(cold_start=True)
                 assert server.run_id != old_run
                 db = Database(url=server.url, token=server.token, database='test', timeout=20)
-                table = db.table('recovery')
+                table = open_table(db, 'recovery')
                 direct = None
                 if kind == 'read':
                     # User decision 2026-11-21 (RV-FINAL M3): a get has no
@@ -1643,7 +1642,7 @@ def failure_boundaries(test_executable):
                     assert status == 404 and receipt['error']['outcome'] == 'unknown', receipt
                     assert 'abandon' in receipt['error']['message'], receipt
                     assert table.get('target') is None
-                    assert table.query().count() == 1
+                    assert table.count() == 1
                     table.insert({'id': 'target', 'value': 9})
                     # The queued path still knows the abandoned id.
                     delayed = raw(server.url, '/v1/requests', operation, token=server.token)
@@ -1657,18 +1656,18 @@ def failure_boundaries(test_executable):
                     status, receipt = raw(server.url, '/v1/requests/' + old_run + '/' + operation['request_id'], token=server.token)
                     assert status == 200 and receipt['state'] == 'succeeded' and receipt.get('result') is None, receipt
                     assert table.get('target') == {'id': 'target', 'value': 7}
-                    assert table.query().count() == 2
+                    assert table.count() == 2
                 else:
                     assert status == 404 and retried['error']['outcome'] == 'unknown', retried
                     assert 'abandon' in retried['error']['message'], retried
                     assert table.get('target') is None
-                    assert table.query().count() == 1
+                    assert table.count() == 1
                     table.insert({'id': 'target', 'value': 9})
                     # The delayed old UUID cannot observe/reexecute the new row.
                     delayed = raw(server.url, '/v1/requests', operation, token=server.token)
                     assert delayed[0] == 404, delayed
                     assert table.get('target') == {'id': 'target', 'value': 9}
-                    assert table.query().count() == 2
+                    assert table.count() == 2
                 # Exclusive lifecycle acquisition must settle and remove the
                 # old prepared/committed holder using authoritative Status.
                 table.drop()
@@ -1694,7 +1693,7 @@ def staged_cold_abandonment(test_executable):
         server.test_executable = str(Path(test_executable).resolve())
         with server:
             db = Database(server.url, server.token, database='test', timeout=20)
-            table = db.create_table('cold_staged', {'id': str, 'value': int}, key='id')
+            table = create_table(db, 'cold_staged', {'id': str, 'value': int}, key='id')
             table.insert({'id': 'seed', 'value': 1})
             request = operation('table.insert', dict(table_id=table.id, row={'id': 'staged', 'value': 2}))
             old_run = server.run_id
@@ -1731,7 +1730,7 @@ def staged_cold_abandonment(test_executable):
             with closing(Http(server.url, server.token)) as client:
                 assert_abandoned(client.exchange(receipt_path(old_run, request)), request)
                 assert_abandoned(client.exchange('/v1/requests', request), request)
-            table = Database(server.url, server.token, database='test', timeout=20).table('cold_staged')
+            table = open_table(Database(server.url, server.token, database='test', timeout=20), 'cold_staged')
             assert table.get('staged') is None
             assert table.get('seed') == {'id': 'seed', 'value': 1}
             attempts = server.root / f"attempts-{request['request_id']}"
@@ -1773,7 +1772,7 @@ def activation_boundary(test_executable):
             try:
                 server.start()
                 db = Database(url=server.url, token=server.token, database='test', timeout=20)
-                table = db.create_table('boundary', {'id': str, 'value': int}, key='id')
+                table = create_table(db, 'boundary', {'id': str, 'value': int}, key='id')
                 # Eligible, before activation: the owner records queued history.
                 table.insert({'id': 'seed', 'value': 1})
                 operation = dict(request_id=server.barrier_request, operation='table.insert',
@@ -1797,20 +1796,20 @@ def activation_boundary(test_executable):
                 capability = wait_direct_active(server)
                 assert capability['history_settling'], capability
                 db = Database(url=server.url, token=server.token, database='test', timeout=20)
-                table = db.table('boundary')
+                table = open_table(db, 'boundary')
                 if variation == 'abandoned':
                     status, retried = raw(server.url, '/v1/operations', operation, token=server.token)
                     assert status == 404 and retried['error']['outcome'] == 'unknown', retried
                     assert 'abandon' in retried['error']['message'], retried
                     assert table.get('target') is None
-                    assert table.query().count() == 1
+                    assert table.count() == 1
                     table.insert({'id': 'target', 'value': 9})
                     delayed = raw(server.url, '/v1/requests', operation, token=server.token)
                     assert delayed[0] == 404, delayed
                     status, again = raw(server.url, '/v1/operations', operation, token=server.token)
                     assert status == 404 and 'abandon' in again['error']['message'], again
                     assert table.get('target') == {'id': 'target', 'value': 9}
-                    assert table.query().count() == 2
+                    assert table.count() == 2
                 else:
                     # The original is still held in flight; its retry joins it.
                     results = {}
@@ -1830,7 +1829,7 @@ def activation_boundary(test_executable):
                     assert status == 409 and conflict['error']['code'] == 'conflict', conflict
                     assert table.get('target') == {'id': 'target', 'value': 7}
                     assert table.get('other') is None
-                    assert table.query().count() == 2
+                    assert table.count() == 2
                 direct = server.stats().get('direct') or {}
                 # Nothing of this history ran directly.
                 assert direct.get('entries_proposed', 0) == 0, direct

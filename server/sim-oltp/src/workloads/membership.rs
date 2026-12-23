@@ -2501,7 +2501,7 @@ fn growth_policy(cluster: &Cluster, salt: u64) -> Value {
 async fn create_probe_table(token: String, id: Uuid) -> WindowAnswer {
     let payload = json!({
         "name": format!("probe_{}", id.simple()),
-        "schema": {"id": "int64", "value": "int64"}, "key": "id", "format": "parquet",
+        "columns": [["id", "int"], ["value", "int"]], "key": "id", "format": "parquet",
     });
     window_answer(
         request(

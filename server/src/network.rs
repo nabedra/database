@@ -12,6 +12,8 @@ use axum_server::{
     Handle,
     tls_rustls::{RustlsAcceptor, RustlsConfig},
 };
+#[cfg(all(feature = "oltp", feature = "sim"))]
+pub(crate) use nabedra_rt::net::AnyListener as ApiListener;
 use std::{future::Future, io};
 #[cfg(feature = "olap")]
 use std::{
@@ -21,15 +23,11 @@ use std::{
 };
 #[cfg(any(test, not(all(feature = "oltp", feature = "sim"))))]
 use tokio::net::TcpListener;
-#[cfg(all(feature = "oltp", feature = "sim"))]
-pub(crate) use nabedra_rt::net::AnyListener as ApiListener;
 #[cfg(not(all(feature = "oltp", feature = "sim")))]
 pub(crate) type ApiListener = TcpListener;
 
 #[cfg(all(feature = "oltp", feature = "sim"))]
 type ApiStream = nabedra_rt::net::Established<tokio::net::TcpStream>;
-#[cfg(not(all(feature = "oltp", feature = "sim")))]
-type ApiStream = tokio::net::TcpStream;
 
 #[cfg(all(feature = "oltp", feature = "sim"))]
 #[derive(Clone)]
@@ -47,7 +45,10 @@ impl axum_server::Address for ApiAddress {
 #[cfg(all(feature = "oltp", feature = "sim"))]
 impl axum_server::AddrListener<ApiStream, ApiAddress> for ApiIncoming {
     async fn bind_to(address: ApiAddress) -> io::Result<Self> {
-        nabedra_transport::backend::current().bind(address.0).await.map(Self)
+        nabedra_transport::backend::current()
+            .bind(address.0)
+            .await
+            .map(Self)
     }
 
     async fn accept_stream(&self) -> io::Result<(ApiStream, ApiAddress)> {
@@ -97,6 +98,63 @@ impl StreamWriteDeadline {
         } else {
             false
         }
+    }
+}
+
+/// What a listener needs of a connection besides its bytes.
+pub(crate) trait Socket {
+    /// A response is one write, but the TLS handshake flight and a reused connection's next
+    /// exchange must not wait on Nagle's algorithm.
+    fn no_delay(&self);
+    /// The machine of the database on the other side, if its key was checked.
+    #[cfg(feature = "olap")]
+    fn peer(&self) -> Option<Peer> {
+        None
+    }
+}
+impl Socket for tokio::net::TcpStream {
+    fn no_delay(&self) {
+        let _ = self.set_nodelay(true);
+    }
+}
+#[cfg(all(feature = "oltp", feature = "sim"))]
+impl Socket for ApiStream {
+    fn no_delay(&self) {
+        if let ApiStream::Real(stream) = self {
+            let _ = stream.set_nodelay(true);
+        }
+    }
+}
+#[cfg(feature = "olap")]
+impl Socket for door::Stream {
+    /// The door has done this.
+    fn no_delay(&self) {}
+    fn peer(&self) -> Option<Peer> {
+        door::Stream::peer(self)
+    }
+}
+#[cfg(feature = "olap")]
+use crate::cluster::machine::door::{self, Peer};
+
+/// Connections that come through the door of a machine have no address of their own.
+#[cfg(feature = "olap")]
+#[derive(Clone)]
+pub(crate) struct Inside;
+#[cfg(feature = "olap")]
+impl axum_server::Address for Inside {
+    type Stream = door::Stream;
+    type Listener = door::Streams;
+}
+#[cfg(feature = "olap")]
+impl axum_server::AddrListener<door::Stream, Inside> for door::Streams {
+    async fn bind_to(_: Inside) -> io::Result<Self> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    async fn accept_stream(&self) -> io::Result<(door::Stream, Inside)> {
+        Ok((self.next().await, Inside))
+    }
+    fn get_local_addr(&self) -> io::Result<Inside> {
+        Ok(Inside)
     }
 }
 
@@ -460,9 +518,10 @@ struct BoundedAccept<A> {
     idle: Option<std::sync::Arc<IdleRegistry>>,
     header_read: std::time::Duration,
 }
-impl<A> axum_server::accept::Accept<ApiStream, axum::Router> for BoundedAccept<A>
+impl<S, A> axum_server::accept::Accept<S, axum::Router> for BoundedAccept<A>
 where
-    A: axum_server::accept::Accept<ApiStream, axum::Router> + Clone + Send + 'static,
+    S: Socket + Send + 'static,
+    A: axum_server::accept::Accept<S, axum::Router> + Clone + Send + 'static,
     A::Future: Send,
     A::Stream: Send + 'static,
     A::Service: Send + 'static,
@@ -471,15 +530,8 @@ where
     type Service = A::Service;
     type Future =
         std::pin::Pin<Box<dyn Future<Output = io::Result<(Self::Stream, Self::Service)>> + Send>>;
-    fn accept(&self, stream: ApiStream, service: axum::Router) -> Self::Future {
-        // A response is one write, but the TLS handshake flight and a reused
-        // connection's next exchange must not wait on Nagle's algorithm.
-        #[cfg(not(all(feature = "oltp", feature = "sim")))]
-        let _ = stream.set_nodelay(true);
-        #[cfg(all(feature = "oltp", feature = "sim"))]
-        if let ApiStream::Real(stream) = &stream {
-            let _ = stream.set_nodelay(true);
-        }
+    fn accept(&self, stream: S, service: axum::Router) -> Self::Future {
+        stream.no_delay();
         let header = self.headers.clone().try_acquire_owned();
         let permit = self.total.clone().try_acquire_owned();
         // A full keep-alive listener first takes the slot of its oldest idle
@@ -523,6 +575,11 @@ where
             let write_deadline = StreamWriteDeadline::default();
             #[cfg(feature = "olap")]
             let service = service.layer(axum::Extension(write_deadline.clone()));
+            #[cfg(feature = "olap")]
+            let service = match stream.peer() {
+                Some(peer) => service.layer(axum::Extension(peer)),
+                None => service,
+            };
             #[cfg(feature = "oltp")]
             let started = nabedra_rt::time::now_std();
             let (io, service) = nabedra_rt::time::timeout(
@@ -612,6 +669,37 @@ async fn serve_bounded(
     keep_alive: Option<ListenerTimeouts>,
     shutdown: impl Future<Output = ()>,
 ) -> io::Result<()> {
+    #[cfg(not(all(feature = "oltp", feature = "sim")))]
+    let server = axum_server::from_tcp(listener.into().into_std()?)?;
+    #[cfg(all(feature = "oltp", feature = "sim"))]
+    let server = axum_server::Server::<ApiAddress>::from_listener(ApiIncoming(listener.into()));
+    serve_on(server, app, tls, data_connections, keep_alive, shutdown).await
+}
+
+/// A server of a machine, whose door brings the connections and has done their TLS.
+#[cfg(feature = "olap")]
+pub(crate) async fn serve_streams(
+    streams: door::Streams,
+    app: axum::Router,
+    data_connections: usize,
+    shutdown: impl Future<Output = ()>,
+) -> io::Result<()> {
+    let server = axum_server::Server::<Inside>::from_listener(streams);
+    serve_on(server, app, None, data_connections, None, shutdown).await
+}
+
+async fn serve_on<A>(
+    server: axum_server::Server<A>,
+    app: axum::Router,
+    tls: Option<RustlsConfig>,
+    data_connections: usize,
+    keep_alive: Option<ListenerTimeouts>,
+    shutdown: impl Future<Output = ()>,
+) -> io::Result<()>
+where
+    A: axum_server::Address + Send + 'static,
+    A::Stream: Socket + tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let timeouts = keep_alive.unwrap_or(CLOSE_TIMEOUTS);
     let keep_alive = keep_alive.is_some();
     if data_connections == 0 || data_connections > 8192 {
@@ -761,10 +849,6 @@ async fn serve_bounded(
         None => app,
     };
     let handle = Handle::new();
-    #[cfg(not(all(feature = "oltp", feature = "sim")))]
-    let server = axum_server::from_tcp(listener.into().into_std()?)?;
-    #[cfg(all(feature = "oltp", feature = "sim"))]
-    let server = axum_server::Server::<ApiAddress>::from_listener(ApiIncoming(listener.into()));
     let mut server = server
         .http1_only()
         .handle(handle.clone())

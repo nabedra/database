@@ -15,13 +15,13 @@ use crate::{
     columns,
     partition_size::PartitionSize,
     protocol::{
-        ErrorCode, Key, Operation, Outcome, ProtocolError, Request, Row, SaveMode, SavePayload, Schema,
-        SuccessResponse, TableDescriptor, TableFormat,
+        ErrorCode, Key, Operation, Outcome, ProtocolError, Request, Row, SaveMode, SavePayload,
+        Schema, SuccessResponse, TableDescriptor, TableFormat,
     },
     snapshot::FileWriter,
     storage::{
-        CatalogFence, Decision, HistoryBudget, IndexedShard, KeyRange, LoadedTableHead,
-        ObjectKey, ObjectStore, PreparedTablePublication, PublicationOutcome, RangeIndexHead, ReaderPin,
+        CatalogFence, Decision, HistoryBudget, IndexedShard, KeyRange, LoadedTableHead, ObjectKey,
+        ObjectStore, PreparedTablePublication, PublicationOutcome, RangeIndexHead, ReaderPin,
         Storage, StorageError, TableHeadState, TableRequestBinding, TableSnapshot,
     },
     worker_pool::WorkerPool,
@@ -156,7 +156,11 @@ impl<S> Save<'_, S> {
         if binding.admitted_schema().is_none() {
             return Ok(None);
         }
-        let head = self.store.storage().load_table_head(binding.table_id()).await;
+        let head = self
+            .store
+            .storage()
+            .load_table_head(binding.table_id())
+            .await;
         let head = head.map_err(|_| unknown())?;
         if head.state() != TableHeadState::Live {
             return Err(failed(ErrorCode::NotFound, "table not found"));
@@ -415,10 +419,7 @@ pub(crate) async fn insert_after<B: ObjectStore>(
         columns::rows_batch(table, schema, rows)
     };
     let (batch, result) = match operation {
-        Operation::Insert(p) => (
-            rows(std::slice::from_ref(&p.row))?,
-            MutationResult::Null,
-        ),
+        Operation::Insert(p) => (rows(std::slice::from_ref(&p.row))?, MutationResult::Null),
         Operation::InsertMany(p) => (rows(&p.rows)?, MutationResult::Count(p.rows.len())),
         Operation::InsertColumns(p) => {
             let batch = columns::read_rows_by_column(table, p)?.batch;

@@ -216,9 +216,7 @@ pub(crate) fn check_large(
         let after = last.as_ref().is_none_or(|last| {
             compare(last.column(0), last.num_rows() - 1, keys, 0) == Ordering::Less
         });
-        let inside = |at| {
-            file.range.contains(&value(keys, at), table.key_type()) == Ok(true)
-        };
+        let inside = |at| file.range.contains(&value(keys, at), table.key_type()) == Ok(true);
         if !sorted || !after || !inside(0) || !inside(rows - 1) {
             return Err(stored());
         }
@@ -363,9 +361,9 @@ impl ColumnFile {
                 }
                 let own = at + place..at + place + 1;
                 let every: Vec<_> = (0..table.schema.len()).collect();
-                let mut found =
-                    self.clone()
-                        .batches(table, &every, std::slice::from_ref(&own))?;
+                let mut found = self
+                    .clone()
+                    .batches(table, &every, std::slice::from_ref(&own))?;
                 let batch = found.next().ok_or_else(stored)??;
                 let row = table.schema.iter().zip(batch.columns());
                 return row

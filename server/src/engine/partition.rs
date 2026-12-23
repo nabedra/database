@@ -54,9 +54,7 @@ impl ReadFile {
 
     fn kept(&self, files: &KeptFiles) -> Option<Bytes> {
         match self {
-            Self::Indexed(located) => {
-                files.get(&located.shard, &(0..located.shard.file.byte_size))
-            }
+            Self::Indexed(located) => files.get(&located.shard, &(0..located.shard.file.byte_size)),
             _ => None,
         }
     }

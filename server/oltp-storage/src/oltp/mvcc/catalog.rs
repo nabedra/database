@@ -800,13 +800,14 @@ impl CatalogHandle {
         } else {
             capture.table_id = match operation {
                 Operation::Drop(p) => Some(p.table_id),
+                Operation::AddColumn(p) => Some(p.table_id),
                 Operation::Insert(p) | Operation::Upsert(p) => Some(p.table_id),
                 Operation::InsertMany(p) => Some(p.table_id),
                 Operation::Get(p) | Operation::Delete(p) => Some(p.table_id),
                 Operation::Update(p) => Some(p.table_id),
-                Operation::Collect(p) | Operation::Count(p) | Operation::Explain(p) => {
-                    Some(p.table_id)
-                }
+                Operation::CollectPlan(p)
+                | Operation::CountPlan(p)
+                | Operation::ExplainPlan(p) => p.table(),
                 _ => None,
             };
         }

@@ -1,0 +1,22 @@
+name = "OLTP requests one at a time, direct_oltp on"
+module = "oltp"
+# Each side gets the forms that its own ORMs send for the same call.
+command = [
+    "python3.11", "scripts/testing/oltp_requests.py", "--binary", "{bin}", "--output", "{work}", "--direct", "on",
+]
+warmup = 1
+rounds = 16
+timeout_s = 600
+metric_file = "results.json"
+
+[metrics]
+get_p50_ms = '"get_p50_ms": (\d+\.\d+)'
+insert_p50_ms = '"insert_p50_ms": (\d+\.\d+)'
+update_p50_ms = '"update_p50_ms": (\d+\.\d+)'
+query_key_p50_ms = '"query_key_p50_ms": (\d+\.\d+)'
+query_index_p50_ms = '"query_index_p50_ms": (\d+\.\d+)'
+get_p95_ms = { pattern = '"get_p95_ms": (\d+\.\d+)', gate = false }
+insert_p95_ms = { pattern = '"insert_p95_ms": (\d+\.\d+)', gate = false }
+update_p95_ms = { pattern = '"update_p95_ms": (\d+\.\d+)', gate = false }
+query_key_p95_ms = { pattern = '"query_key_p95_ms": (\d+\.\d+)', gate = false }
+query_index_p95_ms = { pattern = '"query_index_p95_ms": (\d+\.\d+)', gate = false }

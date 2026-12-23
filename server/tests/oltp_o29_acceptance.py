@@ -14,7 +14,7 @@ from oltp_process import raw
 
 
 def table_create(name):
-    return operation('table.create', dict(name=name, schema={'id': 'int64'}, key='id', format='parquet'))
+    return operation('table.create', dict(name=name, columns=[['id', 'int']], key='id', format='parquet'))
 
 
 def select(directory, request):
@@ -140,7 +140,7 @@ def authoritative_after_decision(binary, test_executable):
             same_run_ready(cluster, cluster.run_id, survivors, 2)
             fixture.terminal(request, expected)
             assert fixture.api('api2', OPERATIONS, create) == (200, dict(request_id=request, data=expected))
-            assert str(fixture.db.table(create['payload']['name']).id) == original
+            assert str(fixture.db.table(create['payload']['name']).describe().id) == original
             assert plan_ids(directories, request) == [original]
         except BaseException:
             dump(cluster)

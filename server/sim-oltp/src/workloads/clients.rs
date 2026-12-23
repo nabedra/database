@@ -297,7 +297,7 @@ impl Request {
         let rows: Vec<Value> = rows.into_values().collect();
         Self {
             name: "table.insert_many",
-            payload: json!({"table_id": table, "rows": rows}),
+            payload: insert_many(table, &rows),
             input: Value::Array(rows),
             anchor,
             id,
@@ -784,6 +784,37 @@ pub(crate) async fn read_each(ctx: &Ctx) -> Result<(), String> {
     Ok(())
 }
 
+/// The payload of `table.insert_many` for rows of `id` and `value`.
+pub(super) fn insert_many(table: &str, rows: &[Value]) -> Value {
+    let column = |name: &str| rows.iter().map(|row| row[name].clone()).collect::<Vec<_>>();
+    json!({
+        "table_id": table,
+        "columns": ["id", "value"],
+        "values": [column("id"), column("value")],
+    })
+}
+
+/// The payload of a query of one table.
+pub(super) fn plan(table: &str, steps: Value) -> Value {
+    json!({"plan": {"version": 2, "from": {"table": table}, "steps": steps}})
+}
+
+/// The rows of a whole result of `id` and `value`.
+pub(super) fn answered(result: &Value) -> Option<Vec<(i64, i64)>> {
+    if result["columns"] != json!([["id", "int"], ["value", "int"]]) || !result["next"].is_null() {
+        return None;
+    }
+    let column = |at: usize| result["values"][at].as_array();
+    let (ids, values) = (column(0)?, column(1)?);
+    if ids.len() != values.len() {
+        return None;
+    }
+    ids.iter()
+        .zip(values)
+        .map(|(id, value)| Some((id.as_i64()?, value.as_i64()?)))
+        .collect()
+}
+
 /// `query.count` through one gateway against a read of every key through the other, with no
 /// client running. Returns what differs.
 pub(crate) async fn exact_count(ctx: &Ctx) -> Result<Option<String>, String> {
@@ -800,10 +831,7 @@ pub(crate) async fn exact_count(ctx: &Ctx) -> Result<Option<String>, String> {
             }
         }
     }
-    let payload = json!({
-        "table_id": ctx.table,
-        "query": {"select": null, "filter": null, "group_by": null, "aggregates": null, "order_by": null, "limit": null},
-    });
+    let payload = plan(&ctx.table, json!([]));
     // A refused count is asked again under a new ID, as `read_after_transition` does.
     let deadline = ctx.world.elapsed() + COUNT_LIMIT;
     loop {

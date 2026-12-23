@@ -20,6 +20,7 @@ from acceptance_nodes import announcement
 from acceptance_nabedra import child_pids, reaped
 from nabedra import AuthenticationError, Database, NotFoundError, StorageError, TransportError, UnknownOutcomeError
 from nabedra._cli_config import example, protected_write
+from oltp_tables import create_table
 from oltp_orm_contract import exercise, rejected
 
 
@@ -62,7 +63,7 @@ class OlapServer(AbstractContextManager):
             config = example('fixed', storage, self.root / 'auth.json', threads=2, bind=f'127.0.0.1:{port}')
             protected_write(self.root / 'config.json', config)
             self.process = subprocess.Popen([sys.executable, '-m', 'nabedra.cli', 'database', 'serve',
-                '--config', str(self.root / 'config.json'), '--local-workers', '1', '--threads-per-worker', '2'],
+                '--config', str(self.root / 'config.json')],
                 env=self.env, stdout=subprocess.PIPE, stderr=self.diagnostics)
             message = announcement(self.process)
             assert message.get('event') == 'nabedra.serve.launched', message
@@ -130,13 +131,13 @@ def typescript(**options):
 
 def large_count(url, token, database, total, limit):
     db = Database(url=url, token=token, database=database, timeout=120)
-    table = db.create_table('o01_count', {'id': int}, key='id')
+    table = create_table(db, 'o01_count', {'id': int}, key='id')
     try:
         for start in range(0, total, 10000):
             rows = [{'id': i} for i in range(start, min(total, start + 10000))]
             assert table.insert_many(rows) == len(rows)
-        assert table.query().count() == total
-        assert table.query().limit(limit).count() == limit
+        assert table.count() == total
+        assert table.limit(limit).count() == limit
         assert table.get(total - 1) == {'id': total - 1}
         typescript(url=url, token=token, database=database, name=table.name,
                    id=table.id, total=total, limit=limit,
@@ -148,13 +149,13 @@ def large_count(url, token, database, total, limit):
 
 def olap_scope(first, other):
     db = Database(url=first.url, token=first.token, timeout=20)
-    table = db.create_table('o01_scope', {'id': int}, key='id')
+    table = create_table(db, 'o01_scope', {'id': int}, key='id')
     table.insert({'id': 1})
     foreign = Database(url=other.url, token=other.token, timeout=20)
     try:
         rejected(AuthenticationError, lambda: Database(url=other.url, token=first.token).tables())
         rejected(AuthenticationError, lambda: Database(url=first.url, token=other.token).tables())
-        assert all(item.id != table.id and item.name != table.name for item in foreign.tables())
+        assert all(item.describe().id != table.id and item.name != table.name for item in foreign.tables())
         rejected(NotFoundError, lambda: foreign.table(table.name))
         denied = foreign.submit('table.get', {'table_id': table.id, 'key': 1}).wait(timeout=20)
         assert denied.state == 'failed' and denied.error["code"] == 'not_found', denied
@@ -208,10 +209,10 @@ def main():
             'operations-and-descriptors': ('passed', observed['operations']),
             'results-types-and-ordering': ('passed', 'Both engines matched the public decoder and row-order assertions.'),
             'errors-and-table-identity': ('passed', 'Conflict, stale-handle and recreated-table assertions ran on both engines.'),
-            'advisory-mode-and-parquet': ('passed', 'Both modes opened the same descriptor with format parquet on both engines.'),
+            'advisory-mode-and-parquet': ('passed', 'Both modes opened the same table on both engines.'),
             'authentication-and-scope': ('passed', 'Both ORMs checked invalid credentials and scope. OLAP isolates authenticated endpoints and catalogs. OLTP rejects another database selector.')
                 if clients_available else ('not-run', 'Build orm/typescript/dist before running shared scope assertions.'),
-            'large-counts': ('passed', 'Both ORMs counted 100000 rows on OLAP and 100001 rows on OLTP through unchanged query().count() calls. Clients with the legacy 100000 decoder limit need an upgrade.')
+            'large-counts': ('passed', 'Both ORMs counted 100000 rows on OLAP and 100001 rows on OLTP with count().')
                 if clients_available else ('not-run', 'Build orm/typescript/dist before running shared production large-count assertions.'),
         }
         for assertion, (status, detail) in checks.items():

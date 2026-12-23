@@ -37,6 +37,7 @@ impl NativePlanner {
                 .scan_page(ScanRequest {
                     domain: ScanDomain::CatalogNames,
                     read_ts: pin.read_ts,
+                    as_of: None,
                     after: scan_after,
                     after_owner: scan_owner,
                     lower: None,
@@ -97,6 +98,7 @@ impl NativePlanner {
                                                 table_id: name.table_id,
                                             },
                                             read_ts: pin.read_ts,
+                                            as_of: None,
                                             after: scan_cursor,
                                             after_owner: scan_owner,
                                             lower: route.span.start.clone().map(|key| (key, true)),

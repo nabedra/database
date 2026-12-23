@@ -4,7 +4,6 @@ use crate::oltp_replication::authority::{
     proof::SealedTerminalProof,
     timestamp::{DirectTimestampRange, TimestampHandle},
 };
-use nabedra_resources::config::{ExecutionConfig, WorkerResources};
 use crate::oltp_replication::service_rpc::metadata::timestamp_service::{RELEASE_CALLS, Request};
 use crate::{
     oltp::mvcc::catalog::CaptureRead,
@@ -18,6 +17,7 @@ use crate::{
         worker_endpoint::{AuthorityReader, QueuePeerClient},
     },
 };
+use nabedra_resources::config::{ExecutionConfig, WorkerResources};
 use sha2::{Digest as _, Sha256};
 use std::sync::OnceLock;
 
@@ -185,8 +185,9 @@ async fn timestamp_release_recovers_durable_reply_while_foreground_snapshot_prog
 }
 
 async fn exercise_release_and_snapshot() {
-    let directory =
-        Directory(std::env::temp_dir().join(format!("timestamp-release-{}", nabedra_rt::ids::uuid_v4())));
+    let directory = Directory(
+        std::env::temp_dir().join(format!("timestamp-release-{}", nabedra_rt::ids::uuid_v4())),
+    );
     let services = LocalServices::open(
         &directory.0,
         "release",
@@ -374,7 +375,10 @@ async fn exercise_release_and_snapshot() {
         client.release(fresh.clone()).await.unwrap().statement(),
         &fresh
     );
-    assert_eq!(client.release_slots_for_test().available_permits(), RELEASE_CALLS);
+    assert_eq!(
+        client.release_slots_for_test().available_permits(),
+        RELEASE_CALLS
+    );
 
     let blocked = transport.hold_outgoing_for_test(TrafficClass::QueueControl);
     let mut unknown = lost.clone();
@@ -526,9 +530,10 @@ impl Endpoint for CountingTimestamp {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn o09_d06_perf2a_allocate_direct_takes_one_round_trip_on_warm_routes() {
     nabedra_rt::time::timeout(Duration::from_secs(90), async {
-        let directory = Directory(
-            std::env::temp_dir().join(format!("timestamp-thin-direct-{}", nabedra_rt::ids::uuid_v4())),
-        );
+        let directory = Directory(std::env::temp_dir().join(format!(
+            "timestamp-thin-direct-{}",
+            nabedra_rt::ids::uuid_v4()
+        )));
         let services = LocalServices::open(
             &directory.0,
             "thin-direct",

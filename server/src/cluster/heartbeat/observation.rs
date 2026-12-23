@@ -12,6 +12,8 @@ struct Entry {
     binding: HeartbeatBinding,
     member: Node,
     grace: Instant,
+    /// Since when this process looks at the member, whoever leads.
+    since: Instant,
     sequence: Option<u64>,
     advance: Option<Instant>,
     heartbeat: Option<Heartbeat>,
@@ -149,6 +151,7 @@ impl Observations {
         if self.recover_time {
             for entry in &mut self.entries {
                 entry.grace = now;
+                entry.since = now;
             }
             self.recover_time = false;
         }
@@ -206,6 +209,7 @@ impl Observations {
                     binding,
                     member: node.clone(),
                     grace: now,
+                    since: now,
                     sequence: None,
                     advance: None,
                     heartbeat: None,
@@ -328,17 +332,49 @@ impl Observations {
         {
             return Ok(None);
         }
-        Ok(Some(ExpiryInput {
-            cluster_id: binding.cluster_id,
+        self.expired(i, now, entry.grace, false).map(Some)
+    }
+    /// The same for a member that SWIM holds for dead. Only right after its heartbeat was read:
+    /// nobody may have looked for a while. What this process saw before it led counts.
+    pub(crate) fn advised_expiry_input(
+        &mut self,
+        binding: &HeartbeatBinding,
+        now: Instant,
+        patience: Duration,
+    ) -> Result<Option<ExpiryInput>, StorageError> {
+        self.time(now)?;
+        let i = self.index(binding)?;
+        let entry = &self.entries[i];
+        let end = entry
+            .advance
+            .map_or(entry.since, |advance| advance.max(entry.since))
+            .checked_add(patience)
+            .ok_or(StorageError::LimitExceeded)?;
+        if now < end || !matches!(entry.member.state, NodeState::Starting | NodeState::Ready) {
+            return Ok(None);
+        }
+        self.expired(i, now, entry.since, true).map(Some)
+    }
+    fn expired(
+        &self,
+        i: usize,
+        now: Instant,
+        grace_anchor: Instant,
+        advised: bool,
+    ) -> Result<ExpiryInput, StorageError> {
+        let entry = &self.entries[i];
+        Ok(ExpiryInput {
+            cluster_id: entry.binding.cluster_id,
             member: entry.member.clone(),
             observation: self.observation.clone().ok_or(StorageError::Conflict)?,
             generation: self.generation,
             controller_boot: self.boot,
-            grace_anchor: entry.grace,
+            grace_anchor,
             last_sequence: entry.sequence,
             last_advance: entry.advance,
             sampled_at: now,
-        }))
+            advised,
+        })
     }
     /// Recompute immediately before candidate construction/submission under the live owner.
     pub(crate) fn matches_expiry(
@@ -348,7 +384,12 @@ impl Observations {
         now: Instant,
         expiry: Duration,
     ) -> Result<bool, StorageError> {
-        let Some(live) = self.expiry_input(binding, now, expiry)? else {
+        let live = if captured.advised {
+            self.advised_expiry_input(binding, now, expiry)?
+        } else {
+            self.expiry_input(binding, now, expiry)?
+        };
+        let Some(live) = live else {
             return Ok(false);
         };
         Ok(live.cluster_id == captured.cluster_id

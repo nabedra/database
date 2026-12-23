@@ -1,6 +1,8 @@
 //! Changes to a file that is too large to have all its rows in memory one by one. The rows that stay go
 //! from the old file to the new ones in batches.
-use super::{Change, ChangeSize, MutationResult, error, rewrite::EditValue, rewrite::edits, rewrite::limit};
+use super::{
+    Change, ChangeSize, MutationResult, error, rewrite::EditValue, rewrite::edits, rewrite::limit,
+};
 use crate::{
     columns,
     partition_size::PartitionSize,
@@ -181,7 +183,10 @@ where
         if at == batch.num_rows() || snapshot::batch_key(self.table, &batch, at) != *key {
             return Ok(batch);
         }
-        let parts = [batch.slice(0, at), batch.slice(at + 1, batch.num_rows() - at - 1)];
+        let parts = [
+            batch.slice(0, at),
+            batch.slice(at + 1, batch.num_rows() - at - 1),
+        ];
         arrow_select::concat::concat_batches(batch.schema_ref(), &parts)
             .map_err(|_| error(ErrorCode::InternalError, "rows can't be joined"))
     }
@@ -202,8 +207,9 @@ where
         let mut picks: Vec<(usize, usize)> = Vec::new();
         const RUN: usize = 1024;
         while *i < a.num_rows() && *j < b.num_rows() {
-            let run = snapshot::first_from(self.table, a, *i, &snapshot::batch_key(self.table, b, *j))
-                - *i;
+            let run =
+                snapshot::first_from(self.table, a, *i, &snapshot::batch_key(self.table, b, *j))
+                    - *i;
             if run >= RUN && picks.is_empty() {
                 self.ready.push_back(a.slice(*i, run));
                 *i += run;
@@ -214,8 +220,9 @@ where
             if *i == a.num_rows() {
                 break;
             }
-            let run = snapshot::first_from(self.table, b, *j, &snapshot::batch_key(self.table, a, *i))
-                - *j;
+            let run =
+                snapshot::first_from(self.table, b, *j, &snapshot::batch_key(self.table, a, *i))
+                    - *j;
             picks.extend((*j..*j + run).map(|row| (1, row)));
             *j += run;
             if *j == b.num_rows() {

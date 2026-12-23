@@ -2,8 +2,8 @@
 //! separate root, and retirement keeps all replay records outside the data prefix.
 use super::{
     CatalogFence, Decision, FenceTransition, HistoryBudget, HistoryLookup, Object, ObjectHash,
-    ObjectKey,
-    ObjectStore, PublicationOutcome, RangeIndexHead, Storage, StorageError, WriteCondition,
+    ObjectKey, ObjectStore, PublicationOutcome, RangeIndexHead, Storage, StorageError,
+    WriteCondition,
     decision::{bounded, object},
     decision_index::{PageHash, Reads, hex, page_hash, parse_hex},
 };
@@ -863,7 +863,9 @@ impl PreparedTablePublication {
         storage
             .put_index_pages_scoped(Some(table), pages, deadline)
             .await?;
-        let root = storage.index_job(&self.decision, table, root, deadline).await?;
+        let root = storage
+            .index_job(&self.decision, table, root, deadline)
+            .await?;
         let mut head = self.head;
         head.decision_index = hex(&root);
         deadline_read(

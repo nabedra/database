@@ -27,12 +27,12 @@ pub(crate) use away::{Arrived, Away, Done, Leaf, Others, do_piece, read_piece};
 pub(crate) use explain::Report;
 pub(crate) use pages::{Part, Parts, Place, Reader, with_next};
 pub(crate) use pinned::PinnedPlan;
+pub(crate) use save::{Change, Fit, Made, To, put_file};
 pub(crate) use scan::{Bucket, Stop, Table};
 pub(crate) use serve::{Asked, ROW_BYTES, collected, expected_plan, go_on, prepare};
-pub(crate) use source::{Store, one_row};
-pub(crate) use save::{Change, Fit, Made, To, put_file};
 pub(crate) use source::shards_of;
 use source::tables;
+pub(crate) use source::{Store, one_row};
 pub(crate) use temp::Temp;
 
 use crate::{
@@ -243,9 +243,8 @@ impl Query {
                 let columns: Vec<_> = read.iter().map(|at| every[*at].clone()).collect();
                 let numbers = scan::chosen(files, read, &columns, all);
                 // Of a large file only a part is read, which its end says.
-                let small = |number: &usize| {
-                    files.shards[*number].file.byte_size <= scan::WHOLE_BYTES
-                };
+                let small =
+                    |number: &usize| files.shards[*number].file.byte_size <= scan::WHOLE_BYTES;
                 let mut one = numbers
                     .into_iter()
                     .take_while(small)

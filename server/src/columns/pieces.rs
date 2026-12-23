@@ -124,7 +124,9 @@ pub(crate) fn requests(mut ranges: Vec<Range<u64>>, block: u64, end: u64) -> Vec
         let from = range.start / block * block;
         let to = range.end.next_multiple_of(block).min(end).max(range.end);
         match joined.last_mut() {
-            Some(last) if from <= last.end.saturating_add(NEAR_BYTES) => last.end = last.end.max(to),
+            Some(last) if from <= last.end.saturating_add(NEAR_BYTES) => {
+                last.end = last.end.max(to)
+            }
             _ => joined.push(from..to),
         }
     }

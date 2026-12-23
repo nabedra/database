@@ -4,12 +4,11 @@
 //! files as they come. Rows that have to meet those of a table with a key are kept in their order, and
 //! [`Sorted::meet`] writes them together with the files they touch, as often as the table changes.
 use super::{
-    Asked, Running, Site, Store,
+    Asked, Query, Running, Site, Store, Tables,
     budget::Budget,
     checked,
     expression::{cast, column},
     tree::{self, Node, Tree},
-    Query, Tables,
 };
 use crate::{
     columns,
@@ -170,7 +169,10 @@ impl Query {
 
 /// The files of a result, or its rows until the files of the table are known.
 pub(crate) enum Made {
-    Files { shards: Vec<IndexedShard>, rows: u64 },
+    Files {
+        shards: Vec<IndexedShard>,
+        rows: u64,
+    },
     /// Nothing while they are being written.
     Sorted(Option<Sorted>),
 }
@@ -253,11 +255,7 @@ impl<S> Asked<'_, S> {
 impl Query {
     /// As `start`. A query that looks at rows one by one gives them as they come, so that one of any
     /// size needs no disk.
-    fn start_in_order(
-        &self,
-        site: &Site,
-        away: super::Away,
-    ) -> Result<Running, ProtocolError> {
+    fn start_in_order(&self, site: &Site, away: super::Away) -> Result<Running, ProtocolError> {
         let by_file = self.row_by_row();
         self.run(site, &self.tables, away, by_file)
     }
@@ -520,7 +518,11 @@ struct Ahead<'a, I> {
 
 impl<I: Iterator<Item = Result<RecordBatch, ProtocolError>>> Ahead<'_, I> {
     fn key(&mut self) -> Result<Option<crate::protocol::Key>, ProtocolError> {
-        while self.now.as_ref().is_none_or(|(batch, at)| *at == batch.num_rows()) {
+        while self
+            .now
+            .as_ref()
+            .is_none_or(|(batch, at)| *at == batch.num_rows())
+        {
             match self.rows.next().transpose()? {
                 Some(batch) => self.now = Some((batch, 0)),
                 None => return Ok(None),
@@ -617,7 +619,12 @@ impl Sorted {
                 break;
             }
             let before = |shard: &IndexedShard, key: &crate::protocol::Key| {
-                shard.file.range.upper.as_ref().is_some_and(|upper| upper <= key)
+                shard
+                    .file
+                    .range
+                    .upper
+                    .as_ref()
+                    .is_some_and(|upper| upper <= key)
             };
             at += shards[at..].partition_point(|shard| before(shard, &key));
             let start = at;

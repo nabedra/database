@@ -528,6 +528,7 @@ impl IndexService {
                                 table_id: maintenance.table_id,
                             },
                             read_ts: source.read_ts,
+                            as_of: None,
                             after: scan_after,
                             after_owner: scan_owner,
                             lower: route.span.start.clone().map(|key| (key, true)),

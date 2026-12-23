@@ -6,9 +6,9 @@ use crate::{
     protocol::{ErrorCode, Outcome},
     request_queue::RequestState,
 };
+use nabedra_rt::time::timeout;
 use serde_json::json;
 use std::path::PathBuf;
-use nabedra_rt::time::timeout;
 use tokio::sync::Semaphore;
 
 pub(super) struct CleanupPause {
@@ -28,7 +28,7 @@ fn create_body(id: Uuid, name: &str) -> Vec<u8> {
     serde_json::to_vec(&json!({
         "request_id": id,
         "operation": "table.create",
-        "payload": {"name": name, "schema": {"id": "utf8"}, "key": "id", "format": "parquet"},
+        "payload": {"name": name, "columns":[["id","text"]], "key": "id", "format": "parquet"},
     }))
     .unwrap()
 }

@@ -35,15 +35,20 @@ from acceptance_nodes import ITEMS, answer, batch, plan, target, write
 MAX_OBSERVED_JSON_BYTES = 2 << 20
 
 
+def carried(value):
+    """Bytes travel as text, or as a list of numbers when they are not text."""
+    return value.encode() if isinstance(value, str) else bytes(value or [])
+
+
 def record_metadata(record):
     """Count actual wire-carried payload bytes without retaining user contents."""
     metadata = dict(request_id=record['request_id'], version=record['version'], sequence=record['sequence'],
                 state=record['state'], result_expired=record['result_expired'],
-                request_body_bytes=len(record['body']), pinned_catalog_bytes=len(record['pinned_catalog'] or []),
-                result_payload_bytes=len(record['response_body'] or []), replica_count=len(record['replicas']))
-    body = record['response_body']
+                request_body_bytes=len(carried(record['body'])), pinned_catalog_bytes=len(carried(record['pinned_catalog'])),
+                result_payload_bytes=len(carried(record['response_body'])), replica_count=len(record['replicas']))
+    body = carried(record['response_body'])
     if body and len(body) <= 4096:
-        response = json.loads(bytes(body))
+        response = json.loads(body)
         if response.get('error') is not None:
             metadata['terminal_error'] = response['error']
     return metadata

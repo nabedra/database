@@ -20,7 +20,7 @@ use nabedra_oltp_types::{
     types::{GroupIdentity, GroupKind, Page, RequestBinding, TxnId},
 };
 use sha2::{Digest as _, Sha256};
-use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc};
+use std::{borrow::Cow, collections::BTreeMap, future::Future, pin::Pin, sync::Arc};
 use uuid::Uuid;
 mod backup;
 #[doc(hidden)]
@@ -255,16 +255,36 @@ impl NativePlanner {
             Operation::Describe(payload) => {
                 let (_, table) = value(self.catalog.describe_name(pin, &payload.name).await?)?;
                 let table = table.ok_or_else(not_found)?;
-                return Ok(PlannedOperation::Read(
-                    self.catalog
-                        .resources()
-                        .encode(&table.descriptor, protocol::MAX_BODY_BYTES - 128)?,
-                ));
+                return Ok(PlannedOperation::Read(self.catalog.resources().encode(
+                    &*described(&table.descriptor),
+                    protocol::MAX_BODY_BYTES - 128,
+                )?));
             }
             Operation::List(_) => return self.list(pin, owner).await.map(PlannedOperation::Read),
             _ => {}
         }
         let id = table_id(&operation).ok_or_else(not_found)?;
+        let operation = match operation {
+            Operation::CollectPlan(query) => {
+                return self
+                    .collect(self.reading(pin, id, &query, request).await?, query, owner)
+                    .await
+                    .map(PlannedOperation::Read);
+            }
+            Operation::CountPlan(query) => {
+                return self
+                    .count(self.reading(pin, id, &query, request).await?, query, owner)
+                    .await
+                    .map(PlannedOperation::Read);
+            }
+            Operation::ExplainPlan(query) => {
+                return self
+                    .explain(self.reading(pin, id, &query, request).await?, query, owner)
+                    .await
+                    .map(PlannedOperation::Read);
+            }
+            operation => operation,
+        };
         let point = point.filter(|point| point.table.descriptor.id == id);
         let (version, table) = match point {
             Some(point) => (point.table_version, point.table.clone()),
@@ -276,10 +296,17 @@ impl NativePlanner {
         let checked_table = table.clone();
         let operation = self
             .cpu(owner.clone(), move || {
+                let mut operation = operation;
                 operation.validate_for_oltp_table(&checked_table.descriptor)?;
                 Ok(operation)
             })
             .await?;
+        if let Operation::AddColumn(payload) = operation {
+            return self
+                .add_column(payload, pin, txn, request, table, version, owner.clone())
+                .await
+                .map(PlannedOperation::Mutation);
+        }
         if let Operation::Drop(_) = operation {
             return self
                 .drop_table(pin, txn, request, table, version, owner.clone())
@@ -292,32 +319,14 @@ impl NativePlanner {
             let shared = self.catalog.resources().clone();
             return Ok(PlannedOperation::Read(
                 self.cpu(owner.clone(), move || match row {
-                    Some(row) => shared.encode(&*row, protocol::MAX_BODY_BYTES - 128),
+                    Some(row) => shared.encode(
+                        &*whole_row(&table.descriptor, &row),
+                        protocol::MAX_BODY_BYTES - 128,
+                    ),
                     None => shared.copy_bytes(b"null"),
                 })
                 .await?,
             ));
-        }
-        match operation {
-            Operation::Collect(p) => {
-                return self
-                    .query(pin, table, p.query, false, request, owner)
-                    .await
-                    .map(PlannedOperation::Read);
-            }
-            Operation::Count(p) => {
-                return self
-                    .query(pin, table, p.query, true, request, owner)
-                    .await
-                    .map(PlannedOperation::Read);
-            }
-            Operation::Explain(p) => {
-                return self
-                    .explain(pin, table, p.query, owner)
-                    .await
-                    .map(PlannedOperation::Read);
-            }
-            _ => {}
         }
         let guard = self
             .guard(
@@ -631,10 +640,10 @@ impl NativePlanner {
         let descriptor = TableDescriptor {
             id,
             name: payload.name,
-            schema: payload.schema,
+            schema: payload.schema.into_declared(),
             key: payload.key,
             format: payload.format,
-            nullable_columns: Default::default(),
+            nullable_columns: payload.nullable_columns,
             column_ids: BTreeMap::new(),
         };
         descriptor.validate()?;
@@ -666,6 +675,86 @@ impl NativePlanner {
         planned.map_err(|cause| PlanError::Guarded {
             cause: Box::new(cause),
             guards: vec![guard],
+        })
+    }
+
+    /// The rows that are there don't change: a column they lack is empty in them.
+    #[allow(clippy::too_many_arguments)]
+    async fn add_column(
+        &self,
+        payload: protocol::AddColumnPayload,
+        pin: &PinnedCatalog,
+        txn: TxnId,
+        request: RequestBinding,
+        table: OwnedRecord<TableRecord>,
+        version: Option<nabedra_oltp_types::types::CommitTs>,
+        owner: Arc<crate::oltp::pool::ScratchLease>,
+    ) -> Result<MutationPlan, PlanError> {
+        let id = table.descriptor.id;
+        let guard = self
+            .guard(
+                pin,
+                txn,
+                request,
+                id,
+                version,
+                table.schema_epoch,
+                GuardMode::Exclusive,
+            )
+            .await?;
+        let planned = async {
+            // A new lifecycle, so a request that captured the old columns can't commit with them.
+            let mut record = table.with_lifecycle(txn.request_id);
+            record.descriptor = described(&table.descriptor).into_owned();
+            record
+                .descriptor
+                .schema
+                .insert(payload.column.clone(), payload.column_type);
+            record.descriptor.nullable_columns.insert(payload.column);
+            record.descriptor.validate()?;
+            // As a drop does: direct writers stop before the Catalog has the new columns.
+            self.fence_direct_writers(pin, id, Some(txn.request_id))
+                .await?;
+            let epochs = self.catalog.participant().epochs().await?;
+            Ok(MutationPlan {
+                participants: vec![ParticipantWrites {
+                    participant: self.catalog.participant().clone(),
+                    schema_epoch: epochs.schema_epoch,
+                    routing_epoch: epochs.routing_epoch,
+                    writes: vec![PreparedWrite {
+                        key: MvccKey::CatalogTable { table_id: id },
+                        expected_version: version,
+                        change: self.index_put(&record)?,
+                    }],
+                    guards: vec![guard.clone().into_sealed()],
+                }],
+                lifecycle: vec![guard.clone()],
+                result: serde_json::to_value(&record.descriptor).map_err(|_| not_found())?,
+                _owner: owner.clone(),
+            })
+        }
+        .await;
+        planned.map_err(|cause| PlanError::Guarded {
+            cause: Box::new(cause),
+            guards: vec![guard],
+        })
+    }
+
+    /// The table of a query, at the moment the query reads.
+    async fn reading(
+        &self,
+        pin: &PinnedCatalog,
+        table: Uuid,
+        query: &protocol::PlanPayload,
+        binding: RequestBinding,
+    ) -> Result<query::Reading, PlanError> {
+        let read = Self::query_pin(pin, query)?;
+        let (_, table) = value(self.catalog.describe(&read, table).await?)?;
+        Ok(query::Reading {
+            pin: read,
+            held: pin.read_ts,
+            table: table.ok_or_else(not_found)?,
+            binding,
         })
     }
 
@@ -1133,6 +1222,27 @@ fn value<T>(
 pub fn primary_key_of(column: &str, row: &Row) -> Key {
     crate::oltp::codec::scalar_key(&row[column])
 }
+/// A table as clients see it. One from before the `columns` form is stored without an order, and it
+/// answers in that form too.
+pub(super) fn described(table: &TableDescriptor) -> Cow<'_, TableDescriptor> {
+    if table.schema.is_declared() {
+        return Cow::Borrowed(table);
+    }
+    let mut table = table.clone();
+    table.schema = std::mem::take(&mut table.schema).into_declared();
+    Cow::Owned(table)
+}
+/// A row with every column of its table. A stored one can lack those that are empty.
+pub fn whole_row<'a>(table: &TableDescriptor, row: &'a Row) -> Cow<'a, Row> {
+    if row.len() == table.schema.len() {
+        return Cow::Borrowed(row);
+    }
+    let mut row = row.clone();
+    for column in table.schema.keys() {
+        row.entry(column.clone()).or_insert(protocol::Scalar::Null);
+    }
+    Cow::Owned(row)
+}
 /// `table.update`: `values` written over `row`. Shared by the queued
 /// planner and the direct executor.
 pub fn updated_row(row: &Row, values: Row) -> Row {
@@ -1145,23 +1255,16 @@ pub fn updated_row(row: &Row, values: Row) -> Row {
 fn table_id(op: &Operation) -> Option<Uuid> {
     match op {
         Operation::Drop(p) => Some(p.table_id),
+        Operation::AddColumn(p) => Some(p.table_id),
         Operation::Insert(p) | Operation::Upsert(p) => Some(p.table_id),
         Operation::InsertMany(p) => Some(p.table_id),
-        Operation::InsertColumns(p) => Some(p.table_id),
         Operation::Get(p) | Operation::Delete(p) => Some(p.table_id),
         Operation::Update(p) => Some(p.table_id),
-        Operation::Collect(p) | Operation::Count(p) | Operation::Explain(p) => Some(p.table_id),
-        Operation::Create(_)
-        | Operation::Describe(_)
-        | Operation::List(_)
-        | Operation::ListPage(_)
-        | Operation::DescribeId(_)
-        | Operation::CollectPlan(_)
-        | Operation::Next(_)
-        | Operation::CountPlan(_)
-        | Operation::ExplainPlan(_)
-        | Operation::AddColumn(_)
-        | Operation::DropColumn(_) => None,
+        Operation::CollectPlan(p)
+        | Operation::CountPlan(p)
+        | Operation::ExplainPlan(p) => p.table(),
+        // The rest names no table, or `validate_oltp` refused it.
+        _ => None,
     }
 }
 fn key_sort(key: &Key) -> Vec<u8> {

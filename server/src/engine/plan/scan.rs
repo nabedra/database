@@ -112,7 +112,9 @@ impl Table {
     /// The place of the key, whose values never repeat.
     pub(super) fn key(&self) -> Option<usize> {
         let table = &self.descriptor;
-        table.is_keyed().then(|| table.schema.position(&table.key))?
+        table
+            .is_keyed()
+            .then(|| table.schema.position(&table.key))?
     }
 }
 
@@ -475,8 +477,7 @@ impl Reader {
             .map(|at| Arc::clone(batch.column(*at)))
             .collect();
         let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
-        let kept =
-            RecordBatch::try_new_with_options(Arc::clone(&scan.schema), columns, &options)?;
+        let kept = RecordBatch::try_new_with_options(Arc::clone(&scan.schema), columns, &options)?;
         let Some(condition) = &self.work.condition else {
             return Ok(Some(kept));
         };
@@ -585,9 +586,7 @@ impl Reader {
         let file = if requests.is_empty() {
             file.clone()
         } else {
-            let coming = self
-                .bucket
-                .ask(table.descriptor.id, shard, requests, None);
+            let coming = self.bucket.ask(table.descriptor.id, shard, requests, None);
             let (pieces, kept) = self.wait(coming)?;
             let file = file.with(&pieces).map_err(failed)?;
             self.keep(shard, &file, kept);
@@ -678,9 +677,9 @@ impl Reader {
                 let all = std::iter::once(0..size).collect();
                 self.bucket.ask(table.descriptor.id, shard, all, None)
             } else {
-                let more = self
-                    .work
-                    .all_of(shard, table.ranges()[next].clone(), Arc::clone(&early));
+                let more =
+                    self.work
+                        .all_of(shard, table.ranges()[next].clone(), Arc::clone(&early));
                 let first = vec![ending(size)];
                 self.bucket
                     .ask(table.descriptor.id, shard, first, Some(more))

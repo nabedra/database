@@ -875,7 +875,7 @@ fn q05_o13_bug1_submission_encoding_failure_preserves_accepted_identity() {
     let id = nabedra_rt::ids::uuid_v4();
     let body = serde_json::to_vec(&serde_json::json!({
         "request_id": id, "operation": "table.create",
-        "payload": {"name": "items", "schema": {"id": "int64"}, "key": "id", "format": "parquet"},
+        "payload": {"name": "items", "columns":[["id","int"]], "key": "id", "format": "parquet"},
     }))
     .unwrap();
     let mut queue = RequestQueue::new(

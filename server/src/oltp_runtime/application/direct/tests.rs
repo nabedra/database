@@ -200,7 +200,8 @@ fn span(start: Option<i64>, end: Option<i64>) -> KeySpan {
 impl Cluster {
     async fn new() -> Self {
         crate::oltp_runtime::direct::trace_for_test();
-        let dir = Dir(std::env::temp_dir().join(format!("t6-gateway-{}", nabedra_rt::ids::uuid_v4())));
+        let dir =
+            Dir(std::env::temp_dir().join(format!("t6-gateway-{}", nabedra_rt::ids::uuid_v4())));
         std::fs::create_dir_all(&dir.0).unwrap();
         let certificates = tls::certificates(&dir.0, 3);
         let cluster_id = nabedra_rt::ids::uuid_v4();
@@ -405,7 +406,8 @@ impl Cluster {
             replicas,
         });
         let group = self.groups.len() - 1;
-        let (transition, authority, catalog) = (nabedra_rt::ids::uuid_v4(), self.authority, self.catalog);
+        let (transition, authority, catalog) =
+            (nabedra_rt::ids::uuid_v4(), self.authority, self.catalog);
         watchdog(|| async {
             let leader = self.leader(group).await;
             self.groups[group].replicas[leader]
@@ -823,7 +825,9 @@ impl DirectTransport for BlackholedLeader {
             let reply = match (voter.node_id, disconnected) {
                 (1, Some(_)) => std::future::pending().await,
                 (1, None) => DirectResponse::Done(DirectData::from_json("null").unwrap()),
-                (2, Some(since)) if nabedra_rt::time::elapsed(since) >= Duration::from_millis(1_800) => {
+                (2, Some(since))
+                    if nabedra_rt::time::elapsed(since) >= Duration::from_millis(1_800) =>
+                {
                     assert_eq!(request.digest, digest(request.body.as_ref()));
                     DirectResponse::Done(DirectData::from_json("true").unwrap())
                 }
@@ -861,7 +865,8 @@ async fn o06_o18_cached_blackholed_data_leader_leaves_time_to_retry() {
         "table.update",
         json!({"key": 1, "values": {"value": 2}}),
     );
-    let result = nabedra_rt::time::timeout(Duration::from_secs(4), answer(&gateway, &update, id)).await;
+    let result =
+        nabedra_rt::time::timeout(Duration::from_secs(4), answer(&gateway, &update, id)).await;
     cluster.shutdown().await;
     assert_eq!(
         result.expect("blackholed voter used the entire client budget"),
@@ -910,7 +915,8 @@ async fn o06_o18_slow_live_leader_keeps_one_mutation_attempt() {
         "table.update",
         json!({"key": 1, "values": {"value": 2}}),
     );
-    let result = nabedra_rt::time::timeout(Duration::from_secs(4), answer(&gateway, &update, id)).await;
+    let result =
+        nabedra_rt::time::timeout(Duration::from_secs(4), answer(&gateway, &update, id)).await;
     cluster.shutdown().await;
     assert_eq!(result.unwrap(), Answer::Data(json!(true)));
     assert_eq!(transport.0.load(Ordering::Relaxed), 1);
@@ -959,7 +965,7 @@ async fn o03_d01_gateway_routes_eligible_operations_with_zero_topology_reads_per
         ),
         (
             "table.insert_many",
-            json!({"rows": [{"id": 5, "value": 5}, {"id": 3, "value": 3}, {"id": 4, "value": 4}]}),
+            json!({"columns": ["id", "value"], "values": [[5, 3, 4], [5, 3, 4]]}),
             json!(3),
         ),
         ("table.delete", json!({"key": 3}), json!(true)),
@@ -1016,7 +1022,7 @@ async fn o03_d01_gateway_routes_eligible_operations_with_zero_topology_reads_per
     // Ineligible operations and malformed bodies: queued, no topology read.
     for (operation, payload) in [
         ("table.describe", json!({"name": "items"})),
-        ("query.count", json!({"query": {}})),
+        ("query.count", json!({"plan": {}})),
         ("table.drop", json!({})),
     ] {
         let id = nabedra_rt::ids::uuid_v4();
@@ -1148,14 +1154,14 @@ async fn o03_d01_gateway_routes_eligible_operations_with_zero_topology_reads_per
     // An oversized batch is settled at its anchor (its smallest key) and queued.
     // Whitespace pads the body past 1 MiB with few rows.
     let pad = " ".repeat(300);
-    let rows: Vec<String> = (0..4000)
-        .map(|i| format!("{{\"id\":{}{pad},\"value\":{i}}}", 100_000 + i))
-        .collect();
+    let keys: Vec<String> = (0..4000).map(|i| format!("{}{pad}", 100_000 + i)).collect();
+    let values: Vec<String> = (0..4000).map(|i| i.to_string()).collect();
     let id = nabedra_rt::ids::uuid_v4();
     let body = format!(
-        r#"{{"request_id":"{id}","operation":"table.insert_many","payload":{{"table_id":"{}","rows":[{}]}}}}"#,
+        r#"{{"request_id":"{id}","operation":"table.insert_many","payload":{{"table_id":"{}","columns":["id","value"],"values":[[{}],[{}]]}}}}"#,
         cluster.table,
-        rows.join(",")
+        keys.join(","),
+        values.join(",")
     )
     .into_bytes();
     assert!(body.len() > MAX_DIRECT_BATCH_BODY);
@@ -1637,7 +1643,7 @@ async fn d07_o07_route_refresh_reclassifies_cross_range_batch() {
     let body = cluster.body(
         request_id,
         "table.insert_many",
-        json!({"rows": [{"id": 600, "value": 60}, {"id": 100, "value": 10}]}),
+        json!({"columns": ["id", "value"], "values": [[600, 100], [60, 10]]}),
     );
 
     assert_eq!(answer(&gateway, &body, request_id).await, Answer::Queued);
@@ -1734,7 +1740,12 @@ async fn d07_o16_split_and_leader_move_under_load_give_one_outcome_per_request()
         ParticipantReply::DirectPaused { .. }
     ));
     let phase2: Vec<(i64, Uuid)> = (0..16)
-        .map(|i| (if i % 2 == 0 { 100 + i } else { 600 + i }, nabedra_rt::ids::uuid_v4()))
+        .map(|i| {
+            (
+                if i % 2 == 0 { 100 + i } else { 600 + i },
+                nabedra_rt::ids::uuid_v4(),
+            )
+        })
         .collect();
     let mut tasks = Vec::new();
     for (key, id) in phase2.iter().copied() {
@@ -1929,9 +1940,9 @@ async fn d08_direct_requests_fall_back_while_a_queued_intent_is_open() {
     let mut tasks = Vec::new();
     for (id, body) in blocked.iter().cloned() {
         let gateway = gateway.clone();
-        tasks.push(nabedra_rt::task::spawn(
-            async move { answer(&gateway, &body, id).await },
-        ));
+        tasks.push(nabedra_rt::task::spawn(async move {
+            answer(&gateway, &body, id).await
+        }));
     }
     let id = nabedra_rt::ids::uuid_v4();
     let other = cluster.body(
@@ -2097,7 +2108,7 @@ fn o03_scan_and_route_keys_follow_the_route_key_column() {
     };
     let many = body(
         "table.insert_many",
-        json!({"rows": [{"value": 1, "id": 7}, {"id": 3}, {"id": 9, "value": [1, {"id": 0}]}]}),
+        json!({"columns": ["value", "id"], "values": [[1, 2, [1, {"id": 0}]], [7, 3, 9]]}),
     );
     assert_eq!(
         keys(&many),
@@ -2106,7 +2117,7 @@ fn o03_scan_and_route_keys_follow_the_route_key_column() {
     );
     let across = body(
         "table.insert_many",
-        json!({"rows": [{"id": 12}, {"id": -1}]}),
+        json!({"columns": ["id"], "values": [[12, -1]]}),
     );
     assert_eq!(keys(&across), Some((Key::Int64(-1), Key::Int64(12))));
     let upsert = body("table.upsert", json!({"row": {"value": 2, "id": 11}}));
@@ -2120,7 +2131,19 @@ fn o03_scan_and_route_keys_follow_the_route_key_column() {
         body("table.update", json!({"key": 1})),
         body(
             "table.insert_many",
-            json!({"rows": [{"id": 1}, {"id": 1.5}]}),
+            json!({"columns": ["id"], "values": [[1, 1.5]]}),
+        ),
+        body(
+            "table.insert_many",
+            json!({"columns": ["value"], "values": [[1]]}),
+        ),
+        body(
+            "table.insert_many",
+            json!({"columns": ["id", "id"], "values": [[1], [2]]}),
+        ),
+        body(
+            "table.insert_many",
+            json!({"columns": ["id", "value"], "values": [[1]]}),
         ),
     ] {
         assert!(keys(&bad).is_none(), "{}", String::from_utf8_lossy(&bad));

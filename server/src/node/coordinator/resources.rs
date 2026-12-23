@@ -2,6 +2,7 @@
 use super::*;
 use crate::{
     cluster::{
+        machine::serve::Seat,
         member::{Node, NodeState, Registration},
         state::Control,
     },
@@ -35,18 +36,23 @@ impl RemoteScheduler {
             }),
         }
     }
-    pub(super) fn view(&self, root: &Control) -> Result<RemoteView> {
+    /// On a machine that joined, SWIM says who gets offered work. It may be wrong, so it cannot
+    /// leave nobody.
+    pub(super) fn view(&self, root: &Control, seat: Option<&Seat>) -> Result<RemoteView> {
         let mut registry = self.registry.lock().map_err(|_| unavailable())?;
         if root.revision < registry.revision {
             return Err(unavailable());
         }
         let mut nodes = BTreeMap::new();
         let mut limits = Vec::new();
-        for node in root
+        let ready: Vec<_> = root
             .nodes
             .iter()
             .filter(|n| n.state == NodeState::Ready && n.registration == Registration::Verified)
-        {
+            .collect();
+        let answers = |id| seat.is_none_or(|seat| seat.directory.answers(id));
+        let anybody = ready.iter().any(|n| answers(n.node_id));
+        for node in ready.into_iter().filter(|n| !anybody || answers(n.node_id)) {
             let key = (node.node_id, node.incarnation.ok_or_else(unavailable)?);
             let number = if let Some(number) = registry.ids.get(&key) {
                 *number

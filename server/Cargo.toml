@@ -14,7 +14,7 @@ include = ["/src/", "/tests/", "/examples/", "/Cargo.lock", "/README.md", "/LICE
 
 [workspace]
 # `nabedra-kv` builds and tests alone: `cargo test -p nabedra-kv`.
-members = [".", "kv", "columnar", "check", "rt", "protocol", "resources", "oltp-types", "transport", "oltp-storage", "oltp-replication", "sim", "sim-oltp"]
+members = [".", "kv", "columnar", "check", "rt", "protocol", "resources", "oltp-types", "transport", "oltp-storage", "oltp-replication", "swim", "sim", "sim-oltp"]
 # Plain `cargo build` and `cargo test` here build only the server, as before `sim` joined.
 # The simulation crates are members but never default members: they enable
 # `nabedra-rt/sim`, which `src/main.rs` refuses to compile. Name them with `-p`.
@@ -37,6 +37,7 @@ nabedra-protocol = { path = "protocol", version = "=0.5.1" }
 nabedra-resources = { path = "resources", version = "=0.5.1" }
 nabedra-rt = { path = "rt", version = "=0.5.1" }
 nabedra-sim = { path = "sim", version = "=0.5.1" }
+nabedra-swim = { path = "swim", version = "=0.5.1" }
 nabedra-transport = { path = "transport", version = "=0.5.1" }
 
 [lib]
@@ -48,7 +49,7 @@ path = "src/main.rs"
 
 [features]
 default = ["olap", "s3"]
-olap = ["dep:base64", "dep:nabedra-protocol", "dep:nabedra-resources", "dep:nabedra-columnar", "dep:arrow-array", "dep:arrow-buffer", "dep:arrow-ipc", "dep:arrow-schema", "dep:arrow-select", "dep:parquet", "dep:crc32fast"]
+olap = ["dep:base64", "dep:nabedra-protocol", "dep:nabedra-resources", "dep:nabedra-columnar", "dep:nabedra-swim", "dep:socket2", "dep:tokio-rustls", "dep:tower-service", "dep:arrow-array", "dep:arrow-buffer", "dep:arrow-ipc", "dep:arrow-schema", "dep:arrow-select", "dep:parquet", "dep:crc32fast"]
 oltp = ["dep:nabedra-protocol", "dep:nabedra-resources", "dep:nabedra-oltp-types", "dep:nabedra-transport", "dep:nabedra-oltp-storage", "dep:nabedra-oltp-replication", "dep:nabedra-kv", "dep:openraft", "dep:tokio-rustls", "dep:socket2"]
 cache = ["nabedra-rt/net", "dep:clock-bound-client", "dep:hashbrown", "dep:smallvec", "dep:toml", "dep:openraft", "dep:tokio-rustls"]
 test-hooks = []
@@ -88,8 +89,8 @@ arrow-select = { version = "=60.1.0", optional = true }
 parquet = { version = "=60.1.0", optional = true, default-features = false, features = ["arrow"] }
 openraft = { version = "=0.10.0", optional = true, default-features = false, features = ["tokio-rt", "serde"] }
 tokio-rustls = { version = "=0.26.6", optional = true, default-features = false, features = ["tls12", "ring"] }
-# Already in the tree through tokio; used only to enable TCP keepalive.
-socket2 = { version = "=0.6.5", optional = true }
+# Already in the tree through tokio; used only to notice that the other end of a connection is gone.
+socket2 = { version = "=0.6.5", optional = true, features = ["all"] }
 crc32fast = { version = "=1.5.5", optional = true }
 bytes = "=1.12.1"
 nabedra-kv = { workspace = true, optional = true }
@@ -102,6 +103,7 @@ nabedra-transport = { workspace = true, optional = true }
 nabedra-oltp-storage = { workspace = true, optional = true }
 nabedra-oltp-replication = { workspace = true, optional = true }
 nabedra-sim = { workspace = true, optional = true }
+nabedra-swim = { workspace = true, optional = true }
 hashbrown = { version = "=0.17.1", default-features = false, optional = true }
 smallvec = { version = "=1.16.5", optional = true }
 toml = { version = "=1.2.1", default-features = false, features = ["parse", "serde"], optional = true }

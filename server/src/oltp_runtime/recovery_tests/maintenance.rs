@@ -12,7 +12,6 @@ use serde_json::{Value, json};
 use std::fs;
 use uuid::Uuid;
 
-
 fn failed(error: impl std::fmt::Display) -> ProtocolError {
     ProtocolError::new(
         ErrorCode::StorageUnavailable,

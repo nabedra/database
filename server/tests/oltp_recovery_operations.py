@@ -49,7 +49,7 @@ def success(status, reply):
 
 def create(send_op, name):
     return success(*send_op(operation('table.create',
-        dict(name=name, schema={'id': 'int64', 'value': 'int64'}, key='id', format='parquet'))))['id']
+        dict(name=name, columns=[['id', 'int'], ['value', 'int']], key='id', format='parquet'))))['id']
 
 
 def insert(table, key, value):

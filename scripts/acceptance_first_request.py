@@ -70,7 +70,7 @@ def one_round(binary, operation):
 
                 began = time.monotonic()
                 serve = subprocess.Popen([sys.executable, '-m', 'nabedra.cli', 'database', 'serve', '--config',
-                                          str(root / 'config'), '--local-workers', '1', '--threads-per-worker', '2'],
+                                          str(root / 'config')],
                                          stdout=subprocess.PIPE, stderr=diagnostics, env=env)
                 announcement(serve)
                 while True:

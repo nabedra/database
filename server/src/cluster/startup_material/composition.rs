@@ -38,7 +38,7 @@ pub(crate) struct ApiPrepared {
     pub(crate) input: LoadedInput<ApiConfig>,
     pub(crate) auth: Auth,
     pub(crate) tls: Option<TlsMaterial>,
-    backend: HttpMaterial,
+    pub(crate) backend: HttpMaterial,
 }
 #[allow(dead_code)]
 pub(crate) struct BootstrapPrepared {
@@ -46,7 +46,8 @@ pub(crate) struct BootstrapPrepared {
     pub(crate) tls: Option<TlsMaterial>,
     backend: HttpMaterial,
 }
-struct HttpMaterial {
+#[derive(Clone)]
+pub(crate) struct HttpMaterial {
     base: String,
     namespace: Namespace,
     token: HttpToken,
@@ -111,6 +112,75 @@ pub(crate) fn prepare_bootstrap(
     deadline: Instant,
 ) -> Result<BootstrapPrepared, StartupError> {
     bootstrap(&mut Reader::new(path, deadline)?)
+}
+/// What each machine of a database settles for itself.
+pub(crate) struct OwnSettings {
+    /// The most it takes of the machine it runs on.
+    pub(crate) limits: Option<crate::config::WorkerResources>,
+    /// The certificate that clients see.
+    pub(crate) clients: Option<TlsMaterial>,
+}
+/// The configuration of a database that machines join, with the material it names. Their own
+/// settings and addresses come out of it, because everything that stays in the template has to be
+/// the same on all of them.
+pub(crate) fn machine(
+    path: &Path,
+    bytes: &[u8],
+    deadline: Instant,
+) -> Result<(ApiPrepared, OwnSettings), StartupError> {
+    let reader = &mut Reader::new(path, deadline)?;
+    let (input, limits, tls) = shared_input(reader, bytes)?;
+    let auth = reader.auth(&input.value.auth_file)?;
+    let clients = tls.map(|hints| reader.tls(&hints)).transpose()?;
+    let backend = material(reader, &input.value.template)?;
+    Ok((
+        ApiPrepared {
+            input,
+            auth,
+            tls: None,
+            backend,
+        },
+        OwnSettings { limits, clients },
+    ))
+}
+/// What a machine can check before it gets the tokens of the database.
+pub(crate) fn joining(
+    path: &Path,
+    bytes: &[u8],
+    deadline: Instant,
+) -> Result<
+    (
+        ApiConfig,
+        HttpMaterial,
+        Option<crate::config::WorkerResources>,
+    ),
+    StartupError,
+> {
+    let reader = &mut Reader::new(path, deadline)?;
+    let (input, limits, _) = shared_input(reader, bytes)?;
+    let backend = material(reader, &input.value.template)?;
+    Ok((input.value, backend, limits))
+}
+#[allow(clippy::type_complexity)] // One caller takes the three apart at once.
+fn shared_input(
+    reader: &Reader,
+    bytes: &[u8],
+) -> Result<
+    (
+        LoadedInput<ApiConfig>,
+        Option<crate::config::WorkerResources>,
+        Option<crate::cluster::configuration::Tls>,
+    ),
+    StartupError,
+> {
+    let mut input = reader.api_from(bytes)?;
+    let template = &mut input.value.template;
+    let limits = template.resources.take();
+    let tls = template.tls.take();
+    // The list of machines says where they are.
+    template.listen = "0.0.0.0:0".into();
+    template.api_urls = vec!["https://machines:1".into()];
+    Ok((input, limits, tls))
 }
 fn api(reader: &mut Reader) -> Result<ApiPrepared, StartupError> {
     let input = reader.api()?;
@@ -179,6 +249,48 @@ fn material(reader: &mut Reader, template: &Template) -> Result<HttpMaterial, St
     })
 }
 impl HttpMaterial {
+    pub(crate) fn namespace(&self) -> &Namespace {
+        &self.namespace
+    }
+
+    /// The storage alone, without an identity to compare.
+    pub(crate) async fn store(&self) -> Result<crate::storage::RuntimeStore, StartupError> {
+        match &self.s3 {
+            #[cfg(feature = "s3")]
+            Some(options) => self
+                .s3_store(options)
+                .await
+                .map(crate::storage::RuntimeStore::S3),
+            #[cfg(not(feature = "s3"))]
+            Some(_) => Err(StartupError::InvalidConfig),
+            None => self.http_store().map(crate::storage::RuntimeStore::Http),
+        }
+    }
+
+    #[cfg(feature = "s3")]
+    async fn s3_store(
+        &self,
+        options: &crate::cluster::configuration::S3Options,
+    ) -> Result<crate::storage::S3Store, StartupError> {
+        crate::storage::S3Store::connect_region(
+            &options.bucket,
+            self.namespace.clone(),
+            options.region.as_deref(),
+        )
+        .await
+        .map_err(|_| StartupError::StorageUnavailable)
+    }
+
+    fn http_store(&self) -> Result<HttpStore, StartupError> {
+        HttpStore::new(
+            &self.base,
+            self.namespace.clone(),
+            &self.token.value,
+            self.ca.as_ref().map(|ca| ca.pem.as_ref()),
+        )
+        .map_err(|_| StartupError::InvalidConfig)
+    }
+
     async fn connect_async(
         &self,
         template: &Template,
@@ -187,13 +299,7 @@ impl HttpMaterial {
         if let Some(options) = &self.s3 {
             #[cfg(feature = "s3")]
             {
-                let client = crate::storage::S3Store::connect_region(
-                    &options.bucket,
-                    self.namespace.clone(),
-                    options.region.as_deref(),
-                )
-                .await
-                .map_err(|_| StartupError::StorageUnavailable)?;
+                let client = self.s3_store(options).await?;
                 let storage = identity::s3(
                     &options.bucket,
                     &self.namespace,
@@ -222,13 +328,7 @@ impl HttpMaterial {
         template: &Template,
         tls: Option<&TlsMaterial>,
     ) -> Result<ConnectedHttp, StartupError> {
-        let client = HttpStore::new(
-            &self.base,
-            self.namespace.clone(),
-            &self.token.value,
-            self.ca.as_ref().map(|ca| ca.pem.as_ref()),
-        )
-        .map_err(|_| StartupError::InvalidConfig)?;
+        let client = self.http_store()?;
         let storage = identity::http(&self.base, &self.namespace, &self.token, self.ca.as_ref())?;
         let worker = identity::worker(template, &storage, tls)?;
         Ok(ConnectedHttp {
@@ -240,6 +340,34 @@ impl HttpMaterial {
 }
 #[allow(dead_code)]
 impl ApiPrepared {
+    /// The worker of the machine `node_id`, which others reach at `endpoint`.
+    pub(crate) fn worker(
+        &self,
+        node_id: uuid::Uuid,
+        endpoint: String,
+        resources: crate::config::WorkerResources,
+    ) -> BootstrapPrepared {
+        let config = &self.input.value;
+        BootstrapPrepared {
+            input: LoadedInput {
+                bytes: self.input.bytes.clone(),
+                value: Bootstrap {
+                    cluster_id: config.cluster_id,
+                    node_id,
+                    request_id: None,
+                    advertise_url: endpoint,
+                    enrollment_token: self.auth.enrollment_token.clone(),
+                    template: Template {
+                        resources: Some(resources),
+                        ..config.template.clone()
+                    },
+                },
+            },
+            tls: None,
+            backend: self.backend.clone(),
+        }
+    }
+
     pub(crate) async fn connect_async(self) -> Result<ApiReady, StartupError> {
         let backend = self
             .backend

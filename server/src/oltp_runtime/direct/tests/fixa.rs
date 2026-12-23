@@ -179,7 +179,9 @@ async fn d02_fixa_batch_replay_near_deadline_preserves_the_committed_outcome() {
 
     let request = cluster.request(leader, &body, id);
     pause();
-    deadline.set(nabedra_rt::time::now() + request.deadline).unwrap();
+    deadline
+        .set(nabedra_rt::time::now() + request.deadline)
+        .unwrap();
     let mut retry = Box::pin(voter.executor.execute(&handle, request));
     assert!(futures_util::poll!(retry.as_mut()).is_pending());
     resume();

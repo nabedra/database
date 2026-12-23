@@ -1,7 +1,7 @@
 //! Bounded replacement of one captured partition.
 use super::{
-    Change, ChangeSize, MutationResult, RowKey, apply, cell, error, large, merge, row_key, same_scalar,
-    validate_row_mutation,
+    Change, ChangeSize, MutationResult, RowKey, apply, cell, error, large, merge, row_key,
+    same_scalar, validate_row_mutation,
 };
 use crate::{
     engine::{partition, point::BatchRow},

@@ -1,0 +1,583 @@
+#!/usr/bin/env python3
+"""One machine becomes five with the commands it prints, in real containers with a local S3 bucket.
+
+Each container has the server binary, the CLI and access to the bucket, and nothing else. Queries
+run all the time from the first machine, and none may fail. Needs Docker and a built nabedra-db.
+Containers and the network are called ndb-1e-* and are gone at the end.
+"""
+import argparse
+import base64
+from concurrent.futures import ThreadPoolExecutor
+import datetime
+import hashlib
+import itertools
+import json
+from pathlib import Path
+import re
+import secrets
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[2]
+IMAGE = 'python:3.13-slim-trixie'
+RUSTFS = 'rustfs/rustfs@sha256:d56a18b722567850f35bb11f9767d145809e5a98548d4fd3b20fd77318db8774'
+PREFIX = 'ndb-1e-'
+NETWORK = PREFIX + 'net'
+# The bucket has a network of its own, so that what a machine reads from it can be told apart.
+BUCKET_NETWORK = PREFIX + 'z-bucket'
+STORE_KEY, STORE_SECRET = 'fixture' + secrets.token_hex(6), secrets.token_hex(20)
+BUCKET = 'machines'
+CONFIG = 'nabedra-database.json'
+FILES = (CONFIG, 'nabedra-database.auth.json', 'nabedra-database.key')
+# A machine that did a part of the test query has read at least one of its 16 files, of 0.6 MB each.
+PART_BYTES = 500_000
+
+# Runs in the first machine. It never retries, so a query that fails is seen.
+QUERIES = r'''
+import json, os, sys, time
+from nabedra import Database, agg, col
+token = json.load(open('nabedra-database.auth.json'))['data_token']
+db = Database(url='http://127.0.0.1:8000', token=token, mode='olap')
+if sys.argv[1] == 'load':
+    import random
+    table = db.create_table('rows', {'id': int, 'part': int, 'text': str}, key='id')
+    for part in range(16):
+        rows = [{'id': part * 3_000 + n, 'part': part, 'text': random.randbytes(192).hex()} for n in range(3_000)]
+        began = time.time()
+        table.insert_many(rows)
+        print(part, round(time.time() - began, 1), file=sys.stderr, flush=True)
+    print('loaded')
+    sys.exit()
+table = db.table('rows')
+expected = {'rows': 48_000, 'parts': sum(range(16)) * 3_000}
+number = 0
+stop = sys.argv[2] if len(sys.argv) > 2 else '/tmp/stop-queries'
+while not os.path.exists(stop):
+    began = time.time()
+    # A new filter each time, so that no result can be a stored one.
+    number += 1
+    try:
+        got = table.where(col('text') > '!' + str(number)).aggregate(rows=agg.count(), parts=agg.sum('part')).collect()
+        error = None if got == [expected] else 'wrong answer: ' + repr(got)
+    except Exception as failure:
+        error = type(failure).__name__ + ': ' + str(failure)
+    print(json.dumps({'at': began, 'ms': round((time.time() - began) * 1000), 'error': error}), flush=True)
+    time.sleep(0.1)
+'''
+
+# Runs next to a machine and looks for secrets in what goes over its network and in the process list.
+WATCH = r'''
+import glob, os, socket, sys, threading, time
+found, kept = set(), {}
+def wanted():
+    try:
+        return [s.encode() for s in open('/tmp/secrets').read().split()]
+    except OSError:
+        return []
+def processes():
+    while True:
+        for path in glob.glob('/proc/[0-9]*/cmdline'):
+            try:
+                line = open(path, 'rb').read()
+            except OSError:
+                continue
+            for secret in wanted():
+                if secret in line and int(path.split('/')[2]) != os.getpid():
+                    found.add('process list')
+        time.sleep(0.02)
+threading.Thread(target=processes, daemon=True).start()
+line = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3))
+line.bind(('eth0', 0))  # The network between the machines.
+line.settimeout(0.5)
+packets = 0
+last, read = [], 0
+while not os.path.exists('/tmp/stop-watch'):
+    if time.time() - read > 0.5:
+        last, read = wanted(), time.time()
+    try:
+        data = line.recv(65535)
+    except socket.timeout:
+        continue
+    packets += 1
+    for secret in last:
+        if secret in data:
+            found.add('network')
+print(packets, sorted(found))
+'''
+
+
+def run(*command, timeout=120, check=True, **kwargs):
+    result = subprocess.run(command, capture_output=True, text=True, timeout=timeout, **kwargs)
+    if check and result.returncode:
+        raise RuntimeError(f'{command[:4]} failed: {result.stdout[-2000:]} {result.stderr[-2000:]}')
+    return result
+
+
+def changed(token, start, stop):
+    """The token with other bytes there, and a checksum that fits them."""
+    body = bytearray(bytes.fromhex(token.removeprefix('nabedra-join-')))[:-4]
+    for index in range(start, stop):
+        body[index] ^= 0x55
+    return 'nabedra-join-' + (bytes(body) + hashlib.sha256(bytes(body)).digest()[:4]).hex()
+
+
+def address_of(container, network):
+    return run('docker', 'inspect', '-f', '{{(index .NetworkSettings.Networks "' + network + '").IPAddress}}',
+               container).stdout.strip()
+
+
+class Machine:
+    made = itertools.count(10)
+    subnet = None
+
+    def __init__(self, name, binary, *, access=True, tells=()):
+        self.name = PREFIX + name
+        # A machine that comes back has the address it had, also when others are away as well.
+        address = f'{Machine.subnet}.{next(Machine.made)}'
+        secret = STORE_SECRET if access else 'x' * 40
+        run('docker', 'run', '-d', '--init', '--name', self.name, '--network', NETWORK, '--ip', address,
+            '--memory', '3g', '--cpus', '2',
+            '-v', f'{binary}:/usr/local/bin/nabedra-db:ro',
+            '-v', f'{ROOT}/orm/python/src/nabedra:/opt/nabedra/nabedra:ro',
+            '-w', '/root', '-e', 'PYTHONPATH=/opt/nabedra', '-e', 'PYTHONDONTWRITEBYTECODE=1',
+            '-e', f'AWS_ENDPOINT_URL=http://{PREFIX}store:9000', '-e', 'AWS_REGION=us-east-1',
+            '-e', f'AWS_ACCESS_KEY_ID={STORE_KEY}', '-e', f'AWS_SECRET_ACCESS_KEY={secret}',
+            *(part for name, value in dict(tells).items() for part in ('-e', f'{name}={value}')),
+            '-e', 'AWS_EC2_METADATA_DISABLED=true', '-e', 'NABEDRA_S3_FORCE_PATH_STYLE=true', IMAGE, 'sleep', 'infinity')
+        run('docker', 'network', 'connect', BUCKET_NETWORK, self.name)
+        self.shell('printf \'#!/bin/sh\\nexec python3 -m nabedra.cli "$@"\\n\' > /usr/local/bin/nabedra; '
+                   'chmod +x /usr/local/bin/nabedra')
+        self.address = address_of(self.name, NETWORK)
+
+    def shell(self, command, *, check=True, timeout=120):
+        return run('docker', 'exec', self.name, 'sh', '-c', command, check=check, timeout=timeout)
+
+    def background(self, command, log):
+        run('docker', 'exec', '-d', self.name, 'sh', '-c', f'{{ {command}; echo "exit $?"; }} >> {log} 2>&1')
+
+    def python(self, source, *arguments, log=None):
+        """Runs a script without its text in the process list."""
+        path = f'/tmp/{hashlib.sha256(source.encode()).hexdigest()[:8]}.py'
+        subprocess.run(['docker', 'exec', '-i', self.name, 'sh', '-c', f'cat > {path}'], input=source, text=True,
+                       check=True, timeout=30)
+        command = ' '.join(['python3', path, *arguments])
+        return self.background(command, log) if log else self.shell(command, timeout=600)
+
+    def log(self, name='serve.log'):
+        return self.shell(f'cat {name} 2>/dev/null', check=False).stdout
+
+    def received(self):
+        """Bytes that came from the bucket."""
+        for line in self.shell('cat /proc/net/dev').stdout.splitlines():
+            if 'eth1:' in line:
+                return int(line.split(':')[1].split()[0])
+
+    def files(self):
+        return set(self.shell('ls -A').stdout.split()) & set(FILES)
+
+
+class Journey:
+    def __init__(self, options, stack):
+        self.options, self.stack, self.failures, self.results = options, stack, [], {}
+        self.secrets = {STORE_SECRET}
+        self.crashed = self.recovered = None
+
+    def record(self, name, passed, **facts):
+        self.results[name] = dict(passed=passed, **facts)
+        if not passed:
+            self.failures.append(name)
+        print(('PASS ' if passed else 'FAIL ') + name, json.dumps(facts), flush=True)
+
+    def machine(self, name, binary=None, **kwargs):
+        return Machine(name, binary or self.options.binary.resolve(), **kwargs)
+
+    def share_secrets(self, *machines):
+        for machine in machines:
+            subprocess.run(['docker', 'exec', '-i', machine.name, 'sh', '-c', 'cat > /tmp/new; mv /tmp/new /tmp/secrets'],
+                           input='\n'.join(self.secrets), text=True, check=True, timeout=30)
+
+    def invite(self, *flags):
+        """The two lines the first machine prints, and the name of the token."""
+        result = self.first.shell(shlex.join(['nabedra', 'database', 'invite', *flags]))
+        lines = result.stdout.splitlines()
+        assert len(lines) == 2, result.stdout
+        token = re.search(r"'(nabedra-join-[^']+)'", lines[0]).group(1)
+        self.secrets.add(token)
+        self.secrets.add(token.removeprefix('nabedra-join-')[2:66])
+        self.share_secrets(self.first)
+        return lines, token, re.search(r'--revoke (\S+)', result.stderr).group(1)
+
+    def enter(self, machine, lines):
+        """Runs both lines. The first one goes in by the standard input, as somebody would type it."""
+        began = time.time()
+        joined = subprocess.run(['docker', 'exec', '-i', machine.name, 'sh'], input=lines[0] + '\n', text=True,
+                                capture_output=True, timeout=90)
+        seconds = time.time() - began
+        if joined.returncode == 0:
+            machine.background(lines[1], 'serve.log')
+        return joined, seconds
+
+    def works(self, machine, began, within=30):
+        """Seconds until the machine has done a part of a query."""
+        start = machine.received()
+        while time.time() - began < within + 15:
+            if machine.received() - start > PART_BYTES:
+                return round(time.time() - began, 1)
+            time.sleep(0.2)
+        return None
+
+    def members(self):
+        listed = json.loads(self.first.shell('nabedra database machines --json').stdout)['machines']
+        return {machine['address'].rpartition(':')[0]: machine for machine in listed}
+
+    def answers(self):
+        """What the queries said until now."""
+        return [json.loads(line) for line in self.first.log('queries.log').splitlines() if line.startswith('{')]
+
+    def start(self):
+        for _ in range(20):
+            Machine.subnet = f'10.{200 + secrets.randbelow(50)}.{secrets.randbelow(250)}'
+            made = run('docker', 'network', 'create', '--subnet', Machine.subnet + '.0/24', NETWORK, check=False)
+            if made.returncode == 0:
+                break
+        else:
+            raise RuntimeError('no free network: ' + made.stderr)
+        run('docker', 'network', 'create', BUCKET_NETWORK)
+        # The files of the bucket are in memory, so that a busy disk does not decide what we measure.
+        run('docker', 'run', '-d', '--name', PREFIX + 'store', '--network', BUCKET_NETWORK, '--user', '0',
+            '--tmpfs', '/data:size=2g', '-e', 'RUSTFS_ADDRESS=0.0.0.0:9000',
+            '-e', 'RUSTFS_CONSOLE_ENABLE=false', '-e', 'RUSTFS_REGION=us-east-1', '-e', f'RUSTFS_ACCESS_KEY={STORE_KEY}',
+            '-e', f'RUSTFS_SECRET_KEY={STORE_SECRET}', RUSTFS)
+        store = address_of(PREFIX + 'store', BUCKET_NETWORK)
+        for _ in range(100):
+            made = run('curl', '-sf', '-X', 'PUT', '--aws-sigv4', 'aws:amz:us-east-1:s3', '--user',
+                       f'{STORE_KEY}:{STORE_SECRET}', f'http://{store}:9000/{BUCKET}', check=False)
+            if made.returncode == 0:
+                break
+            time.sleep(0.2)
+        else:
+            raise RuntimeError('the local bucket did not start')
+        self.first = self.machine('m1')
+        self.first.shell(f'nabedra database init --storage s3://{BUCKET}/journey')
+        began = time.time()
+        self.first.background('nabedra database serve', 'serve.log')
+        while self.first.shell('python3 -c "import urllib.request as r; r.urlopen(\'http://127.0.0.1:8000/health/ready\')"',
+                               check=False).returncode:
+            assert time.time() - began < 60, 'the first machine never got ready: ' + self.first.log()
+            time.sleep(0.2)
+        self.record('first machine is ready', True, seconds=round(time.time() - began, 1))
+        self.secrets |= set(json.loads(self.first.shell('cat nabedra-database.auth.json').stdout).values())
+        self.share_secrets(self.first)
+        self.first.python(QUERIES, 'load')
+        self.first.python(WATCH, log='watch.log')
+        self.first.python(QUERIES, 'query', log='queries.log')
+
+    def grow(self):
+        self.machines, self.used = [self.first], None
+        for number in range(2, 6):
+            machine = self.machine(f'm{number}')
+            lines, token, _ = self.invite()
+            began = time.time()
+            joined, seconds = self.enter(machine, lines)
+            took = self.works(machine, began) if joined.returncode == 0 else None
+            self.record(f'machine {number} joins and works', took is not None and took <= 30, join_seconds=round(seconds, 1),
+                        works_after_seconds=took, said=(joined.stdout + joined.stderr).strip()[:300])
+            self.used = self.used or lines
+            self.machines.append(machine)
+        states = [machine['state'] for machine in self.members().values()]
+        self.record('five machines work', states == ['works'] * 5, states=states)
+
+    def impostor(self):
+        """The negative control: a build that does not check who it talks to joins the wrong machine."""
+        lines, token, _ = self.invite()
+        lines[0] = lines[0].replace(token, changed(token, 34, 37))
+        for trusts in (False, True):
+            machine = self.machine(f'i{int(trusts)}', self.options.trusting.resolve(),
+                                   tells={'NABEDRA_TEST_TRUST_ANY_MACHINE': 1} if trusts else {})
+            joined, _ = self.enter(machine, lines)
+            name = 'a build that trusts any machine is caught' if trusts else 'the same build that checks is refused'
+            self.record(name, (joined.returncode == 0) == trusts, said=(joined.stdout + joined.stderr).strip()[:300])
+
+    def refuse(self):
+        def line(token, address=None):
+            return [f"printf %s '{token}' | nabedra database join {address or self.first.address + ':8000'} --token-stdin", '']
+
+        fresh, token, _ = self.invite()
+        ended, _, _ = self.invite('--until', (datetime.datetime.now(datetime.UTC) + datetime.timedelta(seconds=4))
+                                  .strftime('%Y-%m-%dT%H:%M:%SZ'))
+        revoked, _, name = self.invite()
+        self.first.shell(f'nabedra database invite --revoke {name}')
+        typed = token[:40] + ('0' if token[40] != '0' else '1') + token[41:]
+        cases = {
+            'a used token': (self.used, 'used', {}),
+            'an expired token': (ended, 'ended|expired', {}),
+            'a revoked token': (revoked, 'revoked|not know|no longer', {}),
+            'a token with a typing error': (line(typed), 'token', {}),
+            'a token with another secret': (line(changed(token, 1, 4)), 'token', {}),
+            'a token of another machine': (line(changed(token, 34, 37)), 'not the one', {}),
+            'the address of another machine': (line(token, self.machines[1].address + ':8000'), 'not the one', {}),
+            'an address where nobody is': (line(token, self.first.address.rpartition('.')[0] + '.250:8000'), 'answers', {}),
+            'a machine without access to the bucket': (fresh, 'may not|access', {'access': False}),
+        }
+        if self.options.trusting:
+            cases['another version'] = (fresh, 'has 0.0.1. Install', {
+                'binary': self.options.trusting.resolve(), 'tells': {'NABEDRA_TEST_VERSION': '0.0.1'}})
+        time.sleep(4)
+        before = set(self.members())
+
+        def attempt(item):
+            number, (what, (lines, expected, how)) = item
+            machine = self.machine(f'x{number}', **how)
+            result, seconds = self.enter(machine, lines)
+            return what, result, seconds, expected, machine.files()
+        with ThreadPoolExecutor(3) as pool:
+            for what, result, seconds, expected, left in pool.map(attempt, enumerate(cases.items())):
+                said = (result.stdout + result.stderr).strip()
+                self.record('refuses ' + what, result.returncode != 0 and seconds < 10 and not left
+                            and re.search(expected, said) is not None, seconds=round(seconds, 1), said=said[:400],
+                            left=sorted(left))
+        self.record('refusals change nothing', set(self.members()) == before)
+        # The token itself was good all the time.
+        machine = self.machine('x99')
+        joined, _ = self.enter(machine, fresh)
+        self.record('the same token works where it should', joined.returncode == 0)
+        time.sleep(3)
+        gone = machine.shell('nabedra database leave', check=False, timeout=200)
+        self.record('a machine that has just come can leave', gone.returncode == 0, said=(gone.stdout + gone.stderr)[-300:])
+
+    def restart(self):
+        # The server gets no chance to say goodbye: this is a crash, twice.
+        machine = self.machines[2]
+        self.crashed = time.time()
+        run('docker', 'restart', '-t', '30', machine.name)
+        time.sleep(1)
+        began = time.time()
+        machine.background('nabedra database serve', 'serve.log')
+        took = self.works(machine, began)
+        self.record('a machine that restarts is back', took is not None and took <= 30, works_after_seconds=took)
+        run('docker', 'kill', machine.name)
+        run('docker', 'start', machine.name)
+        began = time.time()
+        machine.background('nabedra database serve', 'serve.log')
+        took = self.works(machine, began)
+        self.record('a machine that was killed is back', took is not None and took <= 30, works_after_seconds=took)
+        # The next step starts when a query that began after the crash has its answer.
+        back = time.time()
+        answered = False
+        while not answered and time.time() - back < 60:
+            time.sleep(0.5)
+            answered = any(row['at'] > back and not row['error'] for row in self.answers())
+        self.recovered = time.time()
+        rows = [row for row in self.answers() if self.in_crash(row)]
+        errors = [row['error'] for row in rows if row['error']]
+        self.record('no answer is wrong while a machine is killed',
+                    answered and not any('wrong answer' in error for error in errors), queries=len(rows), told_to_try_again=errors[:5], slowest_ms=max((row['ms'] for row in rows), default=None))
+
+    def in_crash(self, row):
+        return self.crashed is not None and row['at'] + row['ms'] / 1000 >= self.crashed and row['at'] <= self.recovered
+
+    def crashes(self):
+        """Two machines crash within seconds, again and again. Reads run on a third and none may fail.
+
+        Every pair has its turn, so the coordinator and the machine that leads the cluster are
+        among them. In the first half both come back at once, in the second they stay away until
+        the others have gone on without them.
+        """
+        self.first.shell('touch /tmp/stop-queries')
+        # What watches the network does not survive the first machine.
+        self.secrets_stay('before the crashes')
+        pairs = list(itertools.combinations(range(len(self.machines)), 2))
+        rounds, slowest, failed = [], 0, []
+        for number in range(self.options.crashes):
+            one, two = (self.machines[n] for n in pairs[number % len(pairs)])
+            witness = next(m for m in self.machines[number % 5:] + self.machines if m not in (one, two))
+            stays_away = number * 2 >= self.options.crashes
+            log, stop = f'crash-{number}.log', f'/tmp/stop-crash-{number}'
+            witness.python(QUERIES, 'query', stop, log=log)
+
+            def answers():
+                return [json.loads(line) for line in witness.log(log).splitlines() if line.startswith('{')]
+
+            def answered_after(moment, within):
+                while time.time() < moment + within:
+                    if any(row['at'] > moment for row in answers()):
+                        return True
+                    time.sleep(0.5)
+                return False
+            answered_after(time.time(), 30)
+            gap = (number % 4) * 1.0
+            began = time.time()
+            run('docker', 'kill', one.name)
+            time.sleep(gap)
+            run('docker', 'kill', two.name)
+
+            def back():
+                for machine in (one, two):
+                    run('docker', 'start', machine.name)
+                    machine.background('nabedra database serve', 'serve.log')
+            if stays_away:
+                answered_after(time.time(), 60)
+            back()
+            here = {machine.address for machine in self.machines}
+            ready, since = False, time.time()
+            while not ready and time.time() - since < 120:
+                listed = witness.shell('nabedra database machines --json', check=False).stdout
+                listed = json.loads(listed)['machines'] if listed.startswith('{') else []
+                ready = {m['address'].rpartition(':')[0] for m in listed if m['state'] == 'works'} >= here
+                time.sleep(0 if ready else 1)
+            answered_after(time.time(), 30)
+            witness.shell(f'touch {stop}')
+            rows = answers()
+            errors = [dict(row, after=round(row['at'] - began, 1)) for row in rows if row['error']]
+            slow = max(row['ms'] for row in rows)
+            slowest = max(slowest, slow)
+            failed += [dict(error, round=number) for error in errors]
+            rounds.append(number)
+            print(f'     crash {number}: {one.name} and {two.name} {gap} s apart, '
+                  f'{"stay away" if stays_away else "back at once"}, {len(rows)} reads, {len(errors)} failed, '
+                  f'slowest {slow} ms, all back: {ready}', flush=True)
+            if not ready:
+                failed.append({'round': number, 'error': 'not all machines came back'})
+        self.record('no read fails when two machines crash', not failed, rounds=len(rounds), slowest_ms=slowest,
+                    failed=len(failed), errors=failed[:8])
+        self.first.shell('rm -f /tmp/stop-queries /tmp/stop-watch')
+        self.first.python(WATCH, log='watch.log')
+        self.first.python(QUERIES, 'query', log='queries.log')
+
+    def leave(self):
+        # The coordinator has the most to hand over.
+        machine = self.machines[3]
+        machine.shell('cp nabedra-database.key /tmp/key')
+        began = time.time()
+        left = machine.shell('nabedra database leave', check=False, timeout=200)
+        self.record('a machine leaves', left.returncode == 0 and machine.address not in self.members(),
+                    seconds=round(time.time() - began, 1), said=(left.stdout + left.stderr).strip()[:400])
+        self.record('its server has ended', machine.log().rstrip().endswith('exit 0'), log=machine.log()[-300:])
+        machine.shell('cp /tmp/key nabedra-database.key')
+        back = machine.shell('timeout 10 nabedra database serve', check=False)
+        self.record('a machine that was removed is refused', back.returncode == 1 and 'taken out' in back.stderr,
+                    said=back.stderr.strip()[:300])
+
+    def first_leaves(self):
+        """The first machine is not special: it hands over and leaves like the others."""
+        self.first.shell('touch /tmp/stop-queries')
+        left = self.first.shell('nabedra database leave', check=False, timeout=200)
+        self.record('the first machine leaves', left.returncode == 0, said=(left.stdout + left.stderr).strip()[:300])
+        second = self.machines[1]
+        second.python(QUERIES, 'query', log='queries.log')
+        rows, began = [], time.time()
+        while len(rows) <= 3 and time.time() - began < 60:
+            time.sleep(0.5)
+            rows = [json.loads(line) for line in second.log('queries.log').splitlines() if line.startswith('{')]
+        second.shell('touch /tmp/stop-queries')
+        self.record('the others go on without it', len(rows) > 3 and not any(row['error'] for row in rows),
+                    queries=len(rows), errors=[row['error'] for row in rows if row['error']][:3])
+
+    def many(self, count):
+        until = (datetime.datetime.now(datetime.UTC) + datetime.timedelta(hours=1)).strftime('%Y-%m-%dT%H:%MZ')
+        lines, _, name = self.invite('--reusable', '--until', until)
+        with ThreadPoolExecutor(10) as pool:
+            machines = list(pool.map(lambda n: self.machine(f'n{n}'), range(count)))
+        with ThreadPoolExecutor(count) as pool:
+            began = time.time()
+            joined = list(pool.map(lambda machine: self.enter(machine, lines), machines))
+        ok = [result.returncode == 0 for result, _ in joined]
+        self.record(f'{count} machines join at once', all(ok), slowest_seconds=round(max(s for _, s in joined), 1),
+                    said=[(r.stdout + r.stderr)[-300:] for r, _ in joined if r.returncode][:3])
+        expected = {machine.address for machine in machines}
+        while time.time() - began < 240:
+            states = {address: machine['state'] for address, machine in self.members().items()}
+            if all(states.get(address) == 'works' for address in expected):
+                break
+            time.sleep(1)
+        self.record(f'{count} machines are ready', all(states.get(a) == 'works' for a in expected),
+                    seconds=round(time.time() - began, 1))
+        with ThreadPoolExecutor(count) as pool:
+            took = list(pool.map(lambda machine: self.works(machine, began, 240), machines))
+        self.record(f'{count} machines work', all(took), slowest_seconds=max((t for t in took if t), default=None),
+                    idle=took.count(None))
+
+    def finish(self):
+        rows = [row for row in self.answers() if not self.in_crash(row)]
+        errors = [row for row in rows if row['error']]
+        self.record('no query failed', len(rows) > 5 and not errors, queries=len(rows), failed=len(errors),
+                    slowest_ms=max((row['ms'] for row in rows), default=None), errors=errors[:5])
+
+    def secrets_stay(self, when=''):
+        self.first.shell('touch /tmp/stop-watch')
+        # The watcher ends with one line of what it saw, and the shell adds how it ended.
+        for _ in range(20):
+            time.sleep(0.5)
+            if 'exit ' in self.first.log('watch.log'):
+                break
+        packets, _, found = self.first.log('watch.log').splitlines()[-2].partition(' ')
+        logs = ''.join(machine.log() for machine in self.machines)
+        keys = [machine.shell('cat nabedra-database.key 2>/dev/null | base64 -w0', check=False).stdout for machine in self.machines]
+        in_logs = [secret for secret in self.secrets | {k for k in keys if k} if secret in logs]
+        self.record(f'no secret in the network, the process list or a log {when}'.strip(),
+                    found == '[]' and int(packets) > 1000 and not in_logs, packets=int(packets), found=found,
+                    in_logs=len(in_logs))
+
+    def run(self):
+        self.start()
+        steps = self.options.steps.split(',')
+        if self.options.trusting:
+            steps.insert(steps.index('many') if 'many' in steps else len(steps), 'impostor')
+        for step in steps:
+            if step == 'many':
+                self.many(self.options.many)
+            else:
+                getattr(self, step)()
+            self.finish() if step in ('grow', 'leave', 'many') else None
+        if 'secrets_stay' not in self.options.steps:
+            self.secrets_stay()
+
+    def logs(self, directory):
+        directory.mkdir(parents=True, exist_ok=True)
+        names = run('docker', 'ps', '-a', '--filter', f'name=^{PREFIX}', '--format', '{{.Names}}').stdout.split()
+        for name in names:
+            if name != PREFIX + 'store':
+                for log in ('serve.log', 'queries.log', *(f'crash-{n}.log' for n in range(self.options.crashes))):
+                    text = run('docker', 'exec', name, 'sh', '-c', f'cat /root/{log}', check=False).stdout
+                    if text:
+                        (directory / f'{name}-{log}').write_text(text)
+        (directory / 'results.json').write_text(json.dumps(self.results, indent=1))
+
+
+def clean():
+    names = run('docker', 'ps', '-aq', '--filter', f'name=^{PREFIX}').stdout.split()
+    if names:
+        run('docker', 'rm', '-f', '-v', *names, timeout=300)
+    for network in (NETWORK, BUCKET_NETWORK):
+        run('docker', 'network', 'rm', network, check=False)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--binary', type=Path, default=ROOT / 'server/target/release/nabedra-db')
+    parser.add_argument('--trusting', type=Path, help='a nabedra-db with the feature test-hooks, for the negative control and another version')
+    parser.add_argument('--steps', default='grow,refuse,restart,crashes,leave,many,secrets_stay,first_leaves')
+    parser.add_argument('--many', type=int, default=20)
+    parser.add_argument('--crashes', type=int, default=20, help='how often two machines crash')
+    parser.add_argument('--logs', type=Path, default=ROOT / 'target/testing-logs/olap-machines')
+    parser.add_argument('--keep', action='store_true', help='leave the containers for a look')
+    options = parser.parse_args()
+    clean()
+    journey = Journey(options, None)
+    try:
+        journey.run()
+    except Exception as error:
+        journey.record('the journey ran to its end', False, error=f'{type(error).__name__}: {error}'[:1500])
+    finally:
+        journey.logs(options.logs)
+        if not options.keep:
+            clean()
+    print(f'{len(journey.results) - len(journey.failures)} passed, {len(journey.failures)} failed')
+    return 1 if journey.failures else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

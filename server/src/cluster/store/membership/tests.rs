@@ -291,7 +291,7 @@ fn readiness(c: &Control) -> ReadinessInput {
     }
 }
 fn ready(c: &Control) -> MembershipCandidate {
-    ready_candidate(c, owner(), &readiness(c), id(12)).unwrap()
+    ready_candidate(c, owner(), &[readiness(c)], id(12)).unwrap()
 }
 #[tokio::test]
 async fn gated_registration_and_readiness_lose_to_takeover_drain_or_replacement() {

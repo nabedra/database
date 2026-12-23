@@ -1,6 +1,7 @@
 use super::*;
 use crate::oltp::mvcc::{catalog::RouteRead, store::ParticipantHandle};
 use crate::oltp_runtime::recovery_tests::index_holds::{self, BuildHold, Checkpoint};
+use crate::oltp_runtime::test_wire::{insert_many, plan, rows};
 use axum::{
     Router,
     body::{Body, to_bytes},
@@ -49,7 +50,7 @@ impl Fixture {
             &app,
             "table.create",
             json!({
-                "name":"items", "schema":{"id":"int64","category":"int64","label":"utf8"},
+                "name":"items", "columns":[["id","int"],["category","int"],["label","text"]],
                 "key":"id", "format":"parquet",
             }),
         )
@@ -490,11 +491,10 @@ fn changed(category: i64) -> Value {
 
 impl Fixture {
     fn query(&self, category: i64) -> Value {
-        json!({"table_id":self.definition.table_id,"query":{
-            "select":["id","category","label"],
-            "filter":{"column":"category","op":"eq","value":category},
-            "group_by":null,"aggregates":null,"order_by":null,"limit":null,
-        }})
+        plan(
+            self.definition.table_id,
+            json!([{"do":"where","all":[["eq",["col",1],["int",category.to_string()]]]}]),
+        )
     }
 
     async fn seed(&self) {
@@ -508,7 +508,7 @@ impl Fixture {
         let result = tests::call(
             &self.app,
             "table.insert_many",
-            json!({"table_id":self.definition.table_id,"rows":rows}),
+            insert_many(self.definition.table_id, json!(rows)),
         )
         .await;
         assert_eq!(result, json!(count));
@@ -544,7 +544,7 @@ impl Fixture {
             assert!(plan.contains("covering true"), "{plan}");
         }
         assert_eq!(
-            tests::call(&self.app, "query.collect", query.clone()).await,
+            rows(&tests::call(&self.app, "query.collect", query.clone()).await),
             *expected
         );
         assert_eq!(
@@ -647,10 +647,9 @@ impl Fixture {
         let id = nabedra_rt::ids::uuid_v4();
         let hold = index_holds::register_checkpoint(id, Checkpoint::ReadPin);
         let (app, query) = (self.app.clone(), self.query(7));
-        let task =
-            nabedra_rt::task::spawn(
-                async move { post(&app, "/v1/operations", TOKEN, id, operation, query).await },
-            );
+        let task = nabedra_rt::task::spawn(async move {
+            post(&app, "/v1/operations", TOKEN, id, operation, query).await
+        });
         let hold = reached(hold).await;
         let replica = self.runtime.services.replica.lock().unwrap();
         assert!(replica.record(id).is_some_and(|record| record.accepted));
@@ -703,6 +702,7 @@ impl Fixture {
                     upper: None,
                 },
                 read_ts,
+                as_of: None,
                 after: None,
                 after_owner: None,
                 lower: None,
@@ -809,7 +809,7 @@ async fn backfill_and_retirement() -> (usize, usize) {
         tests::call(&fixture.app, "query.count", fixture.query(99)).await,
         json!(123)
     );
-    assert_eq!(historical.result().await, original(7));
+    assert_eq!(rows(&historical.result().await), original(7));
 
     let ready_snapshot = fixture.pin_query("query.collect").await;
     let ready_plan = fixture.pin_query("query.explain").await;
@@ -829,7 +829,11 @@ async fn backfill_and_retirement() -> (usize, usize) {
         assert_eq!(entries, *changed(category).as_array().unwrap());
     }
     let (status, retired) = fixture
-        .admin(nabedra_rt::ids::uuid_v4(), "storage.index.retire", fixture.selector(1))
+        .admin(
+            nabedra_rt::ids::uuid_v4(),
+            "storage.index.retire",
+            fixture.selector(1),
+        )
         .await;
     assert_eq!(status, StatusCode::OK, "{retired}");
     fixture.assert_status(1, "retired", false).await;
@@ -849,7 +853,7 @@ async fn backfill_and_retirement() -> (usize, usize) {
         )
         .await;
     assert!(timestamps.advance_floor(authority, None).await.unwrap() <= read_ts.get());
-    assert_eq!(ready_snapshot.result().await, changed(7));
+    assert_eq!(rows(&ready_snapshot.result().await), changed(7));
     let plan = ready_plan.result().await;
     assert!(plan.as_str().unwrap().contains(INDEX), "{plan}");
     let retained = fixture.stored_index_rows(backup.read_ts, 7).await.len();
@@ -1007,7 +1011,11 @@ async fn interrupt_publication() {
     drop(decided);
     index_holds::unregister(catalog_id);
     let (status, body) = fixture
-        .admin(nabedra_rt::ids::uuid_v4(), "storage.index.resume", fixture.selector(1))
+        .admin(
+            nabedra_rt::ids::uuid_v4(),
+            "storage.index.resume",
+            fixture.selector(1),
+        )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["data"]["state"], "ready");

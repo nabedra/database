@@ -1,0 +1,19 @@
+[package]
+name = "nabedra-swim"
+version.workspace = true
+edition = "2024"
+rust-version = "1.94.1"
+description = "Nabedra's membership gossip: which machines of a database answer, told by the machines themselves"
+license = "FSL-1.1-ALv2"
+repository = "https://github.com/nabedra/database"
+readme.workspace = true
+publish = true
+
+[lib]
+name = "nabedra_swim"
+
+[dependencies]
+nabedra-rt = { workspace = true }
+ring = "=0.17.14"
+tokio = { version = "=1.54.1", default-features = false, features = ["net", "rt", "sync", "macros", "time"] }
+uuid = { version = "=1.29.2" }
