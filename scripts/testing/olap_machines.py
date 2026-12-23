@@ -145,7 +145,7 @@ threads = [threading.Thread(target=work, args=(n,)) for n in range(6)]
 # Saves a query in a table, or says what a table holds.
 SAVE = r'''
 import json, sys, time
-from nabedra import Column, Database, Model
+from nabedra import Column, Database, Model, concat
 from nabedra.errors import NotFoundError
 token = json.load(open('nabedra-database.auth.json'))['data_token']
 db = Database(url='http://127.0.0.1:8000', token=token, mode='olap')
@@ -159,7 +159,7 @@ def saved(name, **options):
         part: Column[int]
         text: Column[str]
     return Saved
-Wide = saved('wide', key='id')
+Wide = saved('wide')
 def ask(name, mode, low, count, more, job):
     model = Wide if name == 'saved_wide' else Part
     rows = db.table(model).where(model.id >= low, model.id < low + count)
@@ -175,10 +175,7 @@ if what == 'content':
 elif what == 'keyed':
     db.create_table(saved(name, key='id'))
 elif what == 'wide':
-    import random
-    table = db.create_table(Wide)
-    for low in range(0, 60_000, 1_500):
-        table.insert_many([Wide(id=n, part=n // 3_000, text=random.randbytes(1_600).hex()) for n in range(low, low + 1_500)])
+    db.table(Part).select(id=Part.id, part=Part.part, text=concat(*[Part.text] * 10)).save('wide', 'create')
 else:
     mode, *numbers = rest
     print('asks', flush=True)
@@ -774,8 +771,8 @@ class Journey:
                     and found == {n: n // 3_000 for n in range(count)}, said=calm, rows=len(found))
         if 'rows' not in calm:
             return
-        # 190 MB of rows, more than a machine of 3 GB has beside a job, so they wait on its disk for those of the table.
-        everything = 60_000
+        # 180 MB of rows, more than a machine of 3 GB has beside a job, so they wait on its disk for those of the table.
+        everything = 48_000
         self.first.python(SAVE, 'wide', 'nothing')
         self.first.python(SAVE, 'keyed', 'saved_wide')
         whole = [save(self.first, 'saved_wide', mode, 0, everything, 0, job) for mode, job in (('append', 1), ('merge', 2))]
