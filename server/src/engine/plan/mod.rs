@@ -196,19 +196,29 @@ impl Query {
 
     /// The number of rows, when the index of the table has it and nothing needs to be read.
     pub(crate) fn known_count(&self) -> Option<u64> {
+        fn rows(tree: &Tree, tables: &Tables) -> Option<u64> {
+            match &tree.node {
+                tree::Node::Scan { table, all, .. } if all.is_empty() => {
+                    Some(tables.0[table].rows())
+                }
+                tree::Node::Project { from, .. } => rows(from, tables),
+                tree::Node::Limit {
+                    from,
+                    rows: limit,
+                    skip,
+                    per,
+                } if per.is_empty() => Some(
+                    rows(from, tables)?
+                        .saturating_sub(*skip as u64)
+                        .min(*limit as u64),
+                ),
+                _ => None,
+            }
+        }
         if !explain::is_count(&self.tree) {
             return None;
         }
-        let mut from = self.tree.inputs().pop()?;
-        while let tree::Node::Project { from: inner, .. } = &from.node {
-            from = inner;
-        }
-        match &from.node {
-            tree::Node::Scan { table, all, .. } if all.is_empty() => {
-                Some(self.tables.0[table].rows())
-            }
-            _ => None,
-        }
+        rows(self.tree.inputs().pop()?, &self.tables)
     }
 
     /// What it will read and do.

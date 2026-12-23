@@ -357,7 +357,7 @@ class LocalCluster:
             return json.loads(self.aws("s3", "cp", f"s3://{bucket}/{key}", "-", "--only-show-errors"))
         database = (self.root / "objects.sqlite").as_uri() + "?mode=ro"
         try:
-            with closing(sqlite3.connect(database, uri=True, timeout=0.2)) as db:
+            with closing(sqlite3.connect(database, uri=True, timeout=5)) as db:
                 row = db.execute("SELECT body FROM objects WHERE key = ?", (key,)).fetchone()
         except sqlite3.OperationalError:
             return None
