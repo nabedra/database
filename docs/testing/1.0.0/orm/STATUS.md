@@ -13,7 +13,7 @@ Both ORMs, Python and TypeScript. They share one folder because a record holds o
 | ORM-005 | It finds a working machine by itself | liveness | PENDING | Partly built: several addresses exist for the Cache cluster. |
 | ORM-006 | Reading a lot uses little memory | invariant | PENDING | Streams exist for OLAP tables. Not measured in both languages. |
 | ORM-007 | It works in async Python | use-case | PENDING | Not built. |
-| ORM-008 | My editor and type checker know my tables | use-case | PENDING | In Python the rows read are plain dictionaries, without the types of their columns. |
+| ORM-008 | My editor and type checker know my tables | use-case | FAIL | 2026-12-22 on `921961f1`: right programs pass and 100 models add at most 4.2 s. Wrong ones reported: 40 of 60 in Python, 47 in TypeScript (57 needed). Python rows of `select(name=...)` have no types, TypeScript adds `null` to some results, and Python has `Any` in public signatures. [Evidence](evidence/development/ORM-008.md). |
 | ORM-009 | One command installs it, and nothing else comes along | use-case | PENDING | The Python package is published. The TypeScript one is not on npm. |
 | ORM-010 | Every example in the guides works as printed | invariant | PENDING | No check has run. |
 | ORM-011 | Someone new builds an app in half an hour | use-case | PENDING | Waits for transactions. |

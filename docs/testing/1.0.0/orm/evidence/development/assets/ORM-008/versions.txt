@@ -1,0 +1,5 @@
+mypy 2.5.0 (compiled: yes)
+pyright 1.1.414
+Version 7.1.2
+Python 3.14.4
+v22.22.1
