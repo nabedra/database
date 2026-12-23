@@ -19,6 +19,8 @@ pub struct Disk {
     limit: u64,
     used: AtomicU64,
     written: AtomicU64,
+    /// The disk this one is a part of, which has the limit.
+    whole: Option<Arc<Disk>>,
 }
 
 impl Disk {
@@ -28,6 +30,15 @@ impl Disk {
             limit,
             used: AtomicU64::new(0),
             written: AtomicU64::new(0),
+            whole: None,
+        }
+    }
+
+    /// Counts what one step writes, under the limit of the whole query.
+    pub fn part(whole: &Arc<Self>) -> Self {
+        Self {
+            whole: Some(Arc::clone(whole)),
+            ..Self::new(whole.dir.clone(), u64::MAX)
         }
     }
 
@@ -44,8 +55,13 @@ impl Disk {
     pub(super) fn take(&self, bytes: u64) -> Result<()> {
         let needed = self.used.fetch_add(bytes, Ordering::Relaxed) + bytes;
         if needed > self.limit {
-            self.give(bytes);
+            self.used.fetch_sub(bytes, Ordering::Relaxed);
             return Err(Error::Resources { needed });
+        }
+        if let Some(whole) = &self.whole {
+            whole.take(bytes).inspect_err(|_| {
+                self.used.fetch_sub(bytes, Ordering::Relaxed);
+            })?;
         }
         self.written.fetch_add(bytes, Ordering::Relaxed);
         Ok(())
@@ -53,6 +69,9 @@ impl Disk {
 
     pub(super) fn give(&self, bytes: u64) {
         self.used.fetch_sub(bytes, Ordering::Relaxed);
+        if let Some(whole) = &self.whole {
+            whole.give(bytes);
+        }
     }
 }
 

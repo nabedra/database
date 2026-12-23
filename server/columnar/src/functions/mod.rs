@@ -45,6 +45,11 @@ pub enum Expr {
         function: String,
         args: Vec<Expr>,
     },
+    /// The same value in a type that holds it, as where an int meets a decimal.
+    Cast {
+        value: Box<Expr>,
+        to: DataType,
+    },
 }
 
 /// A value in the plan itself.
@@ -99,6 +104,13 @@ impl Expr {
                     .map(|arg| arg.bind(schema))
                     .collect::<Result<_>>()?;
                 (function.bind)(Args::new(function, args))
+            }
+            Self::Cast { value, to } => {
+                let value = value.bind(schema)?;
+                if value.data_type() == to {
+                    return Ok(value);
+                }
+                convert::widen(value, to)
             }
         }
     }

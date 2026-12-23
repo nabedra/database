@@ -34,7 +34,7 @@ pub use key::By;
 pub use limit::{limit, limit_per};
 pub use memory::{Disk, Memory, Space};
 pub use rows::{Rows, distinct, divide, explode, union};
-pub use run::{Keeper, Kept};
+pub use run::{Keeper, Kept, merge};
 pub use sort::sort;
 pub use total::{Function, Total};
 pub use window::{Last, Over, Window, WindowFunction};

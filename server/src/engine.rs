@@ -23,6 +23,7 @@ pub(crate) use job::{
 mod mutation;
 mod partition;
 mod partition_cache;
+pub(crate) mod plan;
 mod query;
 mod read;
 pub(crate) mod stream;

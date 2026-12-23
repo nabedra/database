@@ -28,7 +28,7 @@ pub(crate) mod stream;
 
 pub use partition::{EncodedPartition, encode_partition_range};
 pub(crate) use partition::{batch_key, encode_batch_range_each, encode_partition_range_each};
-pub(crate) use read::partition_batches;
+pub(crate) use read::{ColumnFile, partition_batches};
 pub(crate) use stream::{read_partition_key, scan_partition_batches};
 
 /// Storage and transport callers cap the closed object before collecting it.

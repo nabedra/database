@@ -8,7 +8,7 @@ use crate::{
     protocol::{self, ColumnId, ProtocolError, Row, TableDescriptor},
     storage::PartitionFile,
 };
-use arrow_array::{RecordBatch, RecordBatchOptions, new_null_array};
+use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions, new_null_array};
 use arrow_schema::Schema;
 use bytes::Bytes;
 use parquet::{
@@ -16,7 +16,7 @@ use parquet::{
         ProjectionMask,
         arrow_reader::{
             ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReader,
-            ParquetRecordBatchReaderBuilder,
+            ParquetRecordBatchReaderBuilder, statistics::StatisticsConverter,
         },
     },
     basic::{Compression, ConvertedType, LogicalType, Type},
@@ -347,6 +347,136 @@ impl Iterator for ShardBatches {
             RecordBatch::try_new_with_options(self.schema.clone(), columns, &options)
                 .map_err(|_| stored()),
         )
+    }
+}
+
+/// A shard whose digest was already checked, read by column. It trusts what this server wrote, so it
+/// doesn't walk through every page first.
+#[derive(Clone)]
+pub(crate) struct ColumnFile {
+    bytes: Bytes,
+    metadata: ArrowReaderMetadata,
+    logical_to_physical: Vec<Option<usize>>,
+    rows: usize,
+}
+
+impl ColumnFile {
+    pub(crate) fn open(
+        table: &TableDescriptor,
+        bytes: Bytes,
+        expected_rows: u64,
+    ) -> Result<Self, ProtocolError> {
+        let footer = check_envelope(&bytes)?;
+        footer::validate(footer, protocol::MAX_SCHEMA_LEAVES)?;
+        let metadata = Arc::new(
+            ParquetMetaDataReader::new()
+                .parse_and_finish(&bytes)
+                .map_err(|_| stored())?,
+        );
+        if metadata.file_metadata().num_rows() as u64 != expected_rows {
+            return Err(stored());
+        }
+        let (_, _, logical_to_physical) = bind_columns(table, &metadata)?;
+        let options = ArrowReaderOptions::new().with_skip_arrow_metadata(true);
+        let metadata = ArrowReaderMetadata::try_new(metadata, options).map_err(|_| stored())?;
+        for (index, ty) in logical_to_physical.iter().zip(table.schema.values()) {
+            if let Some(index) = index
+                && metadata.schema().field(*index).data_type() != &columns::data_type(ty)
+            {
+                return Err(stored());
+            }
+        }
+        Ok(Self {
+            rows: usize::try_from(expected_rows).map_err(|_| stored())?,
+            bytes,
+            metadata,
+            logical_to_physical,
+        })
+    }
+
+    pub(crate) fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// The smallest and the largest value of a column, for each row group. Empty where the file
+    /// doesn't say.
+    pub(crate) fn bounds(&self, column: usize) -> Option<(ArrayRef, ArrayRef)> {
+        let physical = (*self.logical_to_physical.get(column)?)?;
+        let field = self.metadata.schema().field(physical);
+        let statistics = StatisticsConverter::try_new(
+            field.name(),
+            self.metadata.schema(),
+            self.metadata.parquet_schema(),
+        )
+        .ok()?;
+        let groups = self.metadata.metadata().row_groups();
+        Some((
+            statistics.row_group_mins(groups).ok()?,
+            statistics.row_group_maxes(groups).ok()?,
+        ))
+    }
+
+    /// Bytes of these columns in the file.
+    pub(crate) fn column_bytes(&self, columns: &[usize]) -> u64 {
+        let schema = self.metadata.parquet_schema();
+        let wanted: BTreeSet<_> = columns
+            .iter()
+            .filter_map(|column| self.logical_to_physical[*column])
+            .collect();
+        self.metadata
+            .metadata()
+            .row_groups()
+            .iter()
+            .flat_map(|group| group.columns().iter().enumerate())
+            .filter(|(leaf, _)| wanted.contains(&schema.get_column_root_idx(*leaf)))
+            .map(|(_, chunk)| chunk.uncompressed_size().max(0) as u64)
+            .sum()
+    }
+
+    /// Some columns, in ascending order, of some rows.
+    pub(crate) fn batches(
+        self,
+        table: &TableDescriptor,
+        columns: &[usize],
+        rows: Range<usize>,
+    ) -> Result<ShardBatches, ProtocolError> {
+        const BATCH_ROWS: usize = 8192;
+        let physical: BTreeSet<_> = columns
+            .iter()
+            .filter_map(|column| self.logical_to_physical[*column])
+            .collect();
+        let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(self.bytes, self.metadata);
+        let mask = ProjectionMask::roots(builder.parquet_schema(), physical.iter().copied());
+        let schema = Arc::new(Schema::new(
+            columns
+                .iter()
+                .map(|column| {
+                    let (name, ty) = table.schema.iter().nth(*column).ok_or_else(stored)?;
+                    Ok(logical_field(table, name, ty))
+                })
+                .collect::<Result<Vec<_>, ProtocolError>>()?,
+        ));
+        let mapping = columns
+            .iter()
+            .map(|column| {
+                self.logical_to_physical[*column].map(|index| physical.range(..index).count())
+            })
+            .collect();
+        let mut builder = builder.with_projection(mask).with_batch_size(BATCH_ROWS);
+        if rows != (0..self.rows) {
+            builder = builder.with_offset(rows.start).with_limit(rows.len());
+        }
+        Ok(ShardBatches {
+            reader: builder.build().map_err(|_| stored())?,
+            schema,
+            mapping,
+        })
+    }
+}
+
+impl ShardBatches {
+    pub(crate) fn schema(&self) -> &Arc<Schema> {
+        &self.schema
     }
 }
 

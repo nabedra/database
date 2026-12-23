@@ -1925,6 +1925,7 @@ dependencies = [
  "libc",
  "mime",
  "nabedra-check",
+ "nabedra-columnar",
  "nabedra-kv",
  "nabedra-oltp-replication",
  "nabedra-oltp-storage",

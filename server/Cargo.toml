@@ -48,7 +48,7 @@ path = "src/main.rs"
 
 [features]
 default = ["olap", "s3"]
-olap = ["dep:nabedra-protocol", "dep:nabedra-resources", "dep:arrow-array", "dep:arrow-buffer", "dep:arrow-ipc", "dep:arrow-schema", "dep:arrow-select", "dep:parquet"]
+olap = ["dep:nabedra-protocol", "dep:nabedra-resources", "dep:nabedra-columnar", "dep:arrow-array", "dep:arrow-buffer", "dep:arrow-ipc", "dep:arrow-schema", "dep:arrow-select", "dep:parquet"]
 oltp = ["dep:nabedra-protocol", "dep:nabedra-resources", "dep:nabedra-oltp-types", "dep:nabedra-transport", "dep:nabedra-oltp-storage", "dep:nabedra-oltp-replication", "dep:nabedra-kv", "dep:openraft", "dep:tokio-rustls", "dep:socket2"]
 cache = ["nabedra-rt/net", "dep:clock-bound-client", "dep:hashbrown", "dep:smallvec", "dep:toml", "dep:openraft", "dep:tokio-rustls"]
 test-hooks = []
@@ -93,6 +93,7 @@ tokio-rustls = { version = "=0.26.6", optional = true, default-features = false,
 socket2 = { version = "=0.6.5", optional = true }
 bytes = "=1.12.1"
 nabedra-kv = { workspace = true, optional = true }
+nabedra-columnar = { workspace = true, optional = true }
 nabedra-rt = { workspace = true }
 nabedra-protocol = { workspace = true, optional = true }
 nabedra-resources = { workspace = true, optional = true }

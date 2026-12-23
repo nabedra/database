@@ -1,0 +1,395 @@
+//! Runs the queries that the ORMs send.
+//!
+//! [`Query::new`] turns a checked plan into a tree of steps and makes it cheaper, [`Query::start`] runs
+//! it on the CPUs of this worker, and [`Running`] gives its rows. Nothing here knows about requests,
+//! queues or other workers: the caller brings the files of each table at one moment, and a [`Site`]
+//! with the threads, the memory and the disk to use.
+mod budget;
+mod crew;
+mod explain;
+mod expression;
+mod meter;
+mod optimize;
+mod pages;
+mod run;
+mod scan;
+mod skip;
+mod source;
+mod temp;
+mod tree;
+
+pub(crate) use explain::Report;
+pub(crate) use pages::{Part, Parts, Place, Reader, with_next};
+pub(crate) use scan::{Bucket, Stop, Table};
+pub(crate) use source::{Store, tables};
+pub(crate) use temp::Temp;
+
+use crate::{
+    protocol::{ErrorCode, Outcome, ProtocolError},
+    scheduling::MemoryCharge,
+    worker_pool::WorkerPool,
+};
+use arrow_array::RecordBatch;
+use budget::{Budget, Capped, Files, StepSpace};
+use crew::Crew;
+use meter::Step;
+use nabedra_columnar::{Error, operators::{Disk, Rows, Space}};
+use nabedra_protocol::{
+    check::{Column, Schemas, TypedPlan},
+    plan::{Plan, Source},
+};
+use optimize::Sizes;
+use run::{ByFile, Runner};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, atomic::AtomicUsize},
+    time::{Duration, Instant},
+};
+use tree::Tree;
+use uuid::Uuid;
+
+/// The tables of a query, all as they were at one moment.
+#[derive(Clone, Default)]
+pub(crate) struct Tables(Arc<BTreeMap<Uuid, Table>>, Arc<Vec<MemoryCharge>>);
+
+impl Tables {
+    /// With the memory that the lists of files take.
+    pub(crate) fn new(tables: BTreeMap<Uuid, Table>, memory: Vec<MemoryCharge>) -> Self {
+        Self(Arc::new(tables), Arc::new(memory))
+    }
+}
+
+impl Schemas for Tables {
+    fn columns(&self, table: Uuid) -> Option<Vec<Column>> {
+        self.0.get(&table).map(Table::columns)
+    }
+}
+
+/// Where a query runs, and what it may use.
+pub(crate) struct Site {
+    pub pool: WorkerPool,
+    /// The request of the worker's scheduler that everything is counted for.
+    pub request: u64,
+    /// Memory that is granted already to the job that calls.
+    pub granted: u64,
+    pub temp: Arc<Temp>,
+    pub bucket: Arc<dyn Bucket>,
+    pub stop: Stop,
+}
+
+/// A query ready to run.
+pub(crate) struct Query {
+    tree: Tree,
+    columns: Vec<Column>,
+    tables: Tables,
+    sizes: Sizes,
+}
+
+impl Query {
+    pub(crate) fn new(plan: &Plan, tables: &Tables) -> Result<Self, ProtocolError> {
+        let typed = checked(plan, tables)?;
+        Ok(Self::of(tree::grow(&typed), typed.result().to_vec(), tables))
+    }
+
+    /// How many rows the query has, instead of the rows.
+    pub(crate) fn count(plan: &Plan, tables: &Tables) -> Result<Self, ProtocolError> {
+        let typed = checked(plan, tables)?;
+        let tree = tree::count(tree::grow(&typed));
+        let columns = tree.columns.clone();
+        Ok(Self::of(tree, columns, tables))
+    }
+
+    fn of(tree: Tree, columns: Vec<Column>, tables: &Tables) -> Self {
+        let sizes = Sizes {
+            rows: tables.0.iter().map(|(id, table)| (*id, table.rows())).collect(),
+            keys: tables
+                .0
+                .iter()
+                .filter_map(|(id, table)| Some((*id, table.key()?)))
+                .collect(),
+        };
+        Self {
+            tree: optimize::optimize(tree, &sizes),
+            columns,
+            tables: tables.clone(),
+            sizes,
+        }
+    }
+
+    pub(crate) fn columns(&self) -> &[Column] {
+        &self.columns
+    }
+
+    /// The number of rows, when the index of the table has it and nothing needs to be read.
+    pub(crate) fn known_count(&self) -> Option<u64> {
+        if !explain::is_count(&self.tree) {
+            return None;
+        }
+        let mut from = self.tree.inputs().pop()?;
+        while let tree::Node::Project { from: inner, .. } = &from.node {
+            from = inner;
+        }
+        match &from.node {
+            tree::Node::Scan { table, all, .. } if all.is_empty() => {
+                Some(self.tables.0[table].rows())
+            }
+            _ => None,
+        }
+    }
+
+    /// What it will read and do.
+    pub(crate) fn explain(&self) -> String {
+        let (lines, reads) = explain::lines(&self.tree, &self.tables.0, &self.sizes);
+        explain::plan(&lines, &reads)
+    }
+
+    /// Whether each row of the result comes from one row of a table, in the order of the table.
+    pub(crate) fn row_by_row(&self) -> bool {
+        self.tree.row_by_row()
+    }
+
+    /// Runs it. Rows are made as they are asked for, on the calling thread and those that help it, so
+    /// the caller is a job of the worker's pool.
+    pub(crate) fn start(&self, site: &Site) -> Result<Running, ProtocolError> {
+        self.run(site, &self.tables, false)
+    }
+
+    /// The same for a reader that takes its time. A query that looks at rows one by one starts at the
+    /// file of `place`. Any other runs to its end and only keeps its rows.
+    fn start_at(&self, site: &Site, place: &Place) -> Result<Running, ProtocolError> {
+        if !self.row_by_row() {
+            let mut running = self.run(site, &self.tables, false)?;
+            running.settle()?;
+            return Ok(running);
+        }
+        let mut tables = (*self.tables.0).clone();
+        for table in tables.values_mut() {
+            *table = table.one_part(place.shard, place.shards, place.file());
+        }
+        let tables = Tables(Arc::new(tables), Arc::clone(&self.tables.1));
+        self.run(site, &tables, true)
+    }
+
+    fn run(&self, site: &Site, tables: &Tables, by_file: bool) -> Result<Running, ProtocolError> {
+        let resources = site.pool.resources();
+        let task = resources.task_memory_limit_bytes;
+        let crew = Crew::new(&site.pool, site.request, task);
+        // Each thread may hold what one task may, and one more task can always start beside them.
+        let budget = Budget::new(
+            site.pool.scheduler().clone(),
+            0,
+            site.granted,
+            task.saturating_mul(crew.threads() as u64),
+            task.min(resources.working_bytes() / 8),
+        );
+        let disk = site.temp.disk()?;
+        let (lines, _) = explain::lines(&self.tree, &tables.0, &self.sizes);
+        let steps: Vec<Arc<Step>> = numbered(&self.tree)
+            .into_iter()
+            .zip(lines)
+            .map(|(from, line)| {
+                Arc::new(Step {
+                    depth: line.depth,
+                    text: line.text,
+                    from,
+                    space: StepSpace::new(&budget, &disk),
+                    seen: meter::Counts::default(),
+                })
+            })
+            .collect();
+        let runner = Runner {
+            crew,
+            files: Files::new(Arc::clone(&budget)),
+            disk: Arc::clone(&disk),
+            bucket: Arc::clone(&site.bucket),
+            tables: Arc::clone(&tables.0),
+            stop: site.stop.clone(),
+            steps: steps.clone(),
+        };
+        let started = nabedra_rt::time::now_std();
+        let temp = Arc::clone(&site.temp);
+        let rows = if by_file {
+            runner.rows_by_file(&self.tree).map(Answer::Files)
+        } else {
+            runner.rows(&self.tree).map(Answer::Rows)
+        };
+        Ok(Running {
+            rows: rows.map_err(|error| told(error, &temp))?,
+            stop: site.stop.clone(),
+            took: None,
+            steps,
+            budget,
+            disk,
+            temp,
+            started,
+        })
+    }
+}
+
+/// The steps that each step takes its rows from, in the order the runner numbers them.
+fn numbered(tree: &Tree) -> Vec<Vec<usize>> {
+    fn walk(tree: &Tree, found: &mut Vec<Vec<usize>>) {
+        let own = found.len();
+        found.push(Vec::new());
+        for from in tree.inputs() {
+            let next = found.len();
+            found[own].push(next);
+            walk(from, found);
+        }
+    }
+    let mut found = Vec::new();
+    walk(tree, &mut found);
+    found
+}
+
+fn checked(plan: &Plan, tables: &Tables) -> Result<TypedPlan, ProtocolError> {
+    if has_files(plan) {
+        return Err(ProtocolError::new(
+            ErrorCode::UnsupportedOperation,
+            "this version of the server doesn't read files in a query yet. Load them into a table first",
+            Outcome::NotApplied,
+        ));
+    }
+    Ok(plan.check(tables)?)
+}
+
+fn has_files(plan: &Plan) -> bool {
+    use nabedra_protocol::plan::Step;
+    matches!(plan.from, Source::Files(_))
+        || plan.steps.iter().any(|step| match step {
+            Step::Join { with, .. } | Step::Union(with) => has_files(with),
+            _ => false,
+        })
+}
+
+/// The rows of a query while it runs. Dropping it stops the query and gives back all it held.
+pub(crate) struct Running {
+    rows: Answer,
+    stop: Stop,
+    /// How long it ran, once it only keeps its rows.
+    took: Option<Duration>,
+    steps: Vec<Arc<Step>>,
+    budget: Arc<Budget>,
+    disk: Arc<Disk>,
+    temp: Arc<Temp>,
+    started: Instant,
+}
+
+enum Answer {
+    Rows(Rows),
+    Files(ByFile),
+}
+
+/// Rows that wait for a client stay in memory up to this many bytes, and then go to the disk.
+const WAITING_BYTES: usize = 16 << 20;
+
+impl Running {
+    /// The next rows in order with the file they come from, or nothing after the last ones.
+    fn next(&mut self) -> Result<Option<(u64, RecordBatch)>, ProtocolError> {
+        match &mut self.rows {
+            Answer::Rows(rows) => rows.next().map(|batch| batch.map(|batch| (0, batch))),
+            Answer::Files(rows) => rows.next(),
+        }
+        .transpose()
+        .map_err(|error| told(error, &self.temp))
+    }
+
+    /// Runs to the end and keeps the rows, so that everything else is given back.
+    fn settle(&mut self) -> Result<(), ProtocolError> {
+        let Answer::Rows(rows) = &mut self.rows else {
+            return Ok(());
+        };
+        let own = &self.steps[0].space;
+        let memory = Arc::new(Capped {
+            whole: Arc::clone(&own.memory) as _,
+            limit: WAITING_BYTES,
+            used: AtomicUsize::new(0),
+        });
+        let space = StepSpace {
+            space: Space::new(memory, Arc::clone(&own.disk)),
+            ..own.clone()
+        };
+        let rows = std::mem::replace(rows, Rows::new(Arc::clone(rows.schema()), None));
+        let kept = run::keep(rows, &space, &self.stop).and_then(|kept| kept.read());
+        self.rows = Answer::Rows(kept.map_err(|error| told(error, &self.temp))?);
+        self.took = Some(nabedra_rt::time::elapsed(self.started));
+        Ok(())
+    }
+
+    fn by_file(&self) -> bool {
+        matches!(self.rows, Answer::Files(_))
+    }
+
+    fn outlive_job(&self) -> Result<(), ProtocolError> {
+        if self.budget.outlive_job() {
+            return Ok(());
+        }
+        Err(ProtocolError::new(
+            ErrorCode::Overloaded,
+            "the worker has no memory to keep the rest of the result now",
+            Outcome::NotApplied,
+        ))
+    }
+
+    /// What it did so far.
+    pub(crate) fn report(&self) -> Report {
+        let took = self
+            .took
+            .unwrap_or_else(|| nabedra_rt::time::elapsed(self.started));
+        Report::new(&self.steps, took, self.budget.peak(), self.disk.written())
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.stop.now();
+    }
+}
+
+fn internal(error: &dyn std::fmt::Display) -> ProtocolError {
+    eprintln!("nabedra-db: a query failed ({error})");
+    ProtocolError::new(
+        ErrorCode::InternalError,
+        "the query failed inside the server",
+        Outcome::NotApplied,
+    )
+}
+
+/// An error of the engine as the user reads it.
+fn told(error: Error, temp: &Temp) -> ProtocolError {
+    let wrong = |message| ProtocolError::new(ErrorCode::ValidationError, message, Outcome::NotApplied);
+    match error {
+        Error::Source(error) => match error.downcast::<ProtocolError>() {
+            Ok(error) => *error,
+            Err(error) => internal(&error),
+        },
+        Error::Resources { needed } => ProtocolError::new(
+            ErrorCode::LimitExceeded,
+            format!(
+                "the query needs at least {} of temporary disk and this worker gives it {}. Read fewer \
+                 rows or columns, or give the worker more memory or disk",
+                explain::size(needed),
+                explain::size(temp.limit()),
+            ),
+            Outcome::NotApplied,
+        ),
+        Error::Io(error) => {
+            eprintln!("nabedra-db: a temporary file failed ({error})");
+            ProtocolError::new(
+                ErrorCode::StorageUnavailable,
+                "the temporary disk of the worker can't be used",
+                Outcome::NotApplied,
+            )
+        }
+        Error::Column { column, error } => match *error {
+            Error::Overflow(_) | Error::DivisionByZero | Error::Invalid { .. } => {
+                wrong(format!("column \"{column}\": {error}"))
+            }
+            other => told(other, temp),
+        },
+        Error::Overflow(_) | Error::DivisionByZero | Error::Invalid { .. } | Error::Type(_) => {
+            wrong(error.to_string())
+        }
+        other => internal(&other),
+    }
+}

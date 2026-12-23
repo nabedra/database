@@ -12,7 +12,7 @@ use arrow_ipc::reader::StreamReader;
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::SchemaRef;
 
-use super::key::{Encoder, Keys};
+use super::key::{By, Encoder, Keys};
 use super::memory::{Disk, Held, Space};
 use super::rows::{Rows, batch, batch_bytes, split};
 use super::{BATCH, BATCH_BYTES, PIECE_BYTES};
@@ -314,6 +314,27 @@ impl Kept {
         });
         Ok(Rows::new(Arc::clone(&self.schema), batches))
     }
+}
+
+/// One sorted stream of parts that `sort` left in this order.
+pub fn merge(parts: Vec<Kept>, schema: &SchemaRef, by: &[By], space: &Space) -> Result<Rows> {
+    let kinds: Vec<_> = schema.fields().iter().map(|f| f.data_type().clone()).collect();
+    let by = by.to_vec();
+    let orders: Orders = Box::new(move || {
+        let kind = |column: usize| &kinds[column];
+        let all = (0..kinds.len()).map(By::asc);
+        let ties = Encoder::new(kind, all)?.exact();
+        Ok((Encoder::new(kind, by.iter().copied())?, Some(ties)))
+    });
+    let (same, space) = (Arc::clone(schema), space.clone());
+    Ok(Rows::later(Arc::clone(schema), move || {
+        let (runs, held): (Vec<_>, Vec<_>) =
+            parts.into_iter().map(|part| (part.run, part.held)).unzip();
+        let merge = Merge::new(&same, runs, &orders, &space)?;
+        Ok(merge.inspect(move |_| {
+            let _until_the_end = &held;
+        }))
+    }))
 }
 
 /// Rows picked from several arrays, gathered at once.
