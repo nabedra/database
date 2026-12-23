@@ -17,11 +17,12 @@ import threading
 import time
 import uuid
 
+from acceptance_nodes import plan
 from acceptance_scheduler import request, wait_for
 from acceptance_scheduler_load import (
     LoadCluster, Observer, distribution, execution, machine, observed_terminal,
 )
-from nabedra import Database
+from nabedra import Column, Database, Model, col
 
 
 WARMUP_AND_REPETITIONS = 4
@@ -42,13 +43,23 @@ class Workload:
     ordinary_rate: int = 0
 
 
+class Sample(Model):
+    id: Column[int]
+    payload: Column[str]
+
+
 def seed_table(db, name, count, width, seed):
+    class Item(Model, table=name, key='id'):
+        id: Column[int]
+        selected: Column[bool]
+        payload: Column[str]
+
     rng = random.Random(seed)
     alphabet = string.ascii_letters + string.digits
-    rows = [dict(id=index, selected=index % 4 == 0,
+    rows = [Item(id=index, selected=index % 4 == 0,
                  payload=''.join(rng.choices(alphabet, k=rng.randint(*width))))
             for index in range(count)]
-    table = db.create_table(name, {'id': int, 'selected': bool, 'payload': str}, key='id')
+    table = db.create_table(Item)
     # Bound the setup mutation when the fixture runs beside other test jobs.
     # Seed the same rows before creating the snapshot used by every trial.
     for start in range(0, count, 128):
@@ -70,7 +81,7 @@ class BenchmarkCluster(LoadCluster):
     def table_revision(self, table):
         if self.catalog_format < 7:
             return self.read_object('catalog.json')['commit_id']
-        return self.read_object(f'table-control/heads/{table.id}.json')['decision_head']
+        return self.read_object(f'table-control/heads/{table.describe().id}.json')['decision_head']
 
     def wire_count(self, rows):
         return str(rows) if self.catalog_format >= 8 else rows
@@ -83,8 +94,7 @@ class BenchmarkCluster(LoadCluster):
         # range indexes have different encodings, and obsolete partition objects
         # can remain in storage after a write.
         identity = str(uuid.uuid4())
-        query = dict(select=None, filter=None, group_by=None, aggregates=None, order_by=None, limit=None)
-        status, reply = self.operation('query.count', dict(table_id=table.id, query=query), identity)
+        status, reply = self.operation('query.count', plan(table.describe().id), identity)
         assert status == 200 and reply['data'] == self.wire_count(row_count), (status, reply)
         files = {}
         for record in self.traces(identity):
@@ -140,6 +150,7 @@ def read_rank(query, snapshot, oracle, workload, rank, depth, start, first_batch
 
 def ordinary_work(cluster, table, rows, rate, first_batch, stop):
     records = []
+    table_id = table.describe().id
     while not stop.is_set() and not first_batch.wait(.05):
         pass
     start = time.monotonic()
@@ -149,11 +160,10 @@ def ordinary_work(cluster, table, rows, rate, first_batch, stop):
             break
         operation = 'table.get' if index % 2 == 0 else 'query.count'
         if operation == 'table.get':
-            payload = {'table_id': table.id, 'key': rows[index]['id']}
-            expected = rows[index]
+            payload = {'table_id': table_id, 'key': rows[index].id}
+            expected = vars(rows[index])
         else:
-            payload = {'table_id': table.id,
-                       'query': {'select': None, 'filter': None, 'group_by': None, 'aggregates': None, 'order_by': None, 'limit': None}}
+            payload = plan(table_id)
             expected = cluster.wire_count(len(rows))
         submitted = time.monotonic()
         identity = str(uuid.uuid4())
@@ -244,7 +254,7 @@ def trial(cluster, observer, table, reference, query, snapshot, oracle, workload
     ended = time.monotonic()
     cpu_after = cgroup().get('cpu.stat', {}).get('usage_usec')
     rows = [row for rank in ranks for row in rank['rows']]
-    assert rows == [row for shard in oracle for row in shard] and len({row['id'] for row in rows}) == len(rows)
+    assert rows == [row for shard in oracle for row in shard] and len({row.id for row in rows}) == len(rows)
     elapsed = max(rank['finished'] for rank in ranks) - min(rank['started'] for rank in ranks)
     last_rank_finished = max(rank['finished'] for rank in ranks)
     cpu_seconds = (cpu_after - cpu_before) / 1e6 if cpu_before is not None and cpu_after is not None else None
@@ -297,11 +307,9 @@ def measure(cluster, observer, table, reference, workload, seed, result, save):
     jitter = {path: workload.storage_jitter_ms[index % len(workload.storage_jitter_ms)] / 1000
               for index, path in enumerate(files)}
     cluster.store_door.partition_read_delay_seconds = lambda path: jitter.get(path, 0)
-    query = training.where(selected=True) if workload.sparse else training.query()
-    query = query.select('id', 'payload')
-    project = lambda row: {'id': row['id'], 'payload': row['payload']}
-    oracle = [[project(row) for row in rows[rank * len(rows) // RANKS:(rank + 1) * len(rows) // RANKS]
-               if not workload.sparse or row['selected']] for rank in range(RANKS)]
+    query = (training.where(col.selected) if workload.sparse else training).select(Sample)
+    oracle = [[Sample(id=row.id, payload=row.payload) for row in rows[rank * len(rows) // RANKS:(rank + 1) * len(rows) // RANKS]
+               if not workload.sparse or row.selected] for rank in range(RANKS)]
     # The dense profile also checks the ordinary collect path. Every measured
     # batch in both profiles is checked against the rows accepted at setup.
     if not workload.sparse:

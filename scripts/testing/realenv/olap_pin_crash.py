@@ -20,10 +20,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from acceptance_olap_streaming import CAPABILITIES, OPEN, batch_path, request
 from acceptance_scheduler import wait_for
 import local_store
-from rel_e2e_olap import Database, LocalCluster, QUERY, STORE_TOKEN, TOKEN
+from nabedra import Column, Database, Model
+from rel_e2e_olap import LocalCluster, STORE_TOKEN, TOKEN, by_row, plan
 
 
 CRASH_LIFETIME_MS = 90_000
+
+
+class MidRead(Model, table='mid_read', key='id'):
+    id: Column[int]
+    text: Column[str]
 
 
 class GatedStore(local_store.Handler):
@@ -84,10 +90,10 @@ class CrashCluster(LocalCluster):
 
 def exercise(cluster):
     db = Database(cluster.url, TOKEN, mode='olap')
-    table_handle = db.create_table('mid_read', {'id': int, 'text': str}, key='id')
-    table = table_handle.id
+    table_handle = db.create_table(MidRead)
+    table = table_handle.describe().id
     rng = random.Random(1701)
-    rows = [{'id': key, 'text': base64.b64encode(rng.randbytes(8192)).decode('ascii')}
+    rows = [MidRead(id=key, text=base64.b64encode(rng.randbytes(8192)).decode('ascii'))
             for key in range(4)]
     assert table_handle.insert_many(rows) == len(rows)
     prefix = f'customer/tables/{table}/'
@@ -99,17 +105,17 @@ def exercise(cluster):
 
     run = fetch('GET', CAPABILITIES).json()['run_id']
     opened = fetch('POST', OPEN, {
-        'request_id': str(uuid.uuid4()), 'expected_run_id': run, 'table_id': table,
-        'query': QUERY, 'prefetch_batches': 0, 'batch_rows': 1, 'format': 'rows',
+        'request_id': str(uuid.uuid4()), 'expected_run_id': run, **plan(table),
+        'prefetch_batches': 0, 'batch_rows': 1, 'format': 'rows',
         'drop_last': False, 'snapshot_id': None, 'shard': 0,
     }).json(201)
     first = fetch('POST', batch_path(opened, 0))
-    assert first.json()['rows'] == rows[:1]
+    assert by_row(first.json()) == [vars(rows[0])]
     if cluster.mid_read:
         assert 0 < opened['expires_at'] - int(time.time() * 1000) <= CRASH_LIFETIME_MS
     table_handle.drop()
-    neighbor = db.create_table('mid_read', {'id': int, 'text': str}, key='id')
-    assert neighbor.id != table
+    neighbor = db.create_table(MidRead)
+    assert neighbor.describe().id != table
     assert neighbor.insert_many(rows[:1]) == 1
     head = cluster.read_object(f'table-control/heads/{table}.json')
     pin, = head['pins']

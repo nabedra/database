@@ -33,7 +33,6 @@ from .workload import A_QUERIES, B_QUERIES, FILE_ROWS, PROJECTION_ROWS, ROW_GROU
 
 
 MADRID = ZoneInfo("Europe/Madrid")
-NABEDRA_MAX_COLLECT_ROWS = 10_000
 LOAD_POLL_SECONDS = 3
 RESIDENCY_QUERIES = ("filter_projection", "point_lookup")
 # None launches ordinary serve with the selected binary's resource defaults.
@@ -219,8 +218,6 @@ def point_keys(oracle, seed):
 
 def query_trial(engine, oracle, args, queries, points, env, parquet_gets=None):
     records = {name: {"status": "not run", "warm_ms": [], "point_keys": []} for name in queries}
-    if not getattr(engine, "supports_aggregates", True) and "grouped_aggregates" in records:
-        records["grouped_aggregates"].update(status="pending", error="aggregate API absent at tested SHA")
     groups = ([name for name in queries if name in A_QUERIES],
               [name for name in queries if name in B_QUERIES])
     if parquet_gets is not None:
@@ -230,7 +227,7 @@ def query_trial(engine, oracle, args, queries, points, env, parquet_gets=None):
     with ExitStack() as stack:
         execute = engine.client(stack)
         for group in groups:
-            if not group or all(records[name]["status"] == "pending" for name in group):
+            if not group:
                 continue
             for repetition in range(args.warm_runs + 1):
                 if parquet_gets is None:
@@ -461,14 +458,10 @@ def measure_dataset(args, env, s3, prepared, versions, binary, results, output, 
                 if parquet_gets is not None and all(status == "ok" for status in state.values()):
                     verify_residency(record["queries"], args.partition_cache_case)
                     record["partition_residency_verified"] = True
-                record["status"] = "error" if "error" in state.values() else (
-                    "pending" if all(value == "pending" for value in state.values()) else "ok"
-                )
+                record["status"] = "error" if "error" in state.values() else "ok"
                 checkpoint(results, output)
                 if not args.latency_only:
                     missing = [query for query in mix if state.get(query) != "ok"]
-                    if missing and record["status"] == "ok":
-                        record["status"] = "pending"
                     for repetition in range(1, args.concurrency_repeats + 1):
                         for clients in args.clients:
                             if missing:
@@ -591,7 +584,7 @@ def run(args, root):
             "parquet_get_observation": "all GET attempts counted by the loopback S3 proxy"
             if args.partition_cache_case else None,
             "rustfs_endpoint": env.s3_endpoint if set(args.engines).intersection(S3_ENGINES) else None,
-            "latency_only": args.latency_only, "nabedra_max_collect_rows": NABEDRA_MAX_COLLECT_ROWS,
+            "latency_only": args.latency_only,
             "nabedra_insert_batch_rows": INSERT_BATCH_ROWS, "nabedra_task_memory_override_mib": NABEDRA_ENGINES, "nabedra_http_timeout_seconds": HTTP_TIMEOUT,
             "nabedra_1gib_policy": "only after stock ingest fails when both profiles are selected",
             "object_store_topology": "local RustFS; standalone Nabedra serve with direct path-style S3",
@@ -628,8 +621,6 @@ def run(args, root):
         states = {record["status"] for record in results["runs"]}
         if "error" in states:
             results["status"] = "complete with errors"
-        elif "pending" in states:
-            results["status"] = "complete with pending queries"
         else:
             results["status"] = "complete"
     finally:

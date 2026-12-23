@@ -18,7 +18,7 @@ from urllib.error import URLError
 from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, build_opener
 
-from .workload import COLUMNS, INT_COLUMNS, RESULT_COLUMNS
+from .workload import RESULT_COLUMNS
 
 
 RUSTFS_VERSION = "1.0.7"
@@ -286,13 +286,30 @@ def start_nabedra(env, binary, stack, rows, task_memory_mib, *, s3_endpoint=None
     return url, token, probes
 
 
+def event_model(name):
+    from nabedra import Column, Model
+
+    class Event(Model, table=name, key="id"):
+        id: Column[int]
+        event_ts: Column[int]
+        user_id: Column[int]
+        country: Column[str]
+        device: Column[str]
+        status: Column[str]
+        amount: Column[float]
+        quantity: Column[int]
+        channel: Column[str]
+        campaign: Column[str]
+        projection_bucket: Column[int]
+
+    return Event
+
+
 class NabedraEngine:
     def __init__(self, url, token, dataset, versions):
-        from nabedra import Query
-
         self.url, self.token, self.dataset = url, token, dataset
         self.versions = versions
-        self.supports_aggregates = hasattr(Query, "aggregate") and hasattr(Query, "group_by")
+        self.model = event_model(dataset.s3_prefix)
 
     def _database(self):
         from nabedra import Database
@@ -302,19 +319,17 @@ class NabedraEngine:
     def ingest(self, *, verify_count=True):
         import pyarrow.parquet as pq
 
-        schema = {name: int if name in INT_COLUMNS else float if name == "amount" else str
-                  for name in COLUMNS}
         inserted = 0
         with self._database() as database:
             started = time.perf_counter()
             try:
-                table = database.create_table(self.dataset.s3_prefix, schema, key="id")
+                table = database.create_table(self.model)
             except Exception as error:
                 raise RuntimeError(f"table creation failed: {type(error).__name__}: {error}") from None
             for path in self.dataset.paths:
                 for batch in pq.ParquetFile(path).iter_batches(batch_size=INSERT_BATCH_ROWS):
                     try:
-                        confirmed = table.insert_many(batch.to_pylist())
+                        confirmed = table.insert_many(self.model(**row) for row in batch.to_pylist())
                     except Exception as error:
                         raise RuntimeError(f"ingest stopped after {inserted:,} acknowledged rows: "
                                            f"{type(error).__name__}: {error}") from None
@@ -322,35 +337,39 @@ class NabedraEngine:
                         raise ValueError("Nabedra inserted the wrong number of rows")
                     inserted += confirmed
             elapsed = time.perf_counter() - started
-            if verify_count and table.query().count() != self.dataset.rows:
+            if verify_count and table.count() != self.dataset.rows:
                 raise ValueError("Nabedra ingest verification count mismatch")
             return {"seconds": elapsed, "boundary": "ORM create + read/decode local Parquet + acknowledged inserts",
                     "batch_rows": INSERT_BATCH_ROWS}
 
     def client(self, stack):
         database = stack.enter_context(self._database())
-        table = database.table(self.dataset.s3_prefix)
-        return lambda name, key: _nabedra_query(table, name, key)
+        table = database.table(self.model)
+        # A table of a model is looked up at its first request, which would be a timed one.
+        table.describe()
+        return lambda name, key: _nabedra_query(table, self.model, name, key)
 
 
-def _nabedra_query(table, name, key):
+def _nabedra_query(table, event, name, key):
+    from nabedra import count
+
     columns = RESULT_COLUMNS[name]
     if name == "point_lookup":
         row = table.get(key)
-        return [tuple(row[col] for col in columns)] if row is not None else []
+        return [tuple(getattr(row, col) for col in columns)] if row is not None else []
     if name == "filter_count":
-        return [(table.where(country="US", status="paid").count(),)]
+        return [(table.where(event.country == "US", event.status == "paid").count(),)]
     if name == "filter_top_n":
-        rows = table.where(country="US").select(*columns).order_by("id", desc=True).limit(20).collect()
+        rows = (table.where(event.country == "US").select(event.id, event.amount, event.country, event.device)
+                .order_by(event.id.desc()).limit(20).collect())
     elif name == "filter_projection":
-        rows = table.where(projection_bucket=0).select(*columns).collect()
+        rows = (table.where(event.projection_bucket == 0)
+                .select(event.id, event.user_id, event.device, event.amount).collect())
     elif name == "grouped_aggregates":
-        from nabedra import agg
-
-        rows = (table.where(status="paid").group_by("country", "device")
-                .aggregate(order_count=agg.count(), total_amount=agg.sum("amount"),
-                           avg_amount=agg.avg("amount"), min_quantity=agg.min("quantity"),
-                           max_quantity=agg.max("quantity")).collect())
+        rows = (table.where(event.status == "paid")
+                .select(event.country, event.device, order_count=count(), total_amount=event.amount.sum(),
+                        avg_amount=event.amount.avg(), min_quantity=event.quantity.min(),
+                        max_quantity=event.quantity.max()).collect())
     else:
         raise KeyError(name)
     return [tuple(row[col] for col in columns) for row in rows]

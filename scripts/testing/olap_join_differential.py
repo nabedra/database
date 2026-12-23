@@ -1,19 +1,24 @@
 #!/usr/bin/env python3
-"""Compare native OLAP join results with SQLite using the public Python SDK."""
+"""Compare OLAP join results with SQLite using the public Python SDK."""
 
 import argparse
 from collections import Counter
-from contextlib import ExitStack, closing, nullcontext
+from contextlib import ExitStack, closing
 from itertools import islice
 import json
 from pathlib import Path
 import sqlite3
 import tempfile
 from time import perf_counter
+from types import new_class
 from uuid import uuid4
+
+from nabedra import Column, Database, Model, count
 
 
 SQL_TYPES = {int: 'INTEGER', bool: 'INTEGER', str: 'TEXT'}
+COLUMNS = {int: Column[int], bool: Column[bool], str: Column[str]}
+NULLABLE_COLUMNS = {int: Column[int | None], bool: Column[bool | None], str: Column[str | None]}
 RELATIONS = {
     'left': (int, [
         (1, 7, 'same', 20, 'a'),
@@ -55,8 +60,6 @@ RAW_CASES = (
     ('text-keys', 'text', 'text', ('join_key', 'id'), ('id',), 3),
     ('boolean-keys', 'boolean', 'boolean', ('join_key', 'id'), ('id',), 2),
 )
-GROUPS = (('right', 'bucket'), ('left', 'bucket'))
-AGGREGATES = {'matches': ('count',), 'balance_cents': ('sum', 'left', 'cents')}
 EXPECTED_GROUPS = Counter({
     (('x', 'a'), 4, 80): 1,
     (('x', None), 2, -30): 1,
@@ -70,7 +73,6 @@ SCALE = {
     'large': (250_003, 7, 1_001, 1_003),
     'release': (1_050_001, 7, 1_001, 1_003),
 }
-SCALE_AGGREGATES = {'matches': ('count',), 'balance_cents': ('sum', 'left', 'cents')}
 
 
 def join_column(relation):
@@ -81,6 +83,14 @@ def relation_schema(name):
     key_type = RELATIONS[name][0]
     fields = ('id', join_column(name), 'label', 'cents', 'bucket')
     return dict(zip(fields, (int, key_type, str, int, str), strict=True))
+
+
+def relation_model(name, table):
+    nullable = (join_column(name), 'cents', 'bucket')
+    annotations = {field: (NULLABLE_COLUMNS if field in nullable else COLUMNS)[kind]
+                   for field, kind in relation_schema(name).items()}
+    return new_class(name.title(), (Model,), {'table': table, 'key': 'id'},
+                     lambda body: body.update(__annotations__=annotations))
 
 
 def load_sqlite(connection):
@@ -109,7 +119,7 @@ def sqlite_grouped(connection, right):
     rows = connection.execute(f'SELECT r.bucket, l.bucket, COUNT(*), SUM(l.cents) '
                               f'FROM "left" AS l JOIN "{right}" AS r ON l.join_key = r."{join_column(right)}" '
                               'GROUP BY r.bucket, l.bucket')
-    return Counter(((first, second), count, balance) for first, second, count, balance in rows)
+    return Counter(((first, second), matches, balance) for first, second, matches, balance in rows)
 
 
 def typed_bag(rows):
@@ -117,12 +127,26 @@ def typed_bag(rows):
     return Counter(tuple(tuple((type(value).__name__, value) for value in side) for side in row) for row in rows)
 
 
+def in_batches(query, batch_rows, label):
+    with query.stream(batch_rows=batch_rows) as batches:
+        for batch in batches:
+            require_equal(0 < len(batch) <= batch_rows, True, f'{label} batch length')
+            yield from batch
+
+
 def require_equal(actual, expected, label):
     if actual != expected:
         raise AssertionError(f'{label}: expected {expected!r}, got {actual!r}')
 
 
-def compare(connection, tables, collect_only):
+def joined(database, models, left, right):
+    # A table joined with itself needs a second name.
+    mine, other = models[left], models[right].alias()
+    on = getattr(mine, join_column(left)) == getattr(other, join_column(right))
+    return database.table(mine).join(database.table(other), on=on), mine, other
+
+
+def compare(connection, database, models):
     checks = []
     for label, left, right, left_columns, right_columns, known_count in RAW_CASES:
         expected = list(sqlite_raw(connection, left, right, left_columns, right_columns))
@@ -131,26 +155,24 @@ def compare(connection, tables, collect_only):
             require_equal(Counter(expected)[(('same', 20), (2, 'copy'))], 4, 'identical projected pairs')
 
         check = {'case': label, 'rows': len(expected)}
-        if tables is not None:
+        if database is not None:
+            pairs, mine, other = joined(database, models, left, right)
+            names = [f'left_{name}' for name in left_columns] + [f'right_{name}' for name in right_columns]
+            columns = [getattr(mine, name) for name in left_columns] + [getattr(other, name) for name in right_columns]
+            query = pairs.select(**dict(zip(names, columns, strict=True)))
+
+            def sides(rows):
+                for row in rows:
+                    require_equal(list(vars(row)), names, f'{label} result shape')
+                    values = tuple(vars(row).values())
+                    yield values[:len(left_columns)], values[len(left_columns):]
+
             started = perf_counter()
-            query = tables[left].inner_join(
-                tables[right], left_on=join_column(left), right_on=join_column(right),
-                left_columns=list(left_columns), right_columns=list(right_columns),
-            )
             result = query.collect()
             check['request_seconds'] = perf_counter() - started
-            require_equal(all(type(row) is tuple and len(row) == 2 and
-                              all(type(side) is tuple for side in row) for row in result),
-                          True, f'{label} result shape')
-            require_equal(typed_bag(result), typed_bag(expected), label)
-            if not collect_only:
-                with query.stream(batch_rows=2) as batches:
-                    streamed = []
-                    for batch in batches:
-                        require_equal(0 < len(batch) <= 2, True, f'{label} batch length')
-                        streamed.extend(batch)
-                require_equal(typed_bag(streamed), typed_bag(expected), f'{label} streamed')
-            limited = typed_bag(query.limit(3).collect())
+            require_equal(typed_bag(sides(result)), typed_bag(expected), label)
+            require_equal(typed_bag(sides(in_batches(query, 2, label))), typed_bag(expected), f'{label} streamed')
+            limited = typed_bag(sides(query.limit(3)))
             require_equal(limited.total(), min(3, len(expected)), f'{label} logical limit')
             require_equal(limited <= typed_bag(expected), True, f'{label} limited bag')
         checks.append(check)
@@ -160,28 +182,21 @@ def compare(connection, tables, collect_only):
         expected = sqlite_grouped(connection, right)
         require_equal(expected, EXPECTED_GROUPS if right == 'right' else Counter(), f'{label} oracle')
         check = {'case': label, 'rows': expected.total()}
-        if tables is not None:
+        if database is not None:
+            pairs, mine, other = joined(database, models, 'left', right)
+            query = pairs.select(right_bucket=other.bucket, left_bucket=mine.bucket,
+                                 matches=count(), balance_cents=mine.cents.sum())
+
+            def groups(rows):
+                return Counter(((row.right_bucket, row.left_bucket), row.matches, row.balance_cents) for row in rows)
+
             started = perf_counter()
-            query = tables['left'].inner_join(
-                tables[right], left_on='join_key', right_on=join_column(right),
-                group_by=list(GROUPS), aggregates=AGGREGATES.copy(),
-            )
             result = query.collect()
             check['request_seconds'] = perf_counter() - started
-            require_equal(all(type(row['values']['matches']) is int and
-                              (row['values']['balance_cents'] is None or
-                               type(row['values']['balance_cents']) is int) for row in result),
-                          True, f'{label} aggregate scalar types')
-            require_equal(Counter((tuple(row['key']), row['values']['matches'], row['values']['balance_cents'])
-                                  for row in result), expected, label)
-            if not collect_only:
-                with query.stream(batch_rows=2) as batches:
-                    streamed = Counter()
-                    for batch in batches:
-                        require_equal(0 < len(batch) <= 2, True, f'{label} batch length')
-                        streamed.update((tuple(row['key']), row['values']['matches'], row['values']['balance_cents'])
-                                        for row in batch)
-                require_equal(streamed, expected, f'{label} streamed')
+            require_equal(all(type(row.matches) is int and type(row.balance_cents) in (int, type(None))
+                              for row in result), True, f'{label} aggregate scalar types')
+            require_equal(groups(result), expected, label)
+            require_equal(groups(in_batches(query, 2, label)), expected, f'{label} streamed')
         checks.append(check)
     return checks
 
@@ -232,84 +247,80 @@ def scale_oracle(connection, sizes):
 def load_scale(database, args, stack, sizes):
     rows, dimensions, left_rows, right_rows = sizes
     prefix = f'join_scale_{uuid4().hex[:12]}'
-    specs = (
-        ('fact', {'id': int, 'join_key': int, 'cents': int}, ['cents'], fact_rows(rows, dimensions)),
-        ('dimension', {'id': int, 'match_key': int, 'bucket': str}, [], dimension_rows(dimensions)),
-        ('left', {'id': int, 'join_key': int}, ['join_key'], skew_rows(left_rows)),
-        ('right', {'id': int, 'match_key': int}, ['match_key'], skew_rows(right_rows)),
-    )
-    tables = {}
+
+    class Fact(Model, table=f'{prefix}_fact', key='id'):
+        id: Column[int]
+        join_key: Column[int]
+        cents: Column[int | None]
+
+    class Dimension(Model, table=f'{prefix}_dimension', key='id'):
+        id: Column[int]
+        match_key: Column[int]
+        bucket: Column[str]
+
+    class Left(Model, table=f'{prefix}_left', key='id'):
+        id: Column[int]
+        join_key: Column[int | None]
+
+    class Right(Model, table=f'{prefix}_right', key='id'):
+        id: Column[int]
+        match_key: Column[int | None]
+
     started = perf_counter()
-    for name, schema, nullable, source in specs:
-        table = database.create_table(f'{prefix}_{name}', schema, key='id', nullable_columns=nullable)
-        stack.callback(table.drop)
-        while batch := list(islice(source, args.insert_batch_rows)):
-            payload = (dict(zip(schema, row, strict=True)) for row in batch)
-            require_equal(table.insert_many(payload), len(batch), f'{name} batch ACK')
-        tables[name] = table
-    return tables, perf_counter() - started
+    load(database, stack, args, (Fact(id=row_id, join_key=key, cents=cents)
+                                 for row_id, key, cents in fact_rows(rows, dimensions)), Fact)
+    load(database, stack, args, (Dimension(id=row_id, match_key=key, bucket=bucket)
+                                 for row_id, key, bucket in dimension_rows(dimensions)), Dimension)
+    load(database, stack, args, (Left(id=row_id, join_key=key) for row_id, key in skew_rows(left_rows)), Left)
+    load(database, stack, args, (Right(id=row_id, match_key=key) for row_id, key in skew_rows(right_rows)), Right)
+    setup_seconds = perf_counter() - started
+
+    grouped = database.table(Fact).join(
+        database.table(Dimension), on=Fact.join_key == Dimension.match_key,
+    ).select(bucket=Dimension.bucket, matches=count(), balance_cents=Fact.cents.sum())
+    raw = database.table(Left).join(
+        database.table(Right), on=Left.join_key == Right.match_key,
+    ).select(left=Left.id, right=Right.id)
+    return grouped, raw, setup_seconds
 
 
-def check_scale(tables, sizes, expected, args):
+def load(database, stack, args, rows, model):
+    table = database.create_table(model)
+    stack.callback(table.drop)
+    while batch := list(islice(rows, args.insert_batch_rows)):
+        require_equal(table.insert_many(batch), len(batch), f'{model.__name__} batch ACK')
+
+
+def check_scale(grouped, raw, sizes, expected, args):
     rows, dimensions, left_rows, right_rows = sizes
     (bucket, grouped_count, cents), pair_count = expected
-    grouped = tables['fact'].inner_join(
-        tables['dimension'], left_on='join_key', right_on='match_key',
-        group_by=[('right', 'bucket')], aggregates=SCALE_AGGREGATES.copy(),
-    )
     started = perf_counter()
-    if args.collect_only:
-        result = grouped.collect()
-        first = None
-    else:
-        with grouped.stream(batch_rows=args.page_rows) as batches:
-            result = []
-            first = None
-            for batch in batches:
-                if first is None:
-                    first = perf_counter() - started
-                require_equal(len(batch), 1, 'scale grouped batch')
-                require_equal(not result, True, 'scale single group appears once')
-                result.extend(batch)
-    require_equal(len(result), 1, 'scale grouped rows')
-    values = result[0]['values']
-    require_equal(tuple(result[0]['key']), (bucket,), 'scale group key')
-    for label, value in (('matches', grouped_count), ('balance_cents', cents)):
-        require_equal(type(values[label]) is int and values[label] == value, True, f'scale {label}')
+    result = []
+    first = None
+    for row in in_batches(grouped, args.page_rows, 'scale grouped'):
+        if first is None:
+            first = perf_counter() - started
+        result.append(vars(row))
+    group_seconds = perf_counter() - started
+    require_equal(result, [{'bucket': bucket, 'matches': grouped_count, 'balance_cents': cents}], 'scale group')
     group_check = {'case': 'scale-grouped', 'input_rows': [rows, dimensions], 'rows': 1,
                    'matched_pairs': grouped_count, 'balance_cents': cents,
-                   'first_batch_seconds': first, 'request_seconds': perf_counter() - started}
+                   'first_batch_seconds': first, 'request_seconds': group_seconds}
 
-    raw = tables['left'].inner_join(
-        tables['right'], left_on='join_key', right_on='match_key',
-        left_columns=['id'], right_columns=['id'],
-    )
-    if args.collect_only and args.scale in ('large', 'release'):
-        from nabedra import LimitExceededError
-
-        started = perf_counter()
-        try:
-            raw.collect()
-        except LimitExceededError as error:
-            require_equal(error.status_code, 413, 'oversize join collect status')
-            return [group_check, {'case': 'scale-skew', 'expected_pairs': pair_count,
-                                  'outcome': 'limit_exceeded', 'request_seconds': perf_counter() - started}]
-        raise AssertionError('The scale skew fixture exceeds the full-result byte budget')
     # Ordinal bitset verifies the exact bag without imposing row order or
     # retaining the output. The excluded nullable rows fall outside the domain.
     seen = bytearray((pair_count + 7) // 8)
-    pages = count = 0
+    pages = pairs = 0
     first = None
     started = perf_counter()
-    batches_context = nullcontext([raw.collect()]) if args.collect_only else raw.stream(batch_rows=args.page_rows)
-    with batches_context as batches:
+    with raw.stream(batch_rows=args.page_rows) as batches:
         for batch in batches:
-            if first is None and not args.collect_only:
+            if first is None:
                 first = perf_counter() - started
-            if not args.collect_only:
-                require_equal(0 < len(batch) <= args.page_rows, True, 'scale raw batch bounds')
+            require_equal(0 < len(batch) <= args.page_rows, True, 'scale raw batch bounds')
             pages += 1
-            for (left,), (right,) in batch:
+            for row in batch:
+                left, right = row.left, row.right
                 if type(left) is not int or type(right) is not int or not (
                     0 <= left < left_rows and 0 <= right < right_rows
                 ):
@@ -318,25 +329,22 @@ def check_scale(tables, sizes, expected, args):
                 if seen[byte] & (1 << bit):
                     raise AssertionError(f'Duplicate physical pair {(left, right)!r}')
                 seen[byte] |= 1 << bit
-                count += 1
+                pairs += 1
     elapsed = perf_counter() - started
-    require_equal(count, pair_count, 'scale raw matched pairs')
-    if not args.collect_only:
-        require_equal(pages > 1, True, 'scale hot key spans multiple pages')
-        # Context exit must close a partially consumed stream. Opening a
-        # separate limited query verifies that the fixture is still readable.
-        with raw.stream(batch_rows=args.page_rows) as batches:
-            require_equal(bool(next(iter(batches))), True, 'early-close first batch')
+    require_equal(pairs, pair_count, 'scale raw matched pairs')
+    require_equal(pages > 1, True, 'scale hot key spans multiple pages')
+    # Context exit must close a partially consumed stream. Opening a
+    # separate limited query verifies that the tables are still readable.
+    with raw.stream(batch_rows=args.page_rows) as batches:
+        require_equal(bool(next(iter(batches))), True, 'early-close first batch')
     require_equal(len(raw.limit(1).collect()), 1, 'read after early close')
     raw_check = {'case': 'scale-skew', 'input_rows': [left_rows + 1, right_rows + 1],
-                 'rows': count, 'pages': pages, 'first_batch_seconds': first,
+                 'rows': pairs, 'pages': pages, 'first_batch_seconds': first,
                  'request_seconds': elapsed}
     return [group_check, raw_check]
 
 
 def connect_nabedra(args, stack):
-    from nabedra import Database
-
     credentials = json.loads(args.nabedra_auth_file.read_text(encoding='utf-8'))
     return stack.enter_context(Database(
         args.nabedra_url, token=credentials['data_token'], mode='olap', timeout=args.timeout,
@@ -346,16 +354,14 @@ def connect_nabedra(args, stack):
 
 def load_nabedra(database, stack):
     prefix = f'join_diff_{uuid4().hex[:12]}'
-    tables = {}
+    models = {}
     for name, (_, rows) in RELATIONS.items():
-        schema = relation_schema(name)
-        table = database.create_table(f'{prefix}_{name}', schema, key='id',
-                                      nullable_columns=[join_column(name), 'cents', 'bucket'])
+        model = models[name] = relation_model(name, f'{prefix}_{name}')
+        table = database.create_table(model)
         stack.callback(table.drop)
-        if rows:
-            require_equal(table.insert_many(dict(zip(schema, row, strict=True)) for row in rows), len(rows), name)
-        tables[name] = table
-    return tables
+        fields = relation_schema(name)
+        require_equal(table.insert_many(model(**dict(zip(fields, row, strict=True))) for row in rows), len(rows), name)
+    return models
 
 
 def check_grouped_output_budget(database, stack, oracle):
@@ -374,7 +380,7 @@ def check_grouped_output_budget(database, stack, oracle):
     require_equal(len(expected), rows, 'wide SQLite grouped rows')
     minimum_bytes = sum(len(key.encode('utf-8')) for key in expected)
     if minimum_bytes <= 8 * 1024 * 1024:
-        raise AssertionError('The fixture must exceed the full-result byte budget')
+        raise AssertionError('The answer must be larger than one part of a result')
     check = {
         'case': 'grouped-output-budget', 'input_rows': [rows, 1],
         'sqlite_groups': len(expected), 'key_payload_bytes_lower_bound': minimum_bytes,
@@ -382,37 +388,35 @@ def check_grouped_output_budget(database, stack, oracle):
     if database is None:
         return check
 
-    from nabedra import LimitExceededError
-
     prefix = f'join_group_cap_{uuid4().hex[:12]}'
-    facts = database.create_table(f'{prefix}_fact', {'id': int, 'join_key': int, 'label': str}, key='id')
+
+    class Fact(Model, table=f'{prefix}_fact', key='id'):
+        id: Column[int]
+        join_key: Column[int]
+        label: Column[str]
+
+    class Dimension(Model, table=f'{prefix}_dim', key='id'):
+        id: Column[int]
+
+    facts = database.create_table(Fact)
     stack.callback(facts.drop)
-    dimension = database.create_table(f'{prefix}_dim', {'id': int}, key='id')
+    dimension = database.create_table(Dimension)
     stack.callback(dimension.drop)
-    require_equal(dimension.insert_many([{'id': 1}]), 1, 'wide dimension insert ACK')
+    dimension.insert(Dimension(id=1))
     for start in range(0, rows, 500):
         indexes = range(start, min(start + 500, rows))
-        require_equal(facts.insert_many(
-            {'id': index, 'join_key': 1, 'label': labels[index]} for index in indexes
-        ), len(indexes), 'wide fact insert ACK')
+        require_equal(facts.insert_many(Fact(id=index, join_key=1, label=labels[index]) for index in indexes),
+                      len(indexes), 'wide fact insert ACK')
 
-    grouped = facts.inner_join(
-        dimension, left_on='join_key', right_on='id',
-        group_by=[('left', 'label')], aggregates={'matches': ('count',)},
-    )
+    grouped = facts.join(dimension, on=Fact.join_key == Dimension.id).select(label=Fact.label, matches=count())
     started = perf_counter()
-    try:
-        grouped.collect()
-    except LimitExceededError as error:
-        check.update(outcome=error.code, message=str(error), status_code=error.status_code,
-                     request_seconds=perf_counter() - started)
-    else:
-        raise AssertionError('Oversized grouped join unexpectedly collected')
-    limited = grouped.limit(1).collect()
-    require_equal(len(limited), 1, 'wide grouped join with limit(1)')
-    require_equal(limited[0]['values']['matches'], expected[limited[0]['key'][0]],
-                  'wide grouped limited result against SQLite')
-    return dict(check, limited_collect_rows=len(limited))
+    result = [(row.label, row.matches) for row in grouped.collect()]
+    check['request_seconds'] = perf_counter() - started
+    require_equal(len(result), rows, 'wide grouped rows')
+    require_equal(dict(result) == expected, True, 'wide grouped join against SQLite')
+    limited, = grouped.limit(1).collect()
+    require_equal(limited.matches, expected[limited.label], 'wide grouped limited result against SQLite')
+    return check
 
 
 def main():
@@ -423,8 +427,8 @@ def main():
     parser.add_argument('--timeout', type=float, default=30)
     parser.add_argument('--output', type=Path)
     parser.add_argument('--oracle-only', action='store_true')
-    parser.add_argument('--collect-only', action='store_true', help='exercise only the bounded native collect endpoint')
-    parser.add_argument('--check-output-budget', action='store_true', help='add an oversized grouped collect')
+    parser.add_argument('--check-output-budget', action='store_true',
+                        help='add a grouped collect that needs several parts')
     parser.add_argument('--scale', choices=SCALE, help='add paged CI or large release fixtures')
     parser.add_argument('--insert-batch-rows', type=int, default=5_000)
     parser.add_argument('--page-rows', type=int, default=257)
@@ -445,24 +449,24 @@ def main():
         connection.execute('PRAGMA temp_store=FILE')
         load_sqlite(connection)
         database = None if args.oracle_only else connect_nabedra(args, stack)
-        tables = None if database is None else load_nabedra(database, stack)
-        checks = compare(connection, tables, args.collect_only)
+        models = None if database is None else load_nabedra(database, stack)
+        checks = compare(connection, database, models)
         setup_seconds = None
         if args.scale:
             sizes = SCALE[args.scale]
-            grouped, pairs = scale_oracle(connection, sizes)
+            expected = scale_oracle(connection, sizes)
             if database is None:
+                grouped, pairs = expected
                 checks.extend([{'case': 'scale-grouped', 'input_rows': [sizes[0], sizes[1]],
                                 'rows': 1, 'matched_pairs': grouped[1], 'balance_cents': grouped[2]},
                                {'case': 'scale-skew', 'input_rows': [sizes[2] + 1, sizes[3] + 1],
                                 'rows': pairs}])
             else:
-                tables, setup_seconds = load_scale(database, args, stack, sizes)
-                checks.extend(check_scale(tables, sizes, (grouped, pairs), args))
+                grouped, raw, setup_seconds = load_scale(database, args, stack, sizes)
+                checks.extend(check_scale(grouped, raw, sizes, expected, args))
         if args.check_output_budget:
             checks.append(check_grouped_output_budget(database, stack, connection))
     report = json.dumps({'mode': 'oracle-only' if args.oracle_only else 'live',
-                         'collect_only': args.collect_only,
                          'sqlite': sqlite3.sqlite_version, 'scale': args.scale,
                          'scale_setup_seconds': setup_seconds, 'checks': checks}, indent=2) + '\n'
     if args.output:

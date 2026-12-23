@@ -33,6 +33,7 @@ import sys
 import threading
 import time
 import traceback
+from types import new_class
 import uuid
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -43,16 +44,45 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from acceptance_nodes import FrontDoor, announcement, receive, send, write
 from acceptance_scheduler import wait_for
 from nabedra import (
-    AuthenticationError, ConflictError, Database, LimitExceededError, NabedraError,
-    NotFoundError, TransportError, UnknownOutcomeError,
-    ValidationError, agg, col,
+    AuthenticationError, Column, ConflictError, Database, LimitExceededError, Model,
+    NabedraError, NotFoundError, TransportError, UnknownOutcomeError,
+    ValidationError, column, count,
 )
 
 
-SCHEMA = {"id": int, "segment": str, "event_ms": int, "amount": float, "active": bool}
+RUN = uuid.uuid4().hex[:10]
 TOKEN = "d" * 43
 STORE_TOKEN = "fixture-store-token"
-QUERY = {"select": None, "filter": None, "group_by": None, "aggregates": None, "order_by": None, "limit": None}
+
+
+class Event(Model, table=f"events_{RUN}", key="id"):
+    id: Column[int]
+    segment: Column[str]
+    event_ms: Column[int]
+    amount: Column[float]
+    active: Column[bool]
+
+
+class Key(Model, table=f"events_row_limit_{RUN}", key="id"):
+    id: Column[int]
+
+
+class Payload(Model, table=f"events_byte_limit_{RUN}", key="id"):
+    id: Column[int]
+    payload: Column[str]
+
+
+def plan(table_id, *steps):
+    return {"plan": {"version": 2, "from": {"table": table_id}, "steps": list(steps)}}
+
+
+def by_column(rows):
+    return {"columns": list(rows[0]), "values": [list(values) for values in zip(*(row.values() for row in rows))]}
+
+
+def by_row(result):
+    names = [name for name, _ in result["columns"]]
+    return [dict(zip(names, values, strict=True)) for values in zip(*result["values"], strict=True)]
 
 
 def scheduler_state(control, *, term=None):
@@ -85,10 +115,6 @@ def expected(error_type, call, label):
                status=error.status_code, outcome=error.outcome, message=str(error))
         return
     raise AssertionError(f"{label}: expected {error_type.__name__}")
-
-
-def fresh(db, name, schema=SCHEMA):
-    return db.create_table(f"{name}_{uuid.uuid4().hex[:10]}", schema, key="id")
 
 
 def port():
@@ -484,20 +510,23 @@ def docs(url, token, restart=None):
     tutorial_scope = {}
     for i in range(5):
         run_block(tutorial, i, tutorial_scope)
-    report("tutorial-initial-steps", table_id=tutorial_scope["tasks"].id)
+    report("tutorial-initial-steps", table_id=tutorial_scope["tasks"].describe().id)
     if restart is not None:
         restart()
     for i in range(5, 8):
         run_block(tutorial, i, tutorial_scope)
     scope = {}
     run_block(reference, 0, scope)
-    assert scope["rows"] == [{"id": "alice", "age": 25}]
-    assert scope["count"] == 1 and scope["updated"] and scope["deleted"]
+    User = scope["User"]
+    carol, alice = User(id="carol", age=31, active=False), User(id="alice", age=25, active=True)
+    assert scope["rows"] == [carol, alice] and scope["count"] == 2
+    assert scope["users"].get("alice") == alice and scope["users"].get("bob") is None
     run_block(reference, 2, scope)
+    run_block(reference, 3, scope)
     example_errors = 0
     for name, injected in (("fresh-session", {}), ("table-defined", {"table": scope["users"]})):
         try:
-            run_block(reference, 3, injected)
+            run_block(reference, 7, injected)
         except (NameError, NabedraError) as error:
             report("doc-receipt-snippet", context=name, error=type(error).__name__, message=str(error))
             example_errors += 1
@@ -505,33 +534,35 @@ def docs(url, token, restart=None):
     assert example_errors == 0, "the documented receipt snippet failed"
 
 
-def sample_row(key, version=0):
-    return {"id": key, "segment": ("web", "ios", "安卓")[abs(key) % 3],
-            "event_ms": 1_767_225_600_000 + key, "amount": float((key + version) % 271) / 4,
-            "active": (key + version) % 5 != 0}
+def sample_row(model, key, version=0, **other):
+    return model(**{"id": key, "segment": ("web", "ios", "安卓")[abs(key) % 3],
+                    "event_ms": 1_767_225_600_000 + key, "amount": float((key + version) % 271) / 4,
+                    "active": (key + version) % 5 != 0} | other)
 
 
 def edge(db, url, token):
-    table = fresh(db, "events")
-    assert table.get(0) is None and table.query().count() == 0
-    assert table.query().collect() == [] and table.insert_many([]) == 0
-    assert table.query().limit(0).collect() == [] and table.query().limit(0).count() == 0
-    with table.query().stream(batch_rows=2) as batches:
+    table = db.create_table(Event)
+    assert table.get(0) is None and table.count() == 0
+    assert table.collect() == [] and table.insert_many([]) == 0
+    assert table.limit(0).collect() == [] and table.limit(0).count() == 0
+    with table.stream(batch_rows=2) as batches:
         assert list(batches) == []
     key_values = [-(2**63), -2, 2**63 - 1]
-    rows = [sample_row(key) | {"event_ms": key, "segment": "🧑🏿‍💻 Zürich 測試\u0000"}
-            for key in key_values]
-    rows[1]["segment"] += "x" * 1_000_000
+    rows = [sample_row(Event, key, event_ms=key, segment="🧑🏿‍💻 Zürich 測試\u0000") for key in key_values]
+    rows[1].segment += "x" * 1_000_000
     assert table.insert_many(rows) == 3
-    assert table.query().collect() == rows
+    assert table.collect() == rows
     for row in rows:
-        assert table.get(row["id"]) == row
+        assert table.get(row.id) == row
     for value in (math.nan, math.inf, -math.inf):
-        expected(ValidationError, lambda: table.insert(sample_row(42) | {"amount": value}),
-                 f"non-finite-float-{value}")
+        row = sample_row(Event, 42, amount=value)
+        table.insert(row)
+        # NaN differs from itself, so the rows are compared as text.
+        assert repr(table.get(42)) == repr(row) and table.delete(42)
+        report(f"non-finite-float-{value}", verdict="pass")
     for key in (-(2**63) - 1, 2**63):
-        expected(ValidationError, lambda: table.insert(sample_row(5) | {"id": key}), f"int-overflow-{key}")
-    expected(ConflictError, lambda: table.insert_many([sample_row(41), rows[0]]), "atomic-conflict")
+        expected(ValidationError, lambda: table.insert(sample_row(Event, 5, id=key)), f"int-overflow-{key}")
+    expected(ConflictError, lambda: table.insert_many([sample_row(Event, 41), rows[0]]), "atomic-conflict")
     assert table.get(41) is None
     expected(AuthenticationError, lambda: Database(url, "wrong").tables(), "wrong-token")
     for bad in ("not-a-url", "https://host:wrong", "ftp://host", "http://user:pass@host",
@@ -539,64 +570,65 @@ def edge(db, url, token):
         expected(ValidationError, lambda: Database(bad, token), f"bad-url-{bad}")
     expected(TransportError, lambda: Database(f"http://127.0.0.1:{port()}", token, timeout=2).tables(),
              "server-down")
+    stale = db.table_by_id(table.describe().id)
     table.drop()
-    replacement = db.create_table(table.name, SCHEMA, key="id")
-    assert replacement.id != table.id and replacement.query().count() == 0
-    expected(NotFoundError, lambda: table.get(-2), "stale-get")
-    expected(NotFoundError, lambda: table.insert_many([]), "stale-empty-insert")
-    expected(NotFoundError, table.query().collect, "stale-collect")
+    replacement = db.create_table(Event)
+    assert replacement.describe().id != stale.describe().id and replacement.count() == 0
+    expected(NotFoundError, lambda: stale.get(-2), "stale-get")
+    expected(NotFoundError, lambda: stale.insert(rows[0]), "stale-insert")
+    expected(NotFoundError, stale.collect, "stale-collect")
+    assert table.count() == 0
     replacement.drop()
     report("edge-summary", verdict="pass")
 
 
 def row_limits(db):
-    table = fresh(db, "events_row_limit", {"id": int})
+    table = db.create_table(Key)
     for offset in range(0, 100_000, 10_000):
-        assert table.insert_many({"id": key} for key in range(offset, offset + 10_000)) == 10_000
-    table.insert({"id": 100_000})
-    assert table.query().count() == 100_001
-    assert table.get(100_000) == {"id": 100_000}
-    assert len(table.query().limit(9_999).collect()) == 9_999
-    assert len(table.query().limit(10_000).collect()) == 10_000
-    expected(LimitExceededError, table.query().limit(10_001).collect, "collect-10001")
-    expected(LimitExceededError, table.query().collect, "collect-without-limit")
-    expected(LimitExceededError, lambda: table.insert_many({"id": n} for n in range(100_001, 110_002)),
+        assert table.insert_many(Key(id=key) for key in range(offset, offset + 10_000)) == 10_000
+    table.insert(Key(id=100_000))
+    assert table.count() == 100_001
+    assert table.get(100_000) == Key(id=100_000)
+    for limit in (9_999, 10_000, 10_001):
+        assert len(table.limit(limit).collect()) == limit
+    assert [row.id for row in table.order_by(Key.id).collect()] == list(range(100_001))
+    expected(LimitExceededError, lambda: table.insert_many(Key(id=n) for n in range(100_001, 110_002)),
              "batch-10001")
-    assert table.get(100_001) is None and table.query().count() == 100_001
+    assert table.get(100_001) is None and table.count() == 100_001
     assert table.delete(99_999)
-    table.insert({"id": 100_001})
-    with table.query().stream(batch_rows=10_000) as batches:
+    table.insert(Key(id=100_001))
+    with table.stream(batch_rows=10_000) as batches:
         stream_rows = 0
         for batch in batches:
             for row in batch:
-                assert row["id"] == stream_rows + (stream_rows >= 99_999)
+                assert row.id == stream_rows + (stream_rows >= 99_999)
                 stream_rows += 1
-    assert stream_rows == table.query().count() == 100_001
+    assert stream_rows == table.count() == 100_001
     table.drop()
     report("row-limits-summary", verdict="pass", table_rows=100_001, stream_rows=stream_rows)
 
 
 def byte_limits(db):
-    table = fresh(db, "events_byte_limit", {"id": int, "payload": str})
+    table = db.create_table(Payload)
     payload = "x" * (1 << 20)
     for offset in range(0, 64, 7):
         size = min(7, 64 - offset)
-        assert table.insert_many({"id": key, "payload": payload} for key in range(offset, offset + size)) == size
-    table.insert({"id": 64, "payload": "z"})
+        assert table.insert_many(Payload(id=key, payload=payload) for key in range(offset, offset + size)) == size
+    table.insert(Payload(id=64, payload="z"))
     grown = "z" * len(payload)
     assert table.update(64, {"payload": grown})
-    assert table.get(64) == {"id": 64, "payload": grown} and table.query().count() == 65
-    expected(LimitExceededError, table.query().limit(8).collect, "collect-over-8MiB")
-    assert len(table.query().limit(7).collect()) == 7
-    assert table.query().select("id").collect() == [{"id": key} for key in range(65)]
-    expected(LimitExceededError, lambda: table.insert({"id": 65, "payload": "x" * (8 << 20)}),
+    assert table.get(64) == Payload(id=64, payload=grown) and table.count() == 65
+    for limit in (7, 8):
+        assert [row.payload for row in table.limit(limit).collect()] == [payload] * limit
+    assert [row.id for row in table.select(Payload.id).collect()] == list(range(65))
+    expected(LimitExceededError, lambda: table.insert(Payload(id=65, payload="x" * (8 << 20))),
              "insert-over-8MiB")
     assert table.get(65) is None
     decoded_bytes = stream_rows = 0
-    with table.query().stream(batch_rows=1) as batches:
+    with table.stream(batch_rows=1) as batches:
         for batch in batches:
-            assert batch == [{"id": stream_rows, "payload": grown if stream_rows == 64 else payload}]
-            decoded_bytes += len(batch[0]["payload"].encode())
+            assert batch == [Payload(id=stream_rows, payload=grown if stream_rows == 64 else payload)]
+            decoded_bytes += len(batch[0].payload.encode())
             stream_rows += 1
     assert stream_rows == 65 and decoded_bytes == 65 << 20
     table.drop()
@@ -608,6 +640,12 @@ DEMO_GROUPS = 8
 DEMO_SUFFIX = "x" * 89
 
 
+class Demo(Model, table=f"sharded_demo_{RUN}", key="id"):
+    id: Column[int]
+    bucket: Column[int]
+    payload: Column[str]
+
+
 def demo_payload(key):
     return f"{key:07d}{DEMO_SUFFIX}"
 
@@ -615,9 +653,8 @@ def demo_payload(key):
 def verify_shard_count(db, table, cluster, expected_rows, stage):
     operation_id = str(uuid.uuid4())
     with cluster.observe_shards(operation_id) as hits:
-        count = db.submit("query.count", {"table_id": table.id, "query": QUERY},
-                          request_id=operation_id).wait(timeout=45)
-    assert count.state == "succeeded" and count.result == str(expected_rows), count
+        counted = db.submit("query.count", plan(table.describe().id), request_id=operation_id).wait(timeout=45)
+    assert counted.state == "succeeded" and counted.result == str(expected_rows), counted
     shards = {}
     workers = []
     for index, records in enumerate(hits):
@@ -636,7 +673,7 @@ def verify_shard_count(db, table, cluster, expected_rows, stage):
 
 def verify_demo_scan(db, table, cluster, checksum, stage):
     shards, workers = verify_shard_count(db, table, cluster, DEMO_ROWS, stage)
-    grouped = table.group_by("bucket").aggregate(rows=agg.count(), total=agg.sum("id")).collect()
+    grouped = [vars(row) for row in table.select(Demo.bucket, rows=count(), total=Demo.id.sum())]
     per_group = DEMO_ROWS // DEMO_GROUPS
     expected_groups = [
         {"bucket": i, "rows": per_group,
@@ -647,12 +684,12 @@ def verify_demo_scan(db, table, cluster, checksum, stage):
 
     actual = hashlib.sha256()
     stream_rows = decoded_bytes = 0
-    with table.query().select("id", "bucket", "payload").stream(batch_rows=4096) as batches:
+    with table.stream(batch_rows=4096) as batches:
         for batch in batches:
             assert 0 < len(batch) == min(4096, DEMO_ROWS - stream_rows)
             for row in batch:
-                assert row["id"] == stream_rows and row["bucket"] == stream_rows % DEMO_GROUPS
-                data = row["payload"].encode()
+                assert row.id == stream_rows and row.bucket == stream_rows % DEMO_GROUPS
+                data = row.payload.encode()
                 actual.update(data)
                 decoded_bytes += len(data)
                 stream_rows += 1
@@ -665,13 +702,18 @@ def verify_demo_scan(db, table, cluster, checksum, stage):
     return workers
 
 
+class Replaced(Payload, table=f"replacement_count_{RUN}"):
+    pass
+
+
 def replacement_count(db, cluster):
-    table = fresh(db, "replacement_count", {"id": int, "payload": str})
-    rows = [{"id": key, "payload": hashlib.shake_256(str(key).encode()).hexdigest(128)}
+    table = db.create_table(Replaced)
+    rows = [Replaced(id=key, payload=hashlib.shake_256(str(key).encode()).hexdigest(128))
             for key in range(2048)]
     assert table.insert_many(rows) == len(rows)
     def row_digest(values):
-        return hashlib.sha256(json.dumps(values, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        return hashlib.sha256(json.dumps([vars(row) for row in values], sort_keys=True,
+                                         separators=(",", ":")).encode()).hexdigest()
 
     checksum = row_digest(rows)
     before, workers = verify_shard_count(db, table, cluster, len(rows), "before-replacement")
@@ -682,7 +724,7 @@ def replacement_count(db, cluster):
         cluster.restart(index)
         after, replacements = verify_shard_count(db, table, cluster, len(rows), "after-" + role)
         assert before == after, (role, len(before), len(after))
-        recovered = table.query().order_by("id").collect()
+        recovered = table.order_by(Replaced.id).collect()
         assert len(recovered) == len(rows) and row_digest(recovered) == checksum, role
         for i, (old, new) in enumerate(zip(workers, replacements, strict=True)):
             assert old["node_id"] == new["node_id"]
@@ -694,8 +736,7 @@ def replacement_count(db, cluster):
 
 
 def sharded_demo(db, cluster):
-    schema = {"id": int, "bucket": int, "payload": str}
-    table = fresh(db, "sharded_demo", schema)
+    table = db.create_table(Demo)
     expected_digest = hashlib.sha256()
     started = time.monotonic()
     for start in range(0, DEMO_ROWS, 10_000):
@@ -703,7 +744,7 @@ def sharded_demo(db, cluster):
         for key in range(start, start + 10_000):
             payload = demo_payload(key)
             expected_digest.update(payload.encode())
-            rows.append({"id": key, "bucket": key % DEMO_GROUPS, "payload": payload})
+            rows.append(Demo(id=key, bucket=key % DEMO_GROUPS, payload=payload))
         assert table.insert_many(rows) == len(rows), start
         if (start + len(rows)) % 100_000 == 0:
             report("sharded-load", rows=start + len(rows), seconds=round(time.monotonic() - started, 2))
@@ -717,70 +758,105 @@ def sharded_demo(db, cluster):
         worker["incarnation"] for worker in before[1:]
     ]
 
-    expected(LimitExceededError, table.query().limit(10_001).collect, "sharded-collect-10001")
+    assert [row.id for row in table.select(Demo.id).order_by(Demo.id).limit(10_001)] == list(range(10_001))
     expected(LimitExceededError, lambda: table.insert_many(
-        {"id": i, "bucket": 0, "payload": ""} for i in range(DEMO_ROWS, DEMO_ROWS + 10_001)
+        Demo(id=i, bucket=0, payload="") for i in range(DEMO_ROWS, DEMO_ROWS + 10_001)
     ), "sharded-batch-10001")
     expected(LimitExceededError, lambda: table.insert(
-        {"id": DEMO_ROWS, "bucket": 0, "payload": "x" * (8 << 20)}
+        Demo(id=DEMO_ROWS, bucket=0, payload="x" * (8 << 20))
     ), "sharded-insert-over-8MiB")
     assert table.get(DEMO_ROWS) is None
 
-    table = table.add_column("note", str)
-    assert table.nullable_columns == {"note"}
-    assert table.where(col("note").is_null()).count() == DEMO_ROWS
-    assert table.get(0)["note"] is None and table.get(DEMO_ROWS - 1)["note"] is None
-    assert table.update(0, {"note": "old identity"})
-    assert table.where(col("note").is_not_null()).select("id", "note").collect() == [
-        {"id": 0, "note": "old identity"}
-    ]
-    assert table.update(DEMO_ROWS - 1, {"note": "temporary"})
-    assert table.update(DEMO_ROWS - 1, {"note": None})
-    assert table.get(DEMO_ROWS - 1)["note"] is None
-    table = table.drop_column("note")
-    assert "note" not in table.get(0)
-    table = table.add_column("note", int)
-    assert table.schema["note"] is int and table.get(0)["note"] is None
-    assert table.where(col("note").is_null()).count() == DEMO_ROWS
-    assert table.update(DEMO_ROWS - 1, {"note": 17})
-    assert table.where(col("note").is_not_null()).select("id", "note").collect() == [
-        {"id": DEMO_ROWS - 1, "note": 17}
-    ]
-    report("sharded-schema", table_id=table.id, verdict="pass")
+    class Noted(Demo):
+        note: Column[str | None] = column(default=None)
 
-    survivor = {"id": 0, "bucket": 0, "payload": "replacement"}
-    head_key = f"table-control/heads/{table.id}.json"
-    with table.query().select("id", "payload").stream(batch_rows=1, prefetch_batches=0) as pinned:
-        assert next(pinned) == [{"id": 0, "payload": demo_payload(0)}]
-        assert cluster.has_data_versions(table.id), "missing live data before drop"
+    class Numbered(Demo):
+        note: Column[int | None] = column(default=None)
+
+    retired = table.describe().id
+    noted = db.table(Noted)
+    noted.add_column(Noted.note)
+    assert noted.describe().columns["note"] == "text?" and noted.describe().id == retired
+    assert noted.where(Noted.note.is_null()).count() == DEMO_ROWS
+    assert noted.get(0).note is None and noted.get(DEMO_ROWS - 1).note is None
+    assert noted.update(0, {"note": "old identity"})
+    assert [(row.id, row.note) for row in noted.where(~Noted.note.is_null())] == [(0, "old identity")]
+    assert noted.update(DEMO_ROWS - 1, {"note": "temporary"})
+    assert noted.update(DEMO_ROWS - 1, {"note": None})
+    assert noted.get(DEMO_ROWS - 1).note is None
+    noted.drop_column("note")
+    assert "note" not in vars(db.table(table.name).get(0))
+    numbered = db.table(Numbered)
+    numbered.add_column(Numbered.note)
+    assert numbered.describe().columns["note"] == "int?" and numbered.get(0).note is None
+    assert numbered.where(Numbered.note.is_null()).count() == DEMO_ROWS
+    assert numbered.update(DEMO_ROWS - 1, {"note": 17})
+    assert [(row.id, row.note) for row in numbered.where(~Numbered.note.is_null())] == [(DEMO_ROWS - 1, 17)]
+    report("sharded-schema", table_id=retired, verdict="pass")
+
+    survivor = Demo(id=0, bucket=0, payload="replacement")
+    head_key = f"table-control/heads/{retired}.json"
+    stale = db.table_by_id(retired)
+    with table.select(Demo.id, Demo.payload).stream(batch_rows=1, prefetch_batches=0) as pinned:
+        assert [vars(row) for row in next(pinned)] == [{"id": 0, "payload": demo_payload(0)}]
+        assert cluster.has_data_versions(retired), "missing live data before drop"
         pins = set(cluster.read_object(head_key)["pins"])
         assert pins, "stream open did not pin the live head"
         table.drop()
-        replacement = db.create_table(table.name, schema, key="id")
-        assert replacement.id != table.id
+        replacement = db.create_table(Demo)
+        live = replacement.describe().id
+        assert live != retired
         replacement.insert(survivor)
         head = cluster.read_object(head_key)
         assert head["state"] == "retired" and pins.intersection(head["pins"])
-        assert cluster.has_data_versions(table.id) and cluster.has_data_versions(replacement.id)
-        assert next(pinned) == [{"id": 1, "payload": demo_payload(1)}]
-    wait_for(lambda: not cluster.has_data_versions(table.id), "retired versions were not swept", 180)
+        assert cluster.has_data_versions(retired) and cluster.has_data_versions(live)
+        assert [vars(row) for row in next(pinned)] == [{"id": 1, "payload": demo_payload(1)}]
+    wait_for(lambda: not cluster.has_data_versions(retired), "retired versions were not swept", 180)
     assert cluster.read_object(head_key)["state"] == "retired"
-    expected(NotFoundError, lambda: table.get(0), "sharded-retired-handle")
-    assert replacement.query().collect() == [survivor]
-    assert cluster.has_data_versions(replacement.id)
-    report("sharded-gc", retired=table.id, replacement=replacement.id, verdict="pass")
+    expected(NotFoundError, lambda: stale.get(0), "sharded-retired-handle")
+    assert replacement.collect() == [survivor]
+    assert cluster.has_data_versions(live)
+    report("sharded-gc", retired=retired, replacement=live, verdict="pass")
     replacement.drop()
 
 
+class WireLimit(Payload, table=f"wire_limit_{RUN}"):
+    pass
+
+
+class ResponseLimit(Payload, table=f"response_limit_{RUN}"):
+    pass
+
+
+PAYLOADS = {"do": "select", "columns": [["payload", ["col", 1]]]}
+EMPTY_PAYLOADS = {"columns": [["payload", "text"]], "values": [["", ""]], "next": None}
+
+
+def part_sizes(url, token, table):
+    """The bytes of each part of the payloads of a table."""
+    sizes = []
+    question = plan(table.describe().id, PAYLOADS)
+    while question is not None:
+        body = json.dumps({"request_id": str(uuid.uuid4()), "operation": "query.collect", "payload": question})
+        request = Request(url + "/v1/operations", body.encode(),
+                          {"Content-Type": "application/json", "Authorization": "Bearer " + token})
+        with urlopen(request, timeout=30) as response:
+            part = response.read()
+        sizes.append(len(part))
+        after = json.loads(part)["data"]["next"]
+        question = None if after is None else {"next": after}
+    return sizes
+
+
 def wire(db, url, token):
-    table = fresh(db, "wire_limit", {"id": int, "payload": str})
+    table = db.create_table(WireLimit)
     def pack(value):
         return json.dumps(value, separators=(",", ":")).encode()
 
     host = url.removeprefix("http://")
     for delta in (-1, 0, 1):
         envelope = {"request_id": str(uuid.uuid4()), "operation": "table.upsert",
-                    "payload": {"table_id": table.id, "row": {"id": 1, "payload": ""}}}
+                    "payload": {"table_id": table.describe().id, "row": {"id": 1, "payload": ""}}}
         request_size = (8 << 20) - len(pack(envelope)) + delta
         envelope["payload"]["row"]["payload"] = "x" * request_size
         conn = HTTPConnection(host, timeout=30)
@@ -807,45 +883,48 @@ def wire(db, url, token):
             conn.close()
     table.drop()
 
-    table = fresh(db, "response_limit", {"id": int, "payload": str})
-    overhead = len(pack({"request_id": str(uuid.uuid4()), "data": [{"payload": ""}, {"payload": ""}]}))
+    table = db.create_table(ResponseLimit)
+    overhead = len(pack({"request_id": str(uuid.uuid4()), "data": EMPTY_PAYLOADS}))
     half = 4 << 20
-    table.insert({"id": 1, "payload": "x" * half})
+    table.insert(ResponseLimit(id=1, payload="x" * half))
     for delta in (-1, 0, 1):
         second = half - overhead + delta
-        table.upsert({"id": 2, "payload": "x" * second})
-        collect = table.query().select("payload").collect
-        if delta > 0:
-            expected(LimitExceededError, collect, "response-8MiB-plus-one")
-        else:
-            assert [len(row["payload"]) for row in collect()] == [half, second]
-            report("wire-response", bytes=(8 << 20) + delta, verdict="pass")
+        table.upsert(ResponseLimit(id=2, payload="x" * second))
+        assert [len(row.payload) for row in table.select(ResponseLimit.payload)] == [half, second]
+        parts = part_sizes(url, token, table)
+        assert max(parts) <= 8 << 20 and (delta <= 0 or len(parts) > 1), (delta, parts)
+        report("wire-response", bytes=(8 << 20) + delta, parts=parts, verdict="pass")
     table.drop()
 
     for columns in (127, 128, 129):
-        schema = {"id": int} | {f"c{i}": bool for i in range(columns - 1)}
+        cells = {f"c{i}": Column[bool] for i in range(columns - 1)}
+        Wide = new_class("Wide", (Model,), {"table": f"schema_boundary_{columns}_{RUN}", "key": "id"},
+                         lambda body: body.update(__annotations__={"id": Column[int], **cells}))
         if columns == 129:
-            expected(LimitExceededError, lambda: fresh(db, "schema_boundary", schema), "schema-129")
+            expected(LimitExceededError, lambda: db.create_table(Wide), "schema-129")
         else:
-            table = fresh(db, "schema_boundary", schema)
-            assert len(table.schema) == columns
+            table = db.create_table(Wide)
+            assert len(table.describe().columns) == columns
             table.drop()
             report("schema-boundary", columns=columns, verdict="pass")
 
 
+class ReceiptWireLimit(Payload, table=f"receipt_wire_limit_{RUN}"):
+    pass
+
+
 def receipt_wire(db, url, token):
-    table = fresh(db, "receipt_wire_limit", {"id": int, "payload": str})
-    fields = {"request_id": str(uuid.uuid4()), "data": [{"payload": ""}, {"payload": ""}]}
+    table = db.create_table(ReceiptWireLimit)
+    fields = {"request_id": str(uuid.uuid4()), "data": EMPTY_PAYLOADS}
     overhead = len(json.dumps(fields, separators=(",", ":")).encode())
     half = 4 << 20
-    table.insert({"id": 1, "payload": "x" * half})
-    table.insert({"id": 2, "payload": "x" * (half - overhead)})
-    rows = table.query().select("payload").collect()
-    assert sum(len(row["payload"]) for row in rows) + overhead == 8 << 20
+    table.insert(ReceiptWireLimit(id=1, payload="x" * half))
+    table.insert(ReceiptWireLimit(id=2, payload="x" * (half - overhead)))
+    rows = table.select(ReceiptWireLimit.payload).collect()
+    assert sum(len(row.payload) for row in rows) + overhead == 8 << 20
     report("receipt-wire-sync", bytes=8 << 20, verdict="pass")
 
-    receipt = db.submit("query.collect", {"table_id": table.id,
-                        "query": QUERY | {"select": ["payload"]}})
+    receipt = db.submit("query.collect", plan(table.describe().id, PAYLOADS))
     try:
         terminal = receipt.wait(timeout=20)
     except NabedraError as error:
@@ -865,17 +944,25 @@ def receipt_wire(db, url, token):
     table.drop()
 
 
+class StreamEvent(Event, table=f"stream_events_{RUN}"):
+    pass
+
+
+class Segment(Model):
+    id: Column[int]
+    segment: Column[str]
+
+
 def stream(db):
-    table = fresh(db, "stream_events")
-    rows = [sample_row(i) for i in range(107)]
+    table = db.create_table(StreamEvent)
+    rows = [sample_row(StreamEvent, i) for i in range(107)]
     assert table.insert_many(rows) == 107
-    query = table.where(active=True).select("id", "segment").limit(39)
-    expected_rows = [{"id": row["id"], "segment": row["segment"]}
-                     for row in rows if row["active"]][:39]
+    query = table.where(StreamEvent.active).select(Segment).limit(39)
+    expected_rows = [Segment(id=row.id, segment=row.segment) for row in rows if row.active][:39]
     for depth in (0, 1, 2):
         with query.stream(batch_rows=8, prefetch_batches=depth) as batches:
             first = next(iter(batches))
-            table.upsert(rows[5] | {"active": True})
+            table.upsert(sample_row(StreamEvent, 5, active=True))
             result = list(first)
             while True:
                 batch = next(batches, None)
@@ -892,11 +979,15 @@ def stream(db):
     report("stream-summary", verdict="pass", rows=39, prefetch_depths=[0, 1, 2])
 
 
+class ReceiptEvent(Key, table=f"receipt_events_{RUN}"):
+    pass
+
+
 def receipts(db):
-    table = fresh(db, "receipt_events", {"id": int})
+    table = db.create_table(ReceiptEvent)
     request_id = str(uuid.uuid4())
     operation = "table.insert"
-    payload = {"table_id": table.id, "row": {"id": 17}}
+    payload = {"table_id": table.describe().id, "row": {"id": 17}}
     accepted = db.submit(operation, payload, request_id=request_id)
     terminal = accepted.wait(timeout=30)
     assert terminal.state == "succeeded", terminal
@@ -905,38 +996,52 @@ def receipts(db):
     assert db.receipt(accepted.run_id, accepted.request_id).state == "succeeded"
     expected(ConflictError, lambda: db.submit(operation, payload | {"row": {"id": 18}},
                                               request_id=request_id), "receipt-id-conflict")
-    assert table.query().collect() == [{"id": 17}]
-    count = db.submit("query.count", {"table_id": table.id, "query": QUERY}).wait(timeout=30)
-    assert count.state == "succeeded" and count.result == "1", count
+    assert table.collect() == [ReceiptEvent(id=17)]
+    counted = db.submit("query.count", plan(table.describe().id)).wait(timeout=30)
+    assert counted.state == "succeeded" and counted.result == "1", counted
     table.drop()
     report("receipt-summary", verdict="pass", request_id=request_id, replay=second.state)
 
 
+class Replay(Key, table=f"replay_{RUN}"):
+    pass
+
+
+class Labelled(Replay):
+    label: Column[str | None] = column(default=None)
+
+
+class Independent(Key, table=f"independent_{RUN}"):
+    pass
+
+
 def cold_replay(db, cluster):
-    payload = {"name": f"replay_{uuid.uuid4().hex[:10]}", "schema": {"id": "int64"},
-               "key": "id", "format": "parquet"}
+    payload = {"name": Replay.__table__, "columns": [["id", "int"]], "key": "id", "format": "parquet"}
     created = db.submit("table.create", payload).wait()
     assert created.state == "succeeded", created
     original = created.result["id"]
-    original_table = db.table(payload["name"])
-    assert original_table.id == original
-    neighbor = fresh(db, "independent", {"id": int})
+    original_table = db.table(Replay)
+    assert original_table.describe().id == original
+    neighbor = db.create_table(Independent)
     namespace = cluster.read_object("catalog.json")
     assert namespace is not None
     with ThreadPoolExecutor(max_workers=2) as pool:
-        writes = [pool.submit(target.insert_many, [{"id": key} for key in range(32)])
-                  for target in (original_table, neighbor)]
+        writes = [pool.submit(target.insert_many, [model(id=key) for key in range(32)])
+                  for target, model in ((original_table, Replay), (neighbor, Independent))]
         assert [write.result() for write in writes] == [32, 32]
-    neighbor_key = f"table-control/heads/{neighbor.id}.json"
+    neighbor_key = f"table-control/heads/{neighbor.describe().id}.json"
     saved_head = cluster.read_object(neighbor_key)
     assert saved_head is not None
-    assert original_table.query().count() == 32
-    evolved = original_table.add_column("label", str)
-    assert evolved.nullable_columns == {"label"} and evolved.id == original
-    assert evolved.drop_column("label").schema == original_table.schema
+    assert original_table.count() == 32
+    labelled = db.table(Labelled)
+    labelled.add_column(Labelled.label)
+    evolved = labelled.describe()
+    assert evolved.columns == {"id": "int", "label": "text?"} and evolved.id == original
+    labelled.drop_column("label")
+    assert original_table.describe().columns == {"id": "int"}
     assert cluster.read_object(neighbor_key) == saved_head
     assert cluster.read_object("catalog.json") == namespace
-    assert neighbor.query().count() == 32
+    assert neighbor.count() == 32
     neighbor.drop()
     report("independent-table-commits", rows_per_table=32, verdict="pass")
     rejected = db.submit("table.create", payload).wait()
@@ -966,7 +1071,7 @@ def cold_replay(db, cluster):
         retry = db.submit(operation, body, request_id=previous.request_id).wait()
         assert retry.state == previous.state and retry.result == previous.result, retry
     table = db.table(payload["name"])
-    assert table.id == replacement.result["id"]
+    assert table.describe().id == replacement.result["id"]
     table.drop()
     report("cold-replay", verdict="pass", workers=cluster.count, retired=original)
 
@@ -1014,44 +1119,49 @@ def percentiles(samples):
             for p in (50, 95, 99)}
 
 
+class Order(Event, table=f"orders_{RUN}"):
+    customer_id: Column[int]
+    sku: Column[str]
+
+
+class User(Event, table=f"users_{RUN}"):
+    email: Column[str]
+
+
+class Top(Model):
+    id: Column[int]
+    segment: Column[str]
+    event_ms: Column[int]
+
+
 def dashboard(db, url, token, cluster, args):
-    schemas = {
-        "events": SCHEMA,
-        "orders": {"id": int, "segment": str, "event_ms": int, "amount": float, "active": bool,
-                   "customer_id": int, "sku": str},
-        "users": {"id": int, "segment": str, "event_ms": int, "amount": float, "active": bool,
-                  "email": str},
-    }
+    models: dict[str, type[Event]] = {"events": Event, "orders": Order, "users": User}
 
     def make_row(name, key, version=0):
-        values = sample_row(key, version)
-        if name == "orders":
-            values |= {"customer_id": key % 3_000, "sku": f"SKU-{key % 130}"}
-        if name == "users":
-            values["email"] = f"customer{key}@example.test"
-        return values
+        other = {"orders": {"customer_id": key % 3_000, "sku": f"SKU-{key % 130}"},
+                 "users": {"email": f"customer{key}@example.test"}}.get(name, {})
+        return sample_row(models[name], key, version, **other)
 
     stable = {}
     handles = {}
-    for name, schema in schemas.items():
-        table = fresh(db, name, schema)
+    for name in models:
+        table = db.create_table(models[name])
         size = args.event_rows if name == "events" and args.event_rows is not None else args.rows
         rows = [make_row(name, key) for key in range(size)]
         for start in range(0, len(rows), 5_000):
             batch = rows[start:start + 5_000]
             assert table.insert_many(batch) == len(batch)
-        assert table.query().count() == len(rows)
+        assert table.count() == len(rows)
         stable[name] = rows
         handles[name] = table
-    names = tuple(schemas)
-    projected = ("id", "segment", "event_ms")
+    names = tuple(models)
     dashboard_models = {}
     for name, rows in stable.items():
         for threshold in (10.0, 35.0, 60.0):
-            matches = [row for row in rows if row["active"] and row["amount"] >= threshold]
-            top = sorted(matches, key=lambda row: (-row["amount"], row["id"]))[:20]
+            matches = [row for row in rows if row.active and row.amount >= threshold]
+            top = sorted(matches, key=lambda row: (-row.amount, row.id))[:20]
             dashboard_models[name, threshold] = (
-                [{field: row[field] for field in projected} for row in top], len(matches))
+                [Top(id=row.id, segment=row.segment, event_ms=row.event_ms) for row in top], len(matches))
 
     metrics = defaultdict(list)
     failures = Counter()
@@ -1067,7 +1177,10 @@ def dashboard(db, url, token, cluster, args):
 
     def open_client():
         client = Database(url, token, mode="olap", timeout=12)
-        return client, {name: client.table(table.name) for name, table in handles.items()}
+        tables = {name: client.table(models[name]) for name in models}
+        for table in tables.values():
+            table.describe()
+        return client, tables
 
     clients = [open_client() for _ in range(args.readers + args.writers)]
 
@@ -1092,22 +1205,21 @@ def dashboard(db, url, token, cluster, args):
             name = names[turn % len(names)]
             table = tables[name]
             threshold = (10.0, 35.0, 60.0)[rng.randrange(3)]
-            results, count = dashboard_models[name, threshold]
-            query = table.where((col("id") >= 0) & (col("amount") >= threshold) & (col("active") == True))
+            results, matching = dashboard_models[name, threshold]
+            query = table.where((models[name].id >= 0) & (models[name].amount >= threshold) & models[name].active)
             kind = ("top", "point", "count", "point", "top", "receipt")[turn % 6]
             begin = time.monotonic()
             try:
                 if kind == "top":
-                    actual = query.order_by("amount", desc=True).limit(20).select(*projected).collect()
+                    actual = query.order_by(models[name].amount.desc(), models[name].id).limit(20).select(Top).collect()
                     assert actual == results, (name, threshold, actual[:3], results[:3])
                 elif kind == "point":
                     key = rng.randrange(len(stable[name]))
                     assert table.get(key) == stable[name][key], (name, key)
                 elif kind == "count":
-                    assert query.count() == count, (name, threshold, count)
+                    assert query.count() == matching, (name, threshold, matching)
                 else:
-                    accepted = client.submit("query.count", {"table_id": table.id,
-                                             "query": QUERY | {"limit": 1}})
+                    accepted = client.submit("query.count", plan(table.describe().id, {"do": "limit", "rows": 1}))
                     with metrics_lock:
                         recent_receipts.append(accepted)
                     receipt = accepted.wait(timeout=16, poll_interval=0.03)
@@ -1244,11 +1356,12 @@ def dashboard(db, url, token, cluster, args):
         report("dashboard-quiescent-receipts", terminal_states=dict(states))
 
     for name, table in handles.items():
-        model = {row["id"]: row for row in stable[name]}
+        model = {row.id: row for row in stable[name]}
         for partition in acknowledged:
             model.update({key: row for (owner, key), row in partition.items() if owner == name and row is not None})
-        actual = table.where(col("id") < 0).collect()
-        observed_rows = {row["id"]: row for row in actual}
+        key_column = models[name].id
+        actual = table.where(key_column < 0).collect()
+        observed_rows = {row.id: row for row in actual}
         assert len(observed_rows) == len(actual), (name, "duplicate mutable rows")
         for partition in uncertain:
             for (owner, key), alternate in partition.items():
@@ -1260,12 +1373,12 @@ def dashboard(db, url, token, cluster, args):
                     model.pop(key, None)
                 else:
                     model[key] = observed
-        actual_count = table.query().count()
+        actual_count = table.count()
         assert actual_count == len(model), (name, "count", actual_count, len(model))
         expected_rows = [model[key] for key in sorted(model) if key < 0]
         assert actual == expected_rows, (name, "mutable rows", len(actual), len(expected_rows))
         for offset in range(0, len(stable[name]), 5_000):
-            actual = table.where((col("id") >= offset) & (col("id") < offset + 5_000)).collect()
+            actual = table.where((key_column >= offset) & (key_column < offset + 5_000)).collect()
             assert actual == stable[name][offset:offset + 5_000], (name, offset)
         table.drop()
     report("dashboard-summary", final_model="pass", writes=dict(write_counts),

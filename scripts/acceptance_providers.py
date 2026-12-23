@@ -17,8 +17,8 @@ import threading
 import time
 import uuid
 
-from acceptance_nodes import FrontDoor, announcement, call, receive, send, target, write
-from acceptance_olap_streaming import CAPABILITIES, OPEN, QUERY, batch_path, request as stream_request
+from acceptance_nodes import FrontDoor, announcement, call, plan, receive, send, target, write
+from acceptance_olap_streaming import CAPABILITIES, OPEN, batch_path, request as stream_request
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'orm/python/src'))
 from nabedra._callback_bridge import _CallbackBridge
@@ -236,7 +236,7 @@ def run(binary, skip_zero=False, stream_drain=False):
             assert accepted_policy['mode'] == 'autoscale' and accepted_policy['max_nodes'] == 2
             wait_for(lambda: (control() or {}).get('nodes') and any(n['state']=='ready' for n in control()['nodes']), 'initial provider worker')
             wait_for(lambda: call(api_door.url, 'table.list', {}, auth['data_token'])[0] == 200, 'initial queue service')
-            status, created = call(api_door.url, 'table.create', dict(name='items', schema={'id':'int64'}, key='id', format='parquet'), auth['data_token'])
+            status, created = call(api_door.url, 'table.create', dict(name='items', columns=[['id','int']], key='id', format='parquet'), auth['data_token'])
             assert status == 200, created
             table = created['data']['id']
             assert call(api_door.url, 'table.insert', dict(table_id=table, row={'id':1}), auth['data_token'])[0] == 200
@@ -246,13 +246,13 @@ def run(binary, skip_zero=False, stream_drain=False):
                 run_id = stream_exchange(api_door.url, token, 'GET', CAPABILITIES).json()['run_id']
                 opened = stream_exchange(api_door.url, token, 'POST', OPEN, {
                     'request_id': str(uuid.uuid4()), 'expected_run_id': run_id,
-                    'table_id': table, 'query': QUERY, 'batch_rows': 1,
+                    **plan(table), 'batch_rows': 1,
                     'prefetch_batches': 0, 'format': 'rows', 'drop_last': False,
                     'snapshot_id': None, 'shard': 0,
                 }).json(201)
                 assert opened['run_id'] == run_id
                 first_batch = stream_exchange(api_door.url, token, 'POST', batch_path(opened, 0))
-                assert first_batch.json() == {'rows': [{'id': 1}]}
+                assert first_batch.json() == {'columns': [['id', 'int']], 'values': [[1]]}
             operations_release.clear()
             for resource in list(resources.values()):
                 resource['door'].operation_entered.clear()
@@ -321,7 +321,7 @@ def run(binary, skip_zero=False, stream_drain=False):
                 replay = stream_exchange(api_door.url, token, 'POST', batch_path(opened, 0))
                 assert replay.status == 200 and replay.body == first_batch.body
                 next_batch = stream_exchange(api_door.url, token, 'POST', batch_path(opened, 1))
-                assert next_batch.json() == {'rows': [{'id': 2}]}
+                assert next_batch.json() == {'columns': [['id', 'int']], 'values': [[2]]}
                 stream_exchange(api_door.url, token, 'POST', batch_path(opened, 2)).empty()
                 stream_exchange(api_door.url, token, 'DELETE', batch_path(opened)).empty()
             assert len({identity for identity,_ in accepted+overlap})==12

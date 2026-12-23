@@ -4,8 +4,6 @@
 Import and --help are inert. Live execution needs the installed ORM, a built
 Rust server, supplied S3 configuration, and OpenSSL for the HTTPS scenario.
 """
-from __future__ import annotations
-
 import argparse
 from contextlib import ExitStack
 import json
@@ -30,28 +28,32 @@ def start_server(config, namespace, binary, c, servers, label, **tls):
 
 
 def restart(config, namespace, binary, c, servers, resources):
-    from nabedra import Database
+    from nabedra import Column, Database, Model, Row, col
+
+    class RestartRow(Model, table='restart_rows', key='id'):
+        id: Column[str]
+        value: Column[int]
+        active: Column[bool]
 
     server = start_server(config, namespace, binary, c, servers, 'first_process_start')
     c.label = 'first_client_setup'
     db = Database(url=server.api_url, token=server.private_token)
-    table = c.table(db, 'restart_rows', {'id': str, 'value': int, 'active': bool}, 'id')
-    metadata = (table.id, table.name, table.schema, table.key, table.format)
-    c.equal('insert_single', lambda: table.insert(
-        {'id': 'alpha', 'value': 1, 'active': True}), None)
+    table = c.table(db, RestartRow)
+    metadata = table.describe()
+    c.equal('insert_single', lambda: table.insert(RestartRow(id='alpha', value=1, active=True)), None)
     c.equal('insert_batch', lambda: table.insert_many([
-        {'id': 'beta', 'value': 2, 'active': False},
-        {'id': 'deleted', 'value': 3, 'active': True},
-        {'id': 'gamma', 'value': 4, 'active': True},
+        RestartRow(id='beta', value=2, active=False),
+        RestartRow(id='deleted', value=3, active=True),
+        RestartRow(id='gamma', value=4, active=True),
     ]), 3)
     c.equal('update_before_restart', lambda: table.update('alpha', {'value': 10}), True)
     c.equal('delete_before_restart', lambda: table.delete('deleted'), True)
     expected = [
-        {'id': 'alpha', 'value': 10, 'active': True},
-        {'id': 'beta', 'value': 2, 'active': False},
-        {'id': 'gamma', 'value': 4, 'active': True},
+        RestartRow(id='alpha', value=10, active=True),
+        RestartRow(id='beta', value=2, active=False),
+        RestartRow(id='gamma', value=4, active=True),
     ]
-    c.equal('rows_before_restart', lambda: table.query().order_by('id').collect(), expected)
+    c.equal('rows_before_restart', table.order_by(RestartRow.id).collect, expected)
     c.count(table, len(expected))
     c.equal('first_graceful_process_stop', server.stop, 0)
     servers.remove(server)
@@ -61,22 +63,28 @@ def restart(config, namespace, binary, c, servers, resources):
     c.label = 'second_client_setup'
     fresh_db = Database(url=second.api_url, token=second.private_token)
     recovered = c.call('discover_after_restart', lambda: fresh_db.table('restart_rows'))
-    c.equal('metadata_after_restart', lambda: (
-        recovered.id, recovered.name, recovered.schema, recovered.key, recovered.format), metadata)
-    c.equal('catalog_after_restart', lambda: [(t.id, t.name) for t in fresh_db.tables()],
-            [(metadata[0], metadata[1])])
-    c.equal('rows_after_restart', lambda: recovered.query().order_by('id').collect(), expected)
-    c.count(recovered, len(expected))
+    c.equal('metadata_after_restart', recovered.describe, metadata)
+    c.equal('catalog_after_restart', lambda: [(t.describe().id, t.name) for t in fresh_db.tables()],
+            [(metadata.id, metadata.name)])
+    # Found by name, so its rows have no model.
+    rows = [Row(vars(row)) for row in expected]
+    query = recovered.order_by(col.id)
+    c.equal('rows_after_restart', query.collect, rows)
+    c.count(recovered, len(rows))
     c.equal('deleted_row_still_missing', lambda: recovered.get('deleted'), None)
     c.equal('update_after_restart', lambda: recovered.update('beta', {'value': 20}), True)
-    expected[1] = {'id': 'beta', 'value': 20, 'active': False}
-    c.equal('rows_after_new_mutation', lambda: recovered.query().order_by('id').collect(), expected)
-    c.count(recovered, len(expected))
+    rows[1] = Row({'id': 'beta', 'value': 20, 'active': False})
+    c.equal('rows_after_new_mutation', query.collect, rows)
+    c.count(recovered, len(rows))
 
 
 def https(config, namespace, binary, c, servers, resources):
-    from nabedra import Database, TransportError
+    from nabedra import Column, Database, Model, TransportError
     from test_tls_material import create_test_tls
+
+    class HttpsRow(Model, table='https_rows', key='id'):
+        id: Column[str]
+        value: Column[int]
 
     c.label = 'temporary_tls_directory'
     # Explicit cleanup has no GC finalizer: retain files if exit is unconfirmed.
@@ -88,10 +96,10 @@ def https(config, namespace, binary, c, servers, resources):
     c.call('native_https_url', lambda: require(server.api_url.startswith('https://')))
     db = c.call('trusted_client_with_test_ca', lambda: Database(
         url=server.api_url, token=server.private_token, ca_file=str(tls.ca_cert)))
-    table = c.table(db, 'https_rows', {'id': str, 'value': int}, 'id')
-    rows = [{'id': 'alpha', 'value': 11}, {'id': 'beta', 'value': 22}]
+    table = c.table(db, HttpsRow)
+    rows = [HttpsRow(id='alpha', value=11), HttpsRow(id='beta', value=22)]
     c.equal('trusted_insert', lambda: table.insert_many(rows), len(rows))
-    c.equal('trusted_read', lambda: table.query().order_by('id').collect(), rows)
+    c.equal('trusted_read', table.order_by(HttpsRow.id).collect, rows)
     c.count(table, len(rows))
 
     def default_trust_read_fails():
@@ -106,7 +114,7 @@ def https(config, namespace, binary, c, servers, resources):
 
     c.call('default_trust_read_rejected', default_trust_read_fails)
     # The same endpoint works with the explicitly supplied CA after rejection.
-    c.equal('trusted_read_after_rejection', lambda: table.query().order_by('id').collect(), rows)
+    c.equal('trusted_read_after_rejection', table.order_by(HttpsRow.id).collect, rows)
     c.count(table, len(rows))
 
 

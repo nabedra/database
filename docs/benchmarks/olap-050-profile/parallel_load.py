@@ -6,13 +6,19 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 
-from benchmark_three_vm import SCHEMA, equal, fixture, oracle
-from nabedra import Database, agg, NabedraError
+from benchmark_three_vm import equal, fixture, oracle
+from nabedra import Column, Database, Model, NabedraError, count
 
 
 root = Path('/mnt/bench')
 auth = Path('/home/ubuntu/nb-test')
 token = json.loads((auth / 'auth').read_bytes())['data_token']
+
+
+class Supplier(Model):
+    id: Column[int]
+    nation: Column[int]
+    cents: Column[int]
 
 
 def connection():
@@ -34,9 +40,15 @@ def write_batch_range(table, batches):
 def run(clients, repeat, batches, expected):
     with ExitStack() as stack:
         dbs = [stack.enter_context(connection()) for _ in range(clients)]
-        name = f'parallel_{uuid.uuid4().hex[:12]}'
-        table = dbs[0].create_table(name, SCHEMA, key='id')
-        handles = [table, *(db.table(name) for db in dbs[1:])]
+
+        class Loaded(Supplier, table=f'parallel_{uuid.uuid4().hex[:12]}', key='id'):
+            pass
+
+        table = dbs[0].create_table(Loaded)
+        handles = [table, *(db.table(Loaded) for db in dbs[1:])]
+        for handle in handles:
+            handle.describe()  # Otherwise each connection looks the table up inside the timer.
+        batches = [[Loaded(**row) for row in batch] for batch in batches]
         with ThreadPoolExecutor(max_workers=clients) as workers:
             start = time.perf_counter_ns()
             jobs = [workers.submit(write_batch_range, handle, batches[i::clients])
@@ -45,13 +57,13 @@ def run(clients, repeat, batches, expected):
             elapsed = time.perf_counter_ns() - start
         ack = sum(r.get('ack', 0) for r in receipts)
         errors = [r for r in receipts if 'code' in r]
-        visible = table.query().count()
+        visible = table.count()
         complete = not errors and ack == visible == 99000
         if complete:
-            result = table.group_by('nation').aggregate(n=agg.count(), total=agg.sum('cents')).collect()
-            equal(sorted((r['nation'], r['n'], r['total']) for r in result), expected)
+            result = table.select(Loaded.nation, n=count(), total=Loaded.cents.sum()).collect()
+            equal(sorted((r.nation, r.n, r.total) for r in result), expected)
             for batch in batches:
-                equal(table.get(batch[-1]['id']), batch[-1])
+                equal(table.get(batch[-1].id), batch[-1])
         report = dict(clients=clients, repeat=repeat, batch_rows=max(map(len, batches)),
                       elapsed_ns=elapsed, ack=ack, visible=visible,
                       batches=len(receipts), errors=errors, verified=complete)
