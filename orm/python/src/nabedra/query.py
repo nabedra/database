@@ -575,7 +575,7 @@ class Query(Generic[R]):
 
         self._olap(step)
         self._one_of_each()
-        return _batch_stream(self._db._transport, self._plan(), self._scope.slots, self._shape, batch_rows=batch_rows,
+        return _batch_stream(self._db._transport, self._stream_plan(), self._scope.slots, self._shape, batch_rows=batch_rows,
                              prefetch_batches=prefetch_batches, format=format, drop_last=drop_last, snapshot=snapshot,
                              shard=shard)
 
@@ -585,7 +585,12 @@ class Query(Generic[R]):
 
         self._olap("stream_snapshot()")
         self._one_of_each()
-        return _stream_snapshot(self._db._transport, self._plan(), shards)
+        return _stream_snapshot(self._db._transport, self._stream_plan(), shards)
+
+    def _stream_plan(self) -> dict[str, object]:
+        """A stream isn't asked for twice as other queries are, so it looks up its tables before it starts."""
+        self._db._forget()
+        return self._plan()
 
     def _plan(self) -> dict[str, object]:
         return {"version": 2, **self._tree()[0]}

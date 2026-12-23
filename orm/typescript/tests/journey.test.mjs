@@ -132,6 +132,8 @@ test("tables and files without a model", async t => {
   assert.deepEqual((await found.describe()).columns.price, "decimal(12,2)")
   assert.deepEqual(await found.select(s => ({ id: s.id, country: s.country, price: s.price })).collect(), [{ id: "a", country: "ES", price: "10.50" }])
   assert.throws(() => found.where(s => s.contry.eq("ES")), /There is no column "contry" in this step. Did you mean "country"\?/)
+  assert.throws(() => found.where(orders.price.gt(5)),
+    /orders.price is not in this step, because the table was opened without a model. Write s => s.price\./)
   answers["files.describe"] = { columns: [["country", "text?"], ["day", "date"]] }
   answers["query.collect"] = result([["country", "text?"], ["n", "int"], ["place", "int"]], [["ES", null], [2n, 1n], [1n, 2n]])
   const days = await db.read("s3://raw/*.jsonl")

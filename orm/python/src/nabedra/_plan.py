@@ -50,6 +50,9 @@ class Scope:
                                  "Add it to the select() before.")
             if any(known is owner for known, _ in self.typed):
                 raise QueryError(f"{model}.{name} was replaced in an earlier step. Write col.{name} for the new one.")
+            if not self.typed and not self.gone and name in self.named:
+                raise QueryError(f"{model}.{name} is not in this step, because the table was opened without a model. "
+                                 f"Write col.{name}.")
             if getattr(owner, "__table__", None):
                 raise QueryError(f"{model}.{name} is not in this step. Did you forget to join {model}?")
             raise QueryError(f"{model}.{name} is not in this step. Did you forget select({model})?")

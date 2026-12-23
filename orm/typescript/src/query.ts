@@ -384,21 +384,21 @@ export class Query<S extends Shape> implements AsyncIterable<Flat<RowOf<S>>> {
   stream(options: StreamOptions = {}): BatchStream<Flat<RowOf<S>>[]> {
     const state = checked(states.get(this)!)
     needsOlap(state, "stream()")
-    return batchStream<Flat<RowOf<S>>>(state.connection.transport, () => planOf(state), state.step.columns, options)
+    return batchStream<Flat<RowOf<S>>>(state.connection.transport, () => planOf(state, true), state.step.columns, options)
   }
 
   /** The same batches, each one as an Arrow IPC stream. */
   streamArrow(options: StreamOptions = {}): BatchStream<Uint8Array> {
     const state = checked(states.get(this)!)
     needsOlap(state, "streamArrow()")
-    return arrowBatchStream(state.connection.transport, () => planOf(state), options)
+    return arrowBatchStream(state.connection.transport, () => planOf(state, true), options)
   }
 
   /** One moment of this query, for several streams that each read a part of it. */
   streamSnapshot({ shards }: { shards: number }): StreamSnapshot {
     const state = checked(states.get(this)!)
     needsOlap(state, "streamSnapshot()")
-    return streamSnapshot(state.connection.transport, () => planOf(state), shards)
+    return streamSnapshot(state.connection.transport, () => planOf(state, true), shards)
   }
 }
 
@@ -463,6 +463,7 @@ function checked(state: State): State {
   return state
 }
 
+/** With `again` the tables are looked up first. A stream does so always, because it isn't asked for twice as other queries are. */
 async function planOf(state: State, again = false): Promise<JsonObject> {
   const owners = [...state.plan.tables()]
   const found = await Promise.all(owners.map(owner => state.connection.describe(owner, again)))

@@ -102,7 +102,10 @@ export class Table<S extends Shape> extends Query<S> {
   /** The name of the table. */
   get name(): string { return this.#owner.table! }
 
-  /** What the server says about the table: its ID, its key and the type of each column. A Database asks once and remembers it. */
+  /**
+   * What the server says about the table: its ID, its key and the type of each column. A Database asks once and remembers it.
+   * A table opened by its name keeps what it was when you opened it. Open it again after addColumn().
+   */
   async describe(): Promise<TableInfo> {
     const { id, name, key, columns } = await this.#connection.describe(this.#owner)
     return { id, name, key, columns: Object.fromEntries(columns.map(({ name, type }) => [name, typeText(type)])) }

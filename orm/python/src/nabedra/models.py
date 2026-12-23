@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, ClassVar, Literal, Self, TypeVar, cast, datacl
 
 from ._functions import suggest
 from ._types import PHRASES, Type, decimal_type, from_python, shown
-from ._where import on_user_line, unknown_name
+from ._where import _HERE, on_user_line, unknown_name
 from .columns import Column, Expression, Value, _digits, reference
 from .errors import QueryError, ValidationError
 
@@ -177,7 +177,7 @@ def _annotations(cls: type) -> dict[str, object]:
         return dict(found)
     names = dict(vars(sys.modules[cls.__module__])) if cls.__module__ in sys.modules else {}
     frame = sys._getframe(2)
-    while frame is not None and frame.f_globals.get("__name__") == __name__:
+    while frame is not None and frame.f_code.co_filename.startswith(_HERE):
         frame = frame.f_back  # type: ignore[assignment]
     if frame is not None:
         names = {**names, **frame.f_globals, **frame.f_locals}

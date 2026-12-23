@@ -164,7 +164,10 @@ class Table(Query[R], Generic[R]):
         return source.name if isinstance(source, Described) else cast(str, cast("type[Model]", source).__table__)
 
     def describe(self) -> TableInfo:
-        """What the server says about the table: its id, its key and the type of each column."""
+        """What the server says about the table: its id, its key and the type of each column.
+
+        A table opened without a model keeps what it was when you opened it. Open it again after add_column().
+        """
         table = self._described()
         return TableInfo(table.id, table.name, table.key,
                          {slot.name: slot.type.wire + ("?" if slot.empty is not None else "") for slot in table.scope.slots})
