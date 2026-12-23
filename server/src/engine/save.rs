@@ -256,7 +256,11 @@ impl<S> Save<'_, S> {
             }
             (Err(error), _) if error.code == ErrorCode::InternalError => return Err(error),
             // It is tried again with the same identity.
-            (Err(_), _) => return Err(unknown()),
+            (Err(error), _) => {
+                tracing::warn!(target: "nabedra::olap_save", request_id = %id, code = ?error.code,
+                    error = %error.message, "a save starts again");
+                return Err(unknown());
+            }
         };
         let base_revision = base.as_ref().map_or(0, LoadedTableHead::revision);
         let decision = Decision {

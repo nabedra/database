@@ -759,6 +759,14 @@ class Journey:
         def save(machine, *arguments):
             return json.loads(machine.python(SAVE, 'save', *map(str, arguments)).stdout.splitlines()[-1])
         path = f'/tmp/{hashlib.sha256(SAVE.encode()).hexdigest()[:8]}.py'
+        for machine in self.machines:
+            machine.python(SAVE, 'content', 'nothing')
+        calm = save(self.first, 'saved_calm', 'create', 0, count, 0, 1)
+        found, _ = content(self.machines[1], 'saved_calm')
+        self.record('a save while all machines work', calm.get('rows') == count
+                    and found == {n: n // 3_000 for n in range(count)}, said=calm, rows=len(found))
+        if 'rows' not in calm:
+            return
         for number in range(self.options.saves):
             job, mode, name = number + 2, ('create', 'append', 'replace', 'merge')[number % 4], f'saved_{number}'
             dies = self.machines[number % len(self.machines)]
@@ -768,6 +776,9 @@ class Journey:
             if mode != 'create':
                 asked.python(SAVE, 'keyed', name)
                 first = save(asked, name, 'append', 0, count, 0, 1_000 + number)
+                if first.get('rows') != count:
+                    bad.append({'round': number, 'error': f'the first save: {first}'})
+                    continue
                 times.append(first['ms'])
                 old = {n: n // 3_000 * (1_000 + number) for n in range(count)}
             more = 1_000_000 if mode == 'append' else 0
@@ -792,7 +803,7 @@ class Journey:
             seen['new' if found == new else 'old'] += 1
             wrong = found not in ((old, new) if 'error' in ended else (new,))
             tries, again = 0, {}
-            while again.get('rows') != count and tries < 20:
+            while again.get('rows') != count and tries < 4:
                 again, tries = save(other, name, mode, 8_000, count, more, job), tries + 1
             after, _ = content(other, name)
             fine = not wrong and again.get('rows') == count and after == new
