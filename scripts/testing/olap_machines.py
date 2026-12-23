@@ -577,6 +577,8 @@ class Journey:
         self.first.shell('rm -f /tmp/stop-queries /tmp/stop-watch')
         self.first.python(WATCH, log='watch.log')
         self.first.python(QUERIES, 'query', log='queries.log')
+        # What watches the network needs something to see before the next step or the end.
+        time.sleep(20)
 
     def one_crash(self):
         """Any one machine dies, each in its turn, and the others go on within 10 s."""

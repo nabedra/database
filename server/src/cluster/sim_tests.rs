@@ -1460,6 +1460,7 @@ struct Report {
     dead_ms: u64,
     agree_ms: u64,
     requests_an_hour: u64,
+    doubts: usize,
     problems: Vec<String>,
     trace: u64,
 }
@@ -1600,7 +1601,7 @@ async fn history(world: Arc<World>, seed: u64, build: Build) -> Report {
         Err(_) => cluster.problem("a request was never answered".into()),
     }
     settled(&cluster, &direct).await;
-    let requests_an_hour = idle(&cluster).await;
+    let (requests_an_hour, doubts) = idle(&cluster).await;
     let trace = store.applied().iter().fold(seed, |hash, put| {
         let bytes = put.key.bytes().chain(put.bytes.iter().copied());
         bytes.fold(hash.rotate_left(5) ^ put.step, |hash, byte| {
@@ -1620,6 +1621,7 @@ async fn history(world: Arc<World>, seed: u64, build: Build) -> Report {
         dead_ms: truth.dead_ms,
         agree_ms: truth.agree_ms,
         requests_an_hour,
+        doubts,
         problems: truth.problems,
         trace,
     }
@@ -1693,15 +1695,30 @@ async fn settled(cluster: &Arc<Cluster>, direct: &Storage<Bucket>) {
     }
 }
 
-/// Nobody asks for anything. Returns how often the busiest machine asked the bucket in an hour.
-async fn idle(cluster: &Arc<Cluster>) -> u64 {
+/// Nobody asks for anything. Returns how often the busiest machine asked the bucket in an hour, and
+/// how often the cluster wrote while messages still got lost.
+///
+/// OLAP-041 (7) says "A cluster without work writes nothing to the bucket to say that it is alive".
+/// With a fifth of the messages lost, SWIM now and then takes a living machine for dead, and then
+/// somebody takes the lease to look into it and gives it back. That says nothing about who is alive
+/// and is not on a timer, so it is counted and limited. With a whole network nothing may be written.
+async fn idle(cluster: &Arc<Cluster>) -> (u64, usize) {
     // Whoever looked last may still be on it.
     time::sleep(secs(30)).await;
     let writes = cluster.store.applied().len();
-    // For the first ten minutes messages still get lost.
     time::sleep(secs(600)).await;
     cluster.net.lock().unwrap().loss = 0;
     time::sleep(secs(30)).await;
+    let doubts = cluster.store.applied().split_off(writes);
+    if doubts.len() > cluster.count {
+        cluster.problem(format!(
+            "(7) {} machines without work wrote {} times in 10 min, first {}",
+            cluster.count,
+            doubts.len(),
+            doubts[0].key
+        ));
+    }
+    let writes = writes + doubts.len();
     let count = |cluster: &Cluster| -> Vec<BTreeMap<String, u64>> {
         let running = cluster.running.lock().unwrap();
         let machines = running.values();
@@ -1735,7 +1752,7 @@ async fn idle(cluster: &Arc<Cluster>) -> u64 {
             "an idle machine asks the bucket {an_hour} times an hour: {asked:?}"
         ));
     }
-    an_hour
+    (an_hour, doubts.len())
 }
 
 fn setting(name: &str, default: u64) -> u64 {
@@ -1785,7 +1802,8 @@ fn being_wrong_about_who_is_alive_costs_time_only() {
     println!(
         "{runs} seeds from {first} in {:?}: {} queries, {} changes, {} tables dropped, {} queries \
          ended with their pin, a dead machine got its last work after at most {} ms, agreed after \
-         at most {} ms, the slowest change took {} ms, an idle machine asks at most {} times an hour",
+         at most {} ms, the slowest change took {} ms, an idle machine asks at most {} times an hour, \
+         {} idle clusters wrote because of a wrong suspicion, at most {} times",
         start.elapsed(),
         sum(|r| r.reads as u64),
         sum(|r| r.writes as u64),
@@ -1795,6 +1813,8 @@ fn being_wrong_about_who_is_alive_costs_time_only() {
         most(|r| r.agree_ms),
         most(|r| r.slowest_write.as_millis() as u64),
         most(|r| r.requests_an_hour),
+        sum(|r| u64::from(r.doubts > 0)),
+        most(|r| r.doubts as u64),
     );
     let mut red = 0;
     for (seed, report) in &reports {

@@ -5,10 +5,11 @@ guarantees = ["OLAP-G11"]
 scenarios = ["R05"]
 tiers = ["T1"]
 # Who leads, who is lost, what is cleaned up and what a query may read, over a simulated network and
-# bucket, with a build that takes a suspicion as proof as the negative control.
+# bucket, with a build that takes a suspicion as proof as the negative control. Shard 1 of 4: together
+# they run the 500 seeds of OLAP-041.
 command = ["cargo", "test", "--locked", "--no-default-features", "--features", "olap,sim", "--lib", "cluster::sim_tests", "--", "--test-threads=1", "--nocapture"]
 cwd = "server"
 timeout_s = 7200
 needs = []
 result_parser = "cargo-test"
-env = { NABEDRA_CASES = "20", CARGO_TARGET_DIR = "target/sim", RUSTFLAGS = "--cfg tokio_unstable", CARGO_PROFILE_DEV_OPT_LEVEL = "1", CARGO_PROFILE_DEV_DEBUG = "0", CARGO_INCREMENTAL = "0" }
+env = { NABEDRA_CASES = "125", CARGO_TARGET_DIR = "target/sim", RUSTFLAGS = "--cfg tokio_unstable", CARGO_PROFILE_DEV_OPT_LEVEL = "1", CARGO_PROFILE_DEV_DEBUG = "0", CARGO_INCREMENTAL = "0" }

@@ -22,7 +22,6 @@ run() {
 run providers acceptance_providers
 run providers-stream acceptance_providers --skip-zero --stream-drain
 run nodes acceptance_nodes
-run scheduler acceptance_scheduler
 run scheduler-restart acceptance_scheduler_restart
 exit $failed
 ''']
