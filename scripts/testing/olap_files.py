@@ -197,29 +197,30 @@ class Lab:
         self.db = Database(f"http://127.0.0.1:{port}", TOKEN, mode="olap", timeout=120)
         return self.db
 
-    def kill_after(self, number: int) -> list[str]:
-        """Kills the server once this many writes of it, counted from 0, reached the bucket. Gives their list."""
-        writes: list[str] = []
+    def kill_after(self, number: int) -> None:
+        """Kills the server once this write of it, counted from 0, reached the bucket."""
+        self.killed = False
+        writes = 0
 
         def after(method: str, target: str) -> bool:
-            if method in ("GET", "HEAD") or len(writes) > number:
+            nonlocal writes
+            if method in ("GET", "HEAD") or self.killed:
                 return False
-            writes.append(target.split("?")[0])
-            if len(writes) == number + 1:
+            self.killed = writes == number
+            writes += 1
+            if self.killed:
                 self.server.kill()
-                return True
-            return False
+            return self.killed
 
         self.proxy.after = after
-        return writes
 
     def back(self) -> bool:
         """Starts the server again if it was killed."""
         self.proxy.after = None
-        killed = self.server.poll() is not None
-        if killed:
+        if self.killed:
+            self.server.wait()
             self.start()
-        return killed
+        return self.killed
 
     def close(self) -> None:
         for process in (self.server, self.minio):
