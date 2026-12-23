@@ -1,8 +1,8 @@
 //! What a machine tells the API that leads the cluster: that it is about to leave, and that a
 //! worker has stopped. The leader writes it down; everybody else refuses.
 use super::{
-    Api, Arc, NodeState, Registration, Request, Response, Result, failure, http, ids,
-    invalid, response, time, unavailable,
+    Api, Arc, NodeState, Registration, Request, Response, Result, failure, http, ids, invalid,
+    response, time, unavailable,
 };
 use crate::{
     api::response::{EncodedResponse, encode_error},
