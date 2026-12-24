@@ -27,7 +27,11 @@ if [ -n "${GITHUB_ACTIONS:-}" ]; then
   sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL \
     /usr/share/swift /usr/local/share/powershell /usr/local/share/chromium /usr/local/lib/node_modules
   docker system prune -af >/dev/null
-  rustup toolchain install 1.94.1 --profile minimal || { rustup toolchain uninstall 1.94.1; rustup toolchain install 1.94.1 --profile minimal; }
+  # An install that broke off leaves files that the next one trips over.
+  rustup toolchain install 1.94.1 --profile minimal || {
+    rm -rf "$HOME/.rustup/toolchains/1.94.1-x86_64-unknown-linux-gnu" "$HOME/.rustup/downloads" "$HOME/.rustup/tmp"
+    rustup toolchain install 1.94.1 --profile minimal
+  }
 fi
 work=$(mktemp -d "${NABEDRA_MEMORY_WORK:-$HOME}/olap-memory.XXXXXX")
 trap 'rm -rf "$work" 2>/dev/null || sudo -n rm -rf "$work" || true' EXIT

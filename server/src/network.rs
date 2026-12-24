@@ -645,13 +645,17 @@ impl hyper::body::Body for NetworkBody {
     }
 }
 
+/// Requests that one listener answers at once. Each OLAP read holds one until it has its answer, and a
+/// long query must not leave the short ones without a place.
+pub(crate) const DATA_REQUESTS: usize = if cfg!(feature = "olap") { 256 } else { 64 };
+
 pub(crate) async fn serve_router(
     listener: impl Into<ApiListener>,
     app: axum::Router,
     tls: Option<RustlsConfig>,
     shutdown: impl Future<Output = ()>,
 ) -> io::Result<()> {
-    serve_router_with_budget(listener, app, tls, 64, shutdown).await
+    serve_router_with_budget(listener, app, tls, DATA_REQUESTS, shutdown).await
 }
 
 /// The client-facing OLTP API listener: like [`serve_router`], but a

@@ -2,6 +2,7 @@
 //! completion diagnostics all run inside the executor's owned operation.
 mod control;
 pub mod health;
+mod pins;
 mod queue;
 pub mod response;
 pub(crate) mod result;

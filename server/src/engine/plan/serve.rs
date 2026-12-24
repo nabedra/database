@@ -26,7 +26,7 @@ pub(crate) const ROW_BYTES: usize = MAX_BODY_BYTES - (64 << 10);
 const REPORTS: usize = 64;
 
 /// What a short read has at first, and how long it can take before it goes to the long ones.
-const SHORT_GRANT: u64 = 32 << 20;
+const SHORT_GRANT: u64 = 16 << 20;
 const SHORT_TIME: Duration = Duration::from_secs(2);
 
 /// What a query has when it starts. It asks for more as it grows, so many can start, and the memory goes

@@ -156,6 +156,12 @@ pub struct WorkerPool {
     /// How many long queries run at once. Without it, as many as there is memory for.
     #[cfg(feature = "olap")]
     long: Arc<std::sync::OnceLock<tokio::sync::Semaphore>>,
+    /// Short reads that have memory at once.
+    #[cfg(feature = "olap")]
+    turns: Arc<tokio::sync::Semaphore>,
+    /// Memory that is held for as long as the worker runs, and is never for queries.
+    #[cfg(feature = "olap")]
+    kept: Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// A result receiver. Dropping it never cancels the accepted job.
@@ -208,6 +214,28 @@ pub struct WorkerThreads {
 /// Short reads that run at once. Each is some milliseconds of work.
 #[cfg(feature = "olap")]
 const SHORT_THREADS: u64 = 4;
+/// Some more read their files meanwhile.
+#[cfg(feature = "olap")]
+const SHORT_TURNS: usize = 8;
+
+/// The memory of a short read, and its place among them.
+#[cfg(feature = "olap")]
+pub(crate) struct Turn {
+    charge: crate::scheduling::MemoryCharge,
+    place: tokio::sync::OwnedSemaphorePermit,
+}
+
+#[cfg(feature = "olap")]
+impl Turn {
+    pub(crate) fn bytes(&self) -> u64 {
+        self.charge.bytes()
+    }
+}
+
+/// How far the other threads step back: they get a third of what a short read gets when both want the same
+/// processor. Alone they lose nothing.
+#[cfg(feature = "olap")]
+const LONG_NICE: libc::c_int = 5;
 
 #[cfg(feature = "olap")]
 impl WorkerPool {
@@ -218,7 +246,7 @@ impl WorkerPool {
         coordinator_runtime: Handle,
     ) -> Result<(Self, WorkerThreads), PoolStartError> {
         let (mut pool, mut threads) =
-            Self::start_with_resources(resources, coordinator_runtime.clone())?;
+            Self::start_threads(resources, coordinator_runtime.clone(), true)?;
         #[cfg(feature = "sim")]
         if nabedra_rt::sim::world().is_some() {
             return Ok((pool, threads));
@@ -255,20 +283,32 @@ impl WorkerPool {
         }
     }
 
-    /// Memory that others give back soon: long queries leave some free for the ones that start.
-    pub(crate) async fn soon(
-        &self,
-        bytes: u64,
-    ) -> Result<crate::scheduling::MemoryCharge, ProtocolError> {
+    /// Says that this much memory is held for as long as the worker runs.
+    pub(crate) fn keep(&self, bytes: u64) {
+        self.kept
+            .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn kept_bytes(&self) -> u64 {
+        self.kept.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// A place among the short reads, and memory out of what long queries leave free for them.
+    pub(crate) async fn soon(&self, bytes: u64) -> Result<Turn, ProtocolError> {
         const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
         const STEP: std::time::Duration = std::time::Duration::from_millis(5);
+        let place = self.turns.clone().acquire_owned().await;
+        let place = place.map_err(|_| stopping())?;
         let deadline = nabedra_rt::time::now() + WAIT;
         loop {
             match self.shared.scheduler.charge_memory(0, bytes) {
                 Err(_) if nabedra_rt::time::now() < deadline => {
                     nabedra_rt::time::sleep(STEP).await;
                 }
-                done => return done,
+                charge => {
+                    let charge = charge?;
+                    return Ok(Turn { charge, place });
+                }
             }
         }
     }
@@ -277,7 +317,7 @@ impl WorkerPool {
     pub(crate) async fn submit_short<T, F>(
         &self,
         request_id: u64,
-        charge: crate::scheduling::MemoryCharge,
+        turn: Turn,
         budget: u64,
         work: F,
     ) -> Result<Job<(T, crate::scheduling::MemoryCharge)>, ProtocolError>
@@ -285,6 +325,11 @@ impl WorkerPool {
         T: Send + 'static,
         F: FnOnce(WorkerId, &WorkerRuntime) -> Result<T, ProtocolError> + Send + 'static,
     {
+        let Turn { charge, place } = turn;
+        let work = move |id, runtime: &WorkerRuntime| {
+            let _place = place;
+            work(id, runtime)
+        };
         let Some(short) = self.short() else {
             return self
                 .submit_buffered(request_id, 1, vec![charge], budget, work)
@@ -314,6 +359,15 @@ impl WorkerPool {
     pub fn start_with_resources(
         resources: WorkerResources,
         coordinator_runtime: Handle,
+    ) -> Result<(Self, WorkerThreads), PoolStartError> {
+        Self::start_threads(resources, coordinator_runtime, false)
+    }
+
+    /// With `yields` its threads let the others of the process go first when all want the processors.
+    fn start_threads(
+        resources: WorkerResources,
+        coordinator_runtime: Handle,
+        yields: bool,
     ) -> Result<(Self, WorkerThreads), PoolStartError> {
         resources
             .validate()
@@ -368,6 +422,14 @@ impl WorkerPool {
                             return;
                         }
                     };
+                    #[cfg(feature = "olap")]
+                    if yields {
+                        // SAFETY: it touches no memory. On Linux it is about this thread alone, and when
+                        // the system refuses, all go on as equals.
+                        unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, LONG_NICE) };
+                    }
+                    #[cfg(not(feature = "olap"))]
+                    let _ = yields;
                     let _ = ready_tx.send(true);
                     while let Some(work) = runtime.block_on(async {
                         let mut receiver = receiver.lock().await;
@@ -413,6 +475,10 @@ impl WorkerPool {
                 short: None,
                 #[cfg(feature = "olap")]
                 long: Arc::default(),
+                #[cfg(feature = "olap")]
+                turns: Arc::new(tokio::sync::Semaphore::new(SHORT_TURNS)),
+                #[cfg(feature = "olap")]
+                kept: Arc::default(),
             },
             WorkerThreads {
                 shared,

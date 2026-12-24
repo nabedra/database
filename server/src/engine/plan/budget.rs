@@ -18,6 +18,8 @@ use std::{
 
 /// Memory is asked of the worker in pieces of this size, so that steps don't ask it for every batch.
 const PIECE: u64 = 8 << 20;
+/// Memory of the worker that long queries never take.
+const APART: u64 = 256 << 20;
 /// How long a query waits for memory that others hold, when it can't go on without it.
 const WAIT: Duration = Duration::from_secs(30);
 
@@ -29,11 +31,12 @@ pub(super) struct Budget {
     scheduler: ResourceScheduler,
     node: u64,
     limit: u64,
-    /// All that queries can have on this worker, and all that the process can.
-    working: u64,
+    /// All that the process can have.
     process: u64,
-    /// Left free on the worker, so that a query that is about to start can.
+    /// Left free on the worker by steps that can use the disk, so that others can start, and by those
+    /// that can't. The second is for short reads and for requests, which are over soon.
     headroom: u64,
+    apart: u64,
     state: Mutex<Granted>,
 }
 
@@ -76,14 +79,16 @@ impl Budget {
         let resources = pool.resources();
         let task = resources.task_memory_limit_bytes;
         let working = resources.working_bytes();
+        let apart = APART.min(working / 8);
+        let most = working.saturating_sub(pool.kept_bytes() + apart);
         // Each thread may hold what one task may, and one more task can always start beside them.
         Arc::new(Self {
             scheduler: pool.scheduler().clone(),
             node: 0,
-            limit: task.saturating_mul(threads).max(own),
-            working,
+            limit: task.saturating_mul(threads).min(most).max(own),
             process: resources.memory_limit_bytes,
-            headroom: task.min(working / 8),
+            headroom: apart + task.min(working / 16),
+            apart,
             state: Mutex::new(Granted {
                 own,
                 ..Granted::default()
@@ -96,7 +101,7 @@ impl Budget {
         let mut job = Self::of_job(pool, own, 1);
         let one = Arc::get_mut(&mut job).expect("nobody else has it yet");
         one.limit = one.limit.min(SHORT_LIMIT).max(own);
-        one.headroom = 0;
+        (one.headroom, one.apart) = (0, 0);
         job
     }
 
@@ -129,7 +134,7 @@ impl Budget {
         let mut state = self.state();
         let used = state.used.checked_add(bytes).ok_or(Refused::Limit)?;
         let (limit, headroom) = match needed {
-            true => (self.limit, 0),
+            true => (self.limit, self.apart),
             false => (self.limit - self.limit / 4, self.headroom),
         };
         if used > limit {
@@ -180,12 +185,11 @@ impl Memory for Budget {
                 return Ok(());
             };
             let needed = self.state().used.saturating_add(bytes);
-            let had = self.limit.min(self.working);
-            if matches!(refused, Refused::Limit) || needed > had {
+            if matches!(refused, Refused::Limit) {
                 return Err(Error::Resources {
                     what: Resource::Memory,
                     needed,
-                    had,
+                    had: self.limit,
                 });
             }
             if !waits() || nabedra_rt::time::elapsed(started) > WAIT {
@@ -325,7 +329,7 @@ const AT_ONCE: u64 = 256 << 20;
 impl Files {
     /// The most bytes of one file to have at once.
     pub fn at_once(&self) -> u64 {
-        (self.memory.limit.min(self.memory.working) / 8).min(AT_ONCE)
+        (self.memory.limit / 8).min(AT_ONCE)
     }
 
     pub fn new(memory: Arc<Budget>) -> Arc<Self> {

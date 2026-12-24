@@ -1511,7 +1511,10 @@ async fn api_process(
         };
         match listener {
             Ingress::Own(listener) => crate::runtime::serve_router(listener, app, tls, stop).await,
-            Ingress::Door(streams) => crate::network::serve_streams(streams, app, 64, stop).await,
+            Ingress::Door(streams) => {
+                crate::network::serve_streams(streams, app, crate::network::DATA_REQUESTS, stop)
+                    .await
+            }
         }
         .map_err(|_| unavailable())
     } else {

@@ -1,25 +1,26 @@
 //! Single-worker composition of the same replicated request state machine.
-use super::response::EncodedResponse;
+use super::{
+    pins::{Pins, SharedPins},
+    response::EncodedResponse,
+};
 use crate::{
     callers::Callers,
     config::{STANDALONE_EXECUTION_WORKING_BYTES, StandaloneQueueBudget},
     engine::Engine,
     executor::Executor,
     node::queue_runtime::{
-        QueueCapture, ReadCapture, capture_request, queue_capture, release_capture,
+        QueueCapture, ReadCapture, capture_request, queue_capture, reader_capture, reader_tables,
     },
     protocol::{ErrorCode, Operation, Outcome, ProtocolError},
     request_queue::{QueueError, QueueLimits, Receipt, RequestQueue, RequestRecord, RequestState},
-    storage::{CatalogFence, ObjectStore, StorageError},
+    storage::{CatalogFence, ObjectStore, ReaderPin, StorageError},
 };
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore};
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 use uuid::Uuid;
-
-const CAPTURES: usize = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -27,19 +28,6 @@ enum Kind {
     /// It reads as long as a large query, and writes files.
     Export,
     Mutation,
-}
-
-/// Pins that nobody took for a request yet.
-struct Pinned<B: ObjectStore + 'static>(Option<QueueCapture>, Engine<B>);
-impl<B: ObjectStore + 'static> Drop for Pinned<B> {
-    fn drop(&mut self) {
-        if let Some(capture) = self.0.take() {
-            let engine = self.1.clone();
-            nabedra_rt::task::spawn(async move {
-                release_capture(engine.storage(), Some(capture)).await;
-            });
-        }
-    }
 }
 
 pub(crate) struct LocalQueue {
@@ -54,8 +42,7 @@ pub(crate) struct LocalQueue {
     fence: Mutex<Option<CatalogFence>>,
     active: Mutex<std::collections::BTreeMap<Uuid, Arc<Callers>>>,
     tasks: Executor,
-    /// Reads that pin their tables at once.
-    captures: Semaphore,
+    pins: SharedPins,
     pub(super) streams: crate::node::stream::Local,
     config: crate::config::ExecutionConfig,
     cold_start: bool,
@@ -84,6 +71,7 @@ impl LocalQueue {
             .worker_pool()
             .scheduler()
             .charge_memory(0, budget.queue_bytes)?;
+        engine.worker_pool().keep(budget.queue_bytes);
         Ok(Arc::new(Self {
             state: Mutex::new(None),
             initialization: AsyncMutex::new(()),
@@ -99,7 +87,7 @@ impl LocalQueue {
             fence: Mutex::new(None),
             active: Mutex::default(),
             tasks: Executor::new(config.max_pending_requests as usize, 0)?,
-            captures: Semaphore::new(CAPTURES),
+            pins: SharedPins::default(),
             streams: crate::node::stream::Local::new(),
             config,
             cold_start,
@@ -197,21 +185,19 @@ impl LocalQueue {
             _ => Kind::Read,
         };
         drop(parsed);
-        // Reads pin their tables at the same time, so that none waits while the bucket answers another.
-        // Changes take their places one after the other.
+        // No read waits while the bucket answers another one. Changes take their places one by one.
         let pinned = match kind {
-            Kind::Read if self.is_new(id) => {
-                let _capturing = self.captures.acquire().await.map_err(|_| unavailable())?;
+            Kind::Mutation => None,
+            _ if !self.is_new(id) => None,
+            _ => {
                 self.check_namespace(&engine, fence).await?;
-                Some(capture_request(engine.storage(), fence, &body).await?)
+                Some(self.capture_read(&engine, fence, &body).await?)
             }
-            _ => None,
         };
         let _submission = self.submissions.lock().await;
         if pinned.is_none() {
             self.check_namespace(&engine, fence).await?;
         }
-        let mut pinned = Pinned(pinned, engine.clone());
         {
             let mut state = self.state.lock().unwrap();
             let q = state.as_mut().ok_or_else(unavailable)?;
@@ -236,12 +222,12 @@ impl LocalQueue {
         // releases its admission guard. Reject here, before installing or ACKing
         // a new identity, rather than accepting a request without an owner.
         let admitted = self.tasks.try_admit()?;
-        let capture = match pinned.0.take() {
-            Some(capture) if self.is_new(id) => Some(capture),
-            None if self.is_new(id) => Some(capture_request(engine.storage(), fence, &body).await?),
-            unused => {
-                pinned.0 = unused;
-                None
+        let (capture, pins) = match pinned {
+            _ if !self.is_new(id) => (None, None),
+            Some((capture, pins)) => (Some(capture), pins),
+            None => {
+                let capture = capture_request(engine.storage(), fence, &body).await?;
+                (Some(capture), None)
             }
         };
         let metadata = capture
@@ -259,13 +245,9 @@ impl LocalQueue {
         };
         let proposal = match proposal {
             Ok(proposal) => proposal,
-            Err(error) => {
-                release_capture(engine.storage(), capture).await;
-                return Err(error.protocol());
-            }
+            Err(error) => return Err(error.protocol()),
         };
         let capture = queue_capture(&proposal)?;
-        let cleanup_engine = engine.clone();
         let bytes = proposal.body.clone();
         let callers = Arc::new(Callers::default());
         self.active.lock().unwrap().insert(id, callers.clone());
@@ -281,7 +263,7 @@ impl LocalQueue {
             let _actor = actor;
             let bytes = start_rx.await.map_err(|_| unavailable())?;
             let done = owner
-                .execute_record(engine, bytes, fence, id, kind, capture, callers)
+                .execute_record(engine, bytes, fence, id, kind, capture, pins, callers)
                 .await;
             if kind == Kind::Mutation {
                 owner.clean_up.owe();
@@ -296,7 +278,6 @@ impl LocalQueue {
                 .as_mut()
                 .ok_or_else(unavailable)?
                 .discard_unaccepted(id, proposal.version);
-            release_capture(cleanup_engine.storage(), queue_capture(&proposal)?).await;
             return Err(error);
         }
         // The detached task and all its resource ownership exist before this ACK.
@@ -333,6 +314,36 @@ impl LocalQueue {
         }
         Ok(())
     }
+    /// What a read may read, and the pins that keep it. The identity of a change stays its own.
+    async fn capture_read<B: ObjectStore + 'static>(
+        &self,
+        engine: &Engine<B>,
+        fence: CatalogFence,
+        body: &[u8],
+    ) -> Result<(QueueCapture, Option<Arc<Pins<B>>>), ProtocolError> {
+        let request = crate::protocol::parse_request(body)?;
+        match engine
+            .storage()
+            .load_table_request(request.request_id)
+            .await
+        {
+            Ok(binding) if !binding.matches_body(body) => {
+                return Err(ProtocolError::new(
+                    ErrorCode::Conflict,
+                    "request identity has a different body",
+                    Outcome::NotApplied,
+                ));
+            }
+            Ok(_) | Err(StorageError::NotFound) => {}
+            Err(_) => return Err(unavailable()),
+        }
+        let tables = reader_tables(&request.operation);
+        if tables.is_empty() {
+            return Ok((QueueCapture::NoSnapshot, None));
+        }
+        let pins = self.pins.pin(engine, fence, tables).await?;
+        Ok((reader_capture(&pins.all)?, Some(pins)))
+    }
     fn is_new(&self, id: Uuid) -> bool {
         let state = self.state.lock().unwrap();
         state.as_ref().and_then(|q| q.record(id)).is_none()
@@ -352,6 +363,7 @@ impl LocalQueue {
         id: Uuid,
         kind: Kind,
         capture: Option<QueueCapture>,
+        pins: Option<Arc<Pins<B>>>,
         callers: Arc<Callers>,
     ) -> Result<(), ProtocolError> {
         let held: Vec<_> = match &capture {
@@ -380,8 +392,9 @@ impl LocalQueue {
                 ),
             };
             let mutation = kind == Kind::Mutation;
+            let held = pins.as_ref().map_or(&[][..], |pins| &pins.all);
             Ok::<_, ProtocolError>(
-                self.run_record(&engine, bytes, fence, id, mutation, &capture)
+                self.run_record(&engine, bytes, fence, id, mutation, &capture, held)
                     .await,
             )
         };
@@ -404,7 +417,9 @@ impl LocalQueue {
             Some(Err(_)) => Err(crate::storage::pin_ended()),
             None => {
                 // The record goes with its actor, so the same request can be sent again.
-                release_capture(engine.storage(), capture).await;
+                if let Some(pins) = pins {
+                    pins.release().await;
+                }
                 return Err(ProtocolError::new(
                     ErrorCode::Overloaded,
                     "the client closed its connection, so this read stopped",
@@ -431,9 +446,12 @@ impl LocalQueue {
             q.acknowledge_version(id, record.version, self.member)
                 .map_err(|error| error.protocol())?;
         }
-        release_capture(engine.storage(), capture).await;
+        if let Some(pins) = pins {
+            pins.release().await;
+        }
         Ok(())
     }
+    #[allow(clippy::too_many_arguments)]
     async fn run_record<B: ObjectStore + 'static>(
         self: &Arc<Self>,
         engine: &Engine<B>,
@@ -442,14 +460,8 @@ impl LocalQueue {
         id: Uuid,
         mutation: bool,
         capture: &Option<QueueCapture>,
+        pins: &[ReaderPin],
     ) -> Result<EncodedResponse, ProtocolError> {
-        let mut pins = Vec::new();
-        if let Some(QueueCapture::Reader { tables }) = capture {
-            for one in tables {
-                let pin = engine.storage().load_reader_pin(one.table, one.pin).await;
-                pins.push(pin.map_err(|_| unavailable())?);
-            }
-        }
         {
             let mut state = self.state.lock().unwrap();
             let q = state.as_mut().ok_or_else(unavailable)?;
@@ -469,7 +481,7 @@ impl LocalQueue {
                 let answer = || {
                     let operation = operation.clone();
                     self.streams
-                        .answer(engine, fence.run_id, id, operation, &pins)
+                        .answer(engine, fence.run_id, id, operation, pins)
                 };
                 retry_read(answer).await?
             }
