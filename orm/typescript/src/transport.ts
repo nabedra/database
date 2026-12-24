@@ -90,6 +90,8 @@ const reads = new Set([
 const longChanges = new Set(["table.load", "query.save"])
 // How long another machine needs at most to go on with the work of one that stopped.
 const takeoverSeconds = 60
+// How often work may stop after it began. Work that stops its machine each time isn't sent for ever.
+const mostStops = 10
 const strictIntegers = new Set([
   "table.create", "table.describe", "table.describe_id", "table.list", "table.add_column", "table.drop_column",
   "table.get", "query.collect", "query.count", "table.insert_many", "table.load", "query.save", "table.export",
@@ -719,7 +721,7 @@ export class Transport {
   }
 
   async #change<T>(operation: string, payload: JsonObject, decode?: (data: unknown) => T): Promise<T> {
-    let requestId = randomUUID(), end: number | undefined
+    let requestId = randomUUID(), stops = 0, end: number | undefined
     for (let attempt = 0; ; ++attempt) {
       try {
         return await this.#requestOnce(operation, payload, decode, undefined, requestId)
@@ -727,12 +729,14 @@ export class Transport {
         if (error instanceof NabedraError && error.code === "interrupted") requestId = randomUUID()
         else if (!longChanges.has(operation) || !(error instanceof UnknownOutcomeError)) throw error
         // The beginning of an answer says that somebody did the work until then.
-        if (end === undefined || (error as NabedraError).statusCode === 200) {
+        const began = (error as NabedraError).statusCode === 200
+        if (began) stops++
+        if (end === undefined || began) {
           end = performance.now() / 1000 + Math.max(this.timeout, takeoverSeconds)
           attempt = 0
         }
         const delay = Math.random() * Math.min(retryCapSeconds, retryBaseSeconds * 2 ** attempt)
-        if (performance.now() / 1000 + delay >= end) throw error
+        if (stops > mostStops || performance.now() / 1000 + delay >= end) throw error
         await new Promise(resolve => setTimeout(resolve, delay * 1000))
       }
     }

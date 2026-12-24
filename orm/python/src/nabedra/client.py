@@ -47,6 +47,8 @@ _READS = frozenset({
 _LONG_CHANGES = frozenset({'table.load', 'query.save'})
 # How long another machine needs at most to go on with the work of one that stopped.
 _TAKEOVER = 60.0
+# How often work may stop after it began. Work that stops its machine each time isn't sent for ever.
+_MOST_STOPS = 10
 _TABLE_PAGE_SIZE = 100
 _MAX_TABLE_PAGE_SIZE = 1000
 _ERROR_STATUS = {
@@ -218,7 +220,7 @@ class _Transport:
         raise AssertionError('A read makes at least one attempt')
 
     def _change(self, operation: str, payload: dict, decode: Callable[[object], _T] | None) -> _T | object:
-        request_id, attempt, end = str(uuid.uuid4()), 0, None
+        request_id, attempt, stops, end = str(uuid.uuid4()), 0, 0, None
         while True:
             try:
                 return self._request_once(operation, payload, decode=decode, request_id=request_id)
@@ -228,10 +230,12 @@ class _Transport:
                 elif operation not in _LONG_CHANGES or not isinstance(error, UnknownOutcomeError):
                     raise
                 # The beginning of an answer says that somebody did the work until then.
-                if end is None or error.status_code == 200:
+                began = error.status_code == 200
+                stops += began
+                if end is None or began:
                     end, attempt = time.monotonic() + max(self._timeout, _TAKEOVER), 0
                 delay = random.uniform(0, min(_RETRY_CAP, _RETRY_BASE * 2 ** attempt))
-                if time.monotonic() + delay >= end:
+                if stops > _MOST_STOPS or time.monotonic() + delay >= end:
                     raise
             attempt += 1
             time.sleep(delay)
