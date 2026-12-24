@@ -960,17 +960,25 @@ def again(world, cluster, state):
             continue
         size = good[0]
         table, job, job_id, lang = state['done'][mode, size]
-        second = dict(kind='other', size=cluster.rows)
         before = checksum(cluster.db(), table)
-        other = Job(cluster, 'python', cluster.machines[0], second, table, 'replace', f'other-{table}')
-        other.go()
-        changed = told(cluster, rng, 'python', second, table, 'replace', f'other-{table}', other.result())[-1]
+        if mode == 'replace':
+            # The table has a key. The other program deletes one row of it.
+            keyed = type('Old', (Model,), dict(__annotations__=dict(
+                k=Column[int], n=Column[int], total=Column[Decimal], label=Column[str], day=Column[date]),
+                total=column(digits=38, scale=2)), table=table, key='k')
+            deleted = patiently(cluster, lambda: cluster.db().table(keyed).delete(0))
+            changed = dict(ok=bool(deleted), how='one row deleted')
+        else:
+            second = dict(kind='other', size=cluster.rows)
+            other = Job(cluster, 'python', cluster.machines[0], second, table, 'replace', f'other-{table}')
+            other.go()
+            changed = told(cluster, rng, 'python', second, table, 'replace', f'other-{table}', other.result())[-1]
         now = checksum(cluster.db(), table)
         said = Job(cluster, lang, rng.choice(cluster.machines), job, table, mode, job_id)
         said.go()
         answer = told(cluster, rng, lang, job, table, mode, job_id, said.result())[-1]
         same = checksum(cluster.db(), table) == now
-        r.see('3', f'{mode}: a job repeated after another job replaced the table changes nothing',
+        r.see('3', f'{mode}: a job repeated after somebody else changed the table changes nothing',
               changed['ok'] and now != before and answer['ok'] and same,
               dict(other=changed, answer=answer, table_unchanged=same))
         held.append((mode, table, job, job_id, lang, now))
