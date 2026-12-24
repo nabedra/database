@@ -47,6 +47,7 @@ pub(super) struct Whereabouts {
     pub accepted: bool,
     pub ended: bool,
     pace: Duration,
+    pub story: Vec<String>,
 }
 
 impl Machine {
@@ -239,6 +240,15 @@ impl Machine {
         }))
     }
 
+    fn tell(&self, key: &RequestKey, what: String) {
+        let mut truth = self.cluster.truth.lock().unwrap();
+        let at = truth.work.entry(key.request_id).or_default();
+        at.story.push(format!(
+            "{:.1} n{} {what}",
+            time::elapsed(self.cluster.began).as_secs_f64(),
+            self.n
+        ));
+    }
     fn put_down(&self, fence: CatalogFence, work: &Arc<Work>) -> bool {
         let mut desk = self.desk.lock().unwrap();
         if desk.fence != Some(fence) {
@@ -251,7 +261,24 @@ impl Machine {
     async fn revive(self: &Arc<Self>, reach: &Arc<Wire>, seats: &Seats, work: Arc<Work>) -> Found {
         match still_wanted(&self.storage, &work, seats.fence).await {
             Ok(true) => {}
-            Ok(false) => return Found::Over,
+            Ok(false) => {
+                // Over also covers work without a matching binding or from an earlier run.
+                // Only a durable decision for these exact bytes counts as completion.
+                let request = work.key.request_id;
+                if let Ok(Some(ended)) =
+                    super::super::olap::decision(&self.storage, request, Some(&work.body)).await
+                    && ended.request_id == request
+                    && ended.request_sha256 == work.digest
+                {
+                    let mut truth = self.cluster.truth.lock().unwrap();
+                    truth.work.entry(request).or_default().ended = true;
+                }
+                self.tell(
+                    &work.key,
+                    format!("over at term {}", seats.fence.scheduler_term),
+                );
+                return Found::Over;
+            }
             Err(_) => return Found::Later,
         }
         if capture_request(&self.storage, seats.fence, &work.body)
@@ -262,6 +289,10 @@ impl Machine {
             return Found::Later;
         }
         self.cluster.truth.lock().unwrap().revived += 1;
+        self.tell(
+            &work.key,
+            format!("revived at term {}", seats.fence.scheduler_term),
+        );
         // From here on it is looked after like any other work, also when a copy is missing.
         let _ = self.place(reach, seats, work).await;
         Found::Taken
@@ -289,6 +320,12 @@ impl Machine {
         let pace = truth.pace;
         if let Some((_, step @ Step::Waits)) = desk.work.get_mut(&work.key) {
             *step = Step::Runs;
+            truth.story.push(format!(
+                "{:.1} n{} runs at term {}",
+                time::elapsed(self.cluster.began).as_secs_f64(),
+                self.n,
+                seats.fence.scheduler_term
+            ));
             let machine = self.clone();
             let world = &self.cluster.world;
             world.spawn_node(node(self.n), machine.perform(seats.fence, work, pace));
@@ -324,6 +361,8 @@ impl Machine {
         {
             let mut truth = self.cluster.truth.lock().unwrap();
             truth.work.entry(request).or_default().ended = true;
+            drop(truth);
+            self.tell(&work.key, format!("ended {answer:?}"));
         }
         let mut desk = self.desk.lock().unwrap();
         if desk.fence == Some(fence) {
@@ -410,6 +449,15 @@ impl Cluster {
             .collect()
     }
 
+    fn stories(&self) -> Vec<(Uuid, BTreeSet<usize>, Vec<String>)> {
+        let truth = self.truth.lock().unwrap();
+        (truth
+            .work
+            .iter()
+            .filter(|(_, at)| at.accepted && !at.ended && at.on.len() < 3))
+        .map(|(id, at)| (*id, at.on.clone(), at.story.clone()))
+        .collect()
+    }
     /// Two machines that keep the same work lose their disks, one shortly after the other, and
     /// sometimes the third one stops for a while. No other disk is lost before everything has all its
     /// copies again.
@@ -457,7 +505,10 @@ impl Cluster {
         }
         while (self.unfinished().iter()).any(|(_, on)| on.len() < 3.min(self.count - lost.len())) {
             if time::elapsed(began) > secs(120) {
-                self.problem("accepted work had fewer copies than it should for 120 s".into());
+                self.problem(format!(
+                    "accepted work fewer copies than it should for 120 s {:?}",
+                    self.stories()
+                ));
                 break;
             }
             time::sleep(ms(50)).await;
@@ -481,7 +532,10 @@ impl Cluster {
         let began = time::now();
         while (self.unfinished().iter()).any(|(_, on)| on.len() < 3) {
             if time::elapsed(began) > secs(120) {
-                return self.problem("accepted work never got its third copy again".into());
+                return self.problem(format!(
+                    "accepted work never got its third copy again {:?}",
+                    self.stories()
+                ));
             }
             time::sleep(ms(50)).await;
         }
