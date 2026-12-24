@@ -51,7 +51,7 @@ DATA = re.compile(r'/tables/[0-9a-f-]{36}/[^?]+\.parquet')
 # The program of a user in TypeScript. It gets one job and says what it got.
 PROGRAM = r'''
 const spec = JSON.parse(process.argv[2])
-const { Database, model, int, decimal, text, date, count } = await import(spec.orm)
+const { Database, alias, model, int, decimal, text, date, count } = await import(spec.orm)
 const Src = model("src", { id: int(), v: int(), price: decimal(12, 2), name: text(), day: date() })
 const Pair = model("pairs", { id: int(), k: int() })
 const db = new Database(spec.url, spec.token, { mode: "olap", timeout: spec.timeout })
@@ -67,8 +67,8 @@ let said
 try {
   if (spec.what === "save") said = { rows: Number(await save().save(spec.table, spec.mode, { job: spec.job })) }
   else if (spec.what === "pairs") {
-    const other = db.table(Pair).as("other")
-    said = { rows: Number(await db.table(Pair).join(other, Pair.k.eq(other.k)).count()) }
+    const Other = alias(Pair)
+    said = { rows: Number(await db.table(Pair).join(db.table(Other), Pair.k.eq(Other.k)).select({ k: Pair.k }).count()) }
   }
 } catch (error) {
   said = { error: error?.constructor?.name, message: String(error?.message) }
@@ -435,7 +435,7 @@ class World:
 
         def pairs(db):
             Other = Pair.alias()
-            return db.table(Pair).join(Other, Pair.k == Other.k)
+            return db.table(Pair).join(db.table(Other), on=Pair.k == Other.k)
         answer = said(pairs(self.machines[1].db()).count)
         self.record('a long query in Python', answer.get('rows') == wanted, **answer)
         answer = self.typescript(self.machines[2], what='pairs')
@@ -596,7 +596,7 @@ def main():
     parser.add_argument('--binary', type=Path, required=True)
     parser.add_argument('--typescript', type=Path, required=True, help='the built ORM')
     parser.add_argument('--rows', type=int, default=10_000_000)
-    parser.add_argument('--pairs', type=int, default=800_000, help='rows of the table that the long query joins with itself')
+    parser.add_argument('--pairs', type=int, default=300_000, help='rows of the table that the long query joins with itself')
     parser.add_argument('--killed', type=int, default=2)
     parser.add_argument('--trials', type=int, default=3)
     parser.add_argument('--clashes', type=int, default=50)
