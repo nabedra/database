@@ -317,7 +317,7 @@ impl Copies {
         if stale {
             return Err(TooFew::Stale);
         }
-        if unknown || !self.forget(reach, view, work).await {
+        if unknown || !self.forget_empty(view, work) {
             return Err(TooFew::Unknown);
         }
         Err(TooFew::Full)
@@ -378,33 +378,27 @@ impl Copies {
         }
     }
 
-    /// Takes work back that no caller was told about. Whether no copy is left.
-    async fn forget<R: Reach>(&self, reach: &Arc<R>, view: &View, work: &Work) -> bool {
-        let has = {
-            let state = self.state();
-            let Some(held) = state.held.get(&work.key) else {
-                return false;
-            };
-            if !held.perhaps.is_empty() {
-                return false;
-            }
-            held.on.clone()
-        };
-        let gone = has.iter().map(|process| async move {
-            let Some(from) = view.machines.iter().find(|one| one.process() == *process) else {
-                return false;
-            };
-            if from.node == view.own {
-                self.shelf.let_go(&[work.named()]).await.is_ok()
-            } else {
-                reach.let_go(from, vec![work.named()]).await
-            }
-        });
-        let gone = futures_util::future::join_all(gone).await;
-        if gone.contains(&false) {
+    /// Only a proposal with no copies can be refused for lack of space. A placement may
+    /// be repairing an accepted request, even before this leader has finished its inventory.
+    /// Keep a partial placement for the next repair pass. Only a terminal decision releases it.
+    fn forget_empty(&self, view: &View, work: &Work) -> bool {
+        let mut state = self.state();
+        if state.fence != Some(view.fence)
+            || state.found.contains_key(&work.named())
+            || !view
+                .machines
+                .iter()
+                .all(|one| state.asked.contains(&one.process()))
+        {
             return false;
         }
-        self.state().held.remove(&work.key);
+        let Some(held) = state.held.get(&work.key) else {
+            return false;
+        };
+        if held.digest != work.digest || !held.on.is_empty() || !held.perhaps.is_empty() {
+            return false;
+        }
+        state.held.remove(&work.key);
         true
     }
 
