@@ -28,6 +28,7 @@ from olap_machines import IMAGE, KEPT, PREFIX, QUERIES, ROOT, SAVE, Journey, cle
 WRITES = r'''
 import json, os, sys, threading, time
 from nabedra import Column, Database, Model
+from nabedra.errors import OverloadedError
 token = json.load(open('nabedra-database.auth.json'))['data_token']
 db = Database(url='http://127.0.0.1:8000', token=token, mode='olap')
 class Note(Model, table='notes', key='id'):
@@ -38,12 +39,18 @@ if sys.argv[1] == 'make':
     sys.exit()
 first, count, writers = map(int, sys.argv[2:])
 table = db.table(Note).describe().id
-said, times = threading.Lock(), []
+said, times, refused = threading.Lock(), [], []
 def write(number):
     # Ten rows of a kilobyte that can't be made smaller.
-    values = [[number * 10 + n, os.urandom(512).hex()] for n in range(10)]
+    values = [[number * 10 + n for n in range(10)], [os.urandom(512).hex() for _ in range(10)]]
     began = time.perf_counter()
-    receipt = db.submit('table.insert_many', {'table_id': table, 'columns': ['id', 'text'], 'values': values})
+    while True:
+        try:
+            receipt = db.submit('table.insert_many', {'table_id': table, 'columns': ['id', 'text'], 'values': values})
+            break
+        except OverloadedError:
+            refused.append(number)
+            time.sleep(0.05)
     accepted = time.perf_counter() - began
     receipt = receipt.wait(timeout=60, poll_interval=0.005)
     assert receipt.state == 'succeeded', receipt
@@ -61,7 +68,7 @@ assert len(times) == count, f'{len(times)} of {count} writes'
 def at(which, share):
     row = sorted(time[which] for time in times)
     return round(row[min(int(len(row) * share), len(row) - 1)], 1)
-print(json.dumps(dict(writes=count, seconds=round(took, 1), a_second=round(count / took, 1), accept_p50_ms=at(0, .5),
+print(json.dumps(dict(writes=count, told_to_wait=len(refused), seconds=round(took, 1), a_second=round(count / took, 1), accept_p50_ms=at(0, .5),
                       accept_p99_ms=at(0, .99), done_p50_ms=at(1, .5), done_p99_ms=at(1, .99))))
 '''
 

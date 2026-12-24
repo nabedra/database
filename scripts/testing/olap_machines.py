@@ -926,6 +926,7 @@ class Journey:
         left = machine.shell('nabedra database leave', check=False, timeout=200)
         self.record('a machine leaves', left.returncode == 0 and machine.address not in self.members(),
                     seconds=round(time.time() - began, 1), said=(left.stdout + left.stderr).strip()[:400])
+        self.record('it leaves no data on its disk', machine.shell('ls -d *.data', check=False).returncode != 0)
         self.record('its server has ended', machine.log().rstrip().endswith('exit 0'), log=machine.log()[-300:])
         machine.shell('cp /tmp/key nabedra-database.key')
         back = machine.shell('timeout 10 nabedra database serve', check=False)
