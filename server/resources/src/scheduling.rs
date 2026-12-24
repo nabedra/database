@@ -627,6 +627,24 @@ impl ResourceScheduler {
             .map(|(&id, n)| (id, n.threads, n.bytes + n.retained))
             .collect()
     }
+    /// Whether a remote child of this size could start on the node at once.
+    pub fn has_room_for(&self, node: u64, bytes: u64) -> bool {
+        let state = self.shared.state.lock().unwrap();
+        let free = state.has_available_memory(node, bytes, 0);
+        let slot = state.nodes.get(&node);
+        free && slot.is_some_and(|node| node.enabled && node.io_allocations < node.io_limit)
+    }
+    /// The same as `reserve_remote_memory`, on this node.
+    pub async fn reserve_remote_memory_on(
+        &self,
+        request: u64,
+        cap: usize,
+        node: u64,
+        bytes: u64,
+    ) -> Result<Reservation, ProtocolError> {
+        self.reserve_kind(request, cap, bytes, false, Some(node), false, true, 0)
+            .await
+    }
     /// Whether a task of the largest size can start once the ones that run now have ended. Who holds
     /// memory and then waits for a task has to leave this much, or both wait for ever.
     pub fn has_room_for_task(&self, node: u64) -> bool {

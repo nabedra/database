@@ -1,4 +1,4 @@
-# Evidence: specs/scheduler/QueueReady.tla (design review, rv-olap, a small model of the shipped probe) and code
+# Evidence: specs/scheduler/QueueReady.tla, which QueueHolders.tla replaced when copies went to three machines (design review, rv-olap, a small model of the shipped probe) and code
 # reading of server/src/cluster/runtime.rs (probe 425-485, observe_losses 489-561, ensure_catalog_fence 196-260) and
 # server/src/node/queue_runtime.rs (scheduler 480-490, refresh_queue 917-941). The window needs the controller's
 # reassignment step to fail or stop after it published the owner's loss. No test or simulator seed reproduces it yet.

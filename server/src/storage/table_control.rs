@@ -37,7 +37,9 @@ const TABLE_HEAD_FORMAT: u32 = 2;
 const SMALL_CONTROL_BYTES: usize = 4096;
 /// How long a head is written again while readers come and go.
 const HEAD_WRITE: std::time::Duration = std::time::Duration::from_secs(30);
-const MAX_REQUEST_BINDING_BYTES: usize = 32 * 1024;
+const MAX_REQUEST_BINDING_BYTES: usize = 64 * 1024;
+/// The largest answer that a binding keeps for a change that was refused.
+const MAX_REFUSAL_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -247,6 +249,17 @@ pub struct TableRequestBinding {
     body_sha256: String,
     // Older bindings can resolve committed results but cannot authorize new work.
     admission: Option<RequestAdmission>,
+    /// The answer to a change that was refused and that no table can remember. Without it a copy of
+    /// the request that turns up later could still make the change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refusal: Option<Refusal>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Refusal {
+    pub status: u16,
+    pub body: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -276,6 +289,21 @@ impl TableRequestBinding {
 
     pub fn admitted_fence(&self) -> Option<CatalogFence> {
         self.admission.as_ref().map(|admission| admission.fence)
+    }
+
+    fn is_same_request(&self, other: &Self) -> bool {
+        self.request_id == other.request_id
+            && self.table_id == other.table_id
+            && self.body_sha256 == other.body_sha256
+    }
+
+    pub fn refusal(&self) -> Option<&Refusal> {
+        self.refusal.as_ref()
+    }
+
+    /// The digest of the request, in hexadecimal.
+    pub fn body_digest(&self) -> &str {
+        &self.body_sha256
     }
 
     pub fn admitted_schema(&self) -> Option<&TableDescriptor> {
@@ -343,6 +371,7 @@ impl TableRequestBinding {
             || self.request_id.is_nil()
             || self.table_id.is_nil()
             || parse_hex(&self.body_sha256).is_none()
+            || (self.refusal.as_ref()).is_some_and(|refusal| !(400..500).contains(&refusal.status))
         {
             return Err(StorageError::InvalidCatalog);
         }
@@ -455,6 +484,13 @@ impl<B: ObjectStore> Storage<B> {
         &self,
         request_id: Uuid,
     ) -> Result<TableRequestBinding, StorageError> {
+        Ok(self.load_table_request_version(request_id).await?.0)
+    }
+
+    async fn load_table_request_version(
+        &self,
+        request_id: Uuid,
+    ) -> Result<(TableRequestBinding, String), StorageError> {
         let stored = self
             .read(
                 &ObjectKey::table_request(request_id),
@@ -463,7 +499,89 @@ impl<B: ObjectStore> Storage<B> {
             .await?;
         let binding: TableRequestBinding = object(&stored.bytes, MAX_REQUEST_BINDING_BYTES)?;
         binding.validate(request_id)?;
-        Ok(binding)
+        Ok((binding, nonempty(stored.etag, StorageError::Unavailable)?))
+    }
+
+    /// Lets a change that was accepted under an earlier leader go on under this one. The caller has
+    /// seen that the namespace is thawed under `fence` and, after that, that the change was not made.
+    /// From there on the earlier leader can't make it: every head it could write has moved on.
+    pub(crate) async fn readmit_table_request(
+        &self,
+        request_id: Uuid,
+        fence: CatalogFence,
+    ) -> Result<TableRequestBinding, StorageError> {
+        self.change_table_request(request_id, |binding| {
+            let admission = binding.admission.as_mut().ok_or(StorageError::Conflict)?;
+            let later = admission.fence.run_id == fence.run_id
+                && admission.fence.scheduler_term > fence.scheduler_term;
+            if later || binding.refusal.is_some() {
+                return Err(StorageError::Conflict);
+            }
+            admission.fence = fence;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Remembers that a change was refused, before anybody is told.
+    pub(crate) async fn refuse_table_request(
+        &self,
+        request_id: Uuid,
+        fence: CatalogFence,
+        status: u16,
+        body: &str,
+    ) -> Result<Refusal, StorageError> {
+        if body.len() > MAX_REFUSAL_BYTES {
+            return Err(StorageError::LimitExceeded);
+        }
+        let binding = self
+            .change_table_request(request_id, |binding| {
+                if binding.refusal.is_some() {
+                    return Ok(());
+                }
+                // Another leader may be making the change now.
+                if binding.admitted_fence() != Some(fence) {
+                    return Err(StorageError::Conflict);
+                }
+                binding.refusal = Some(Refusal {
+                    status,
+                    body: body.into(),
+                });
+                Ok(())
+            })
+            .await?;
+        binding.refusal.ok_or(StorageError::Conflict)
+    }
+
+    async fn change_table_request(
+        &self,
+        request_id: Uuid,
+        change: impl Fn(&mut TableRequestBinding) -> Result<(), StorageError>,
+    ) -> Result<TableRequestBinding, StorageError> {
+        let mut outcome = Err(StorageError::Conflict);
+        for _ in 0..4 {
+            let (binding, etag) = self.load_table_request_version(request_id).await?;
+            let mut next = binding.clone();
+            change(&mut next)?;
+            if next == binding {
+                return Ok(binding);
+            }
+            next.validate(request_id)?;
+            outcome = self
+                .put(
+                    &ObjectKey::table_request(request_id),
+                    bounded(&next, MAX_REQUEST_BINDING_BYTES)?,
+                    WriteCondition::Match(&etag),
+                )
+                .await;
+            match outcome {
+                Ok(_) => return Ok(next),
+                // Somebody else changed it, or this change arrived and its answer did not.
+                Err(StorageError::Conflict | StorageError::Ambiguous) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(outcome.err().unwrap_or(StorageError::Conflict))
     }
 
     /// Bind one exact validated mutation body before admitting durable work.
@@ -513,6 +631,7 @@ impl<B: ObjectStore> Storage<B> {
                 fence,
                 target: target_proof,
             }),
+            refusal: None,
         };
         binding.validate(request_id)?;
         match self
@@ -888,7 +1007,12 @@ impl PreparedTablePublication {
         )
         .await?;
         if binding != self.binding {
-            return Ok(PublicationOutcome::IdentityConflict);
+            // Another leader has the request now, or refused it. It says how it ended.
+            return Ok(if binding.is_same_request(&self.binding) {
+                PublicationOutcome::Unknown
+            } else {
+                PublicationOutcome::IdentityConflict
+            });
         }
         let table = binding.table_id;
         match storage

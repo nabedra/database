@@ -58,13 +58,18 @@ impl Temp {
 
     /// The bytes one query can have on the disk now.
     pub(super) fn limit(&self) -> u64 {
-        // A little stays free, for whatever else writes to that disk.
-        let free = free_bytes(&self.dir).map_or(u64::MAX, |free| free / 10 * 9);
+        // A little stays free, for whatever else writes to that disk. Copies of files make room.
+        let copies = crate::storage::disk_cache::gives_back(&self.dir);
+        let free = free_bytes(&self.dir).map_or(u64::MAX, |free| (free + copies) / 10 * 9);
         self.limit.unwrap_or(u64::MAX).min(free)
     }
 
     pub(super) fn disk(&self) -> Result<Arc<Disk>, ProtocolError> {
-        Ok(Arc::new(Disk::new(&self.dir, self.limit())))
+        let dir = self.dir.clone();
+        let room = move |bytes| crate::storage::disk_cache::make_free(&dir, bytes);
+        Ok(Arc::new(
+            Disk::new(&self.dir, self.limit()).with_room(Box::new(room)),
+        ))
     }
 }
 

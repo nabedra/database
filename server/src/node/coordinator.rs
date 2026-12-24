@@ -57,6 +57,7 @@ struct Peers<'a> {
     opened: tokio::sync::Mutex<BTreeMap<Uuid, crate::cluster::member::Node>>,
     fence: crate::storage::CatalogFence,
     queue_binding: Option<job::QueueBinding>,
+    context: Option<crate::storage::context::RequestContext>,
     sequence: u64,
     cap: usize,
     mutation: bool,
@@ -441,6 +442,7 @@ impl Peers<'_> {
     async fn dispatch_job(
         &self,
         job: JobEnvelope,
+        homes: &[Uuid],
         source: &super::payload_owner::ForkSource,
     ) -> Result<(job::ResultEnvelope, PayloadLease)> {
         let deadline = nabedra_rt::time::now() + LONGEST_WORK;
@@ -472,9 +474,13 @@ impl Peers<'_> {
         } else {
             estimate
         };
+        let of_file = match job.file_name() {
+            Some(name) if homes.is_empty() => view.homes(name),
+            _ => Vec::new(),
+        };
+        let homes = if homes.is_empty() { &of_file } else { homes };
         let grant = view
-            .scheduler
-            .reserve_remote_memory(self.sequence, self.cap, memory)
+            .reserve(self.sequence, self.cap, memory, homes)
             .await
             .inspect_err(|error| job.count_failure("coordinator_placement_reserve", error.code))?;
         let member = view
@@ -574,7 +580,7 @@ fn identity_conflict() -> ProtocolError {
 
 /// The answer of a change whose machine stopped before anything of it was there. Doing it again can't do it
 /// twice, so the ORMs do that by themselves.
-pub(super) fn interrupted() -> ProtocolError {
+pub(crate) fn interrupted() -> ProtocolError {
     http::operation_error(
         ErrorCode::Interrupted,
         "the machine that did this stopped before it was done. Nothing was changed, so do it again",
@@ -668,6 +674,7 @@ pub(super) async fn execute(
             scheduler_term: record.scheduler_term,
         },
         queue_binding,
+        context: record.context.clone(),
         sequence,
         cap: worker
             .ready
@@ -940,36 +947,30 @@ async fn mutate(
     let deadline = nabedra_rt::time::now() + Duration::from_secs(60);
     let budget = HistoryBudget::new(4096, 64 * 1024 * 1024, deadline).map_err(storage_error)?;
     let binding = request_binding(storage, &request, bytes).await?;
+    if let Some(refusal) = binding.refusal() {
+        return Ok(EncodedResponse {
+            status: refusal.status,
+            body: refusal.body.clone().into_bytes(),
+        });
+    }
     if let Some(found) = replay(storage, &binding, budget).await? {
         return Ok(terminal(found));
     }
     peers.namespace(storage).await?;
-    let admitted = binding.admitted_fence().ok_or_else(unknown)?;
-    if admitted != peers.fence {
-        if admitted.run_id == peers.fence.run_id
-            && admitted.scheduler_term > peers.fence.scheduler_term
-        {
-            return Err(unknown());
+    let binding = match crate::cluster::olap::readmit(storage, binding, peers.fence)
+        .await
+        .map_err(|error| match error.code {
+            ErrorCode::StorageUnavailable => unknown(),
+            _ => error,
+        })? {
+        Ok(binding) => binding,
+        Err(ended) => {
+            return Ok(EncodedResponse {
+                status: ended.response_status,
+                body: ended.response_body.into_bytes(),
+            });
         }
-        if !matches!(request.operation, Operation::Create(_)) {
-            let head = storage
-                .load_table_head(binding.table_id())
-                .await
-                .map_err(|_| unknown())?;
-            if head.state() != TableHeadState::Retired && head.fence() != peers.fence {
-                return Err(unknown());
-            }
-        }
-        // Replay again after observing the completed barrier. A last PUT from
-        // the original term can commit between the first read and recovery.
-        if let Some(found) = replay(storage, &binding, budget).await? {
-            return Ok(terminal(found));
-        }
-        return Ok(response::encode_error(
-            Some(request.request_id),
-            interrupted(),
-        ));
-    }
+    };
     if bound.is_some_and(|schema| binding.admitted_schema() != Some(schema)) {
         return Err(unknown());
     }
@@ -1210,6 +1211,7 @@ fn envelope(
     };
     JobEnvelope {
         queue_binding: peers.queue_binding,
+        context: peers.context.clone(),
         version: job::CAPTURED_JOB_VERSION,
         cluster_id: peers.worker.ready.prepared.input.value.cluster_id,
         operation_id: peers.binding.operation_id(),
@@ -1299,7 +1301,7 @@ async fn get(
         .owners
         .fork_source(lease)
         .map_err(owner_error)?;
-    let (_, mut child) = peers.dispatch_job(job, &source).await?;
+    let (_, mut child) = peers.dispatch_job(job, &[], &source).await?;
     let taken = child.command(Command::TakeChargedRows).await;
     child.dispose().await.map_err(owner_error)?;
     let Reply::ChargedRows(mut rows, charge) = taken.map_err(owner_error)? else {
@@ -1337,6 +1339,7 @@ impl Scans<'_> {
             return Ok(away);
         }
         let window = nodes.len().min(peers.cap);
+        let workers: Vec<_> = nodes.values().map(|node| node.node_id).collect();
         // What is left goes on here with the rest of the memory.
         let most = peers.worker.cpu.resources().working_bytes() / 4;
         let has_room = || peers.worker.cpu.scheduler().has_room_for_task(0);
@@ -1347,7 +1350,7 @@ impl Scans<'_> {
                 .iter()
                 .find(|pin| pin.snapshot().descriptor.id == leaf.table)
                 .ok_or_else(unavailable)?;
-            let mut pieces = leaf.pieces(window, job::MAX_SCAN_FILES).into_iter();
+            let mut pieces = leaf.pieces(&workers, job::MAX_SCAN_FILES).into_iter();
             let mut running = FuturesUnordered::new();
             let mut full = false;
             let mut failure = None;
@@ -1357,7 +1360,7 @@ impl Scans<'_> {
                     let Some(piece) = pieces.next() else {
                         break;
                     };
-                    let files = piece.iter().map(|(_, shard)| job::ScanFile {
+                    let files = piece.files.iter().map(|(_, shard)| job::ScanFile {
                         file: shard.file.clone().into(),
                         sha256: shard.object_sha256,
                     });
@@ -1365,10 +1368,11 @@ impl Scans<'_> {
                         files: files.collect(),
                         work: leaf.work.to_string(),
                     };
-                    let hash = Some(piece[0].1.object_sha256);
+                    let hash = Some(piece.files[0].1.object_sha256);
                     let job = envelope(peers, pin.snapshot(), Some(pin.pin_id()), task, hash);
-                    let numbers: Vec<_> = piece.iter().map(|(number, _)| *number).collect();
-                    running.push(async move { (numbers, self.scan(job).await) });
+                    let numbers: Vec<_> = piece.files.iter().map(|(number, _)| *number).collect();
+                    let homes = piece.homes;
+                    running.push(async move { (numbers, self.scan(job, homes).await) });
                 }
                 let Some((files, scanned)) = running.next().await else {
                     break;
@@ -1404,8 +1408,18 @@ impl Scans<'_> {
         Ok(away)
     }
 
-    async fn scan(&self, job: JobEnvelope) -> Result<Arrived> {
-        let (envelope, mut child) = self.peers.dispatch_job(job, &self.source).await?;
+    async fn scan(&self, mut job: JobEnvelope, homes: Vec<Uuid>) -> Result<Arrived> {
+        let (peers, source) = (self.peers, &self.source);
+        let asked = peers.dispatch_job(job.clone(), &homes, source).await;
+        let (envelope, mut child) = match asked {
+            // The home has work of others that this machine doesn't know of.
+            Err(error) if error.code == ErrorCode::Overloaded && homes.len() > 1 => {
+                job.job_id = nabedra_rt::ids::uuid_v4();
+                job.attempt_id = nabedra_rt::ids::uuid_v4();
+                peers.dispatch_job(job, &homes[1..], source).await?
+            }
+            asked => asked?,
+        };
         let taken = child.command(Command::TakeScan).await;
         child.dispose().await.map_err(owner_error)?;
         let (JobResult::Scanned { rows, did, .. }, Reply::Scan(batches, memory)) =
@@ -1478,7 +1492,7 @@ async fn write_shards(
                 (
                     sequence,
                     planned.position,
-                    peers.dispatch_job(job, source).await,
+                    peers.dispatch_job(job, &[], source).await,
                 )
             });
         }

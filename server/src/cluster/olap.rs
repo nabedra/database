@@ -3,18 +3,43 @@ use crate::{
     node::http::{Result, failure, unavailable},
     protocol::ErrorCode,
     storage::{
-        CatalogFence, Decision, HistoryBudget, NamespaceSweepCursor, ObjectStore, Storage,
-        StorageError, SweepOutcome, TableHeadState, Unused,
+        CatalogFence, HistoryBudget, NamespaceSweepCursor, ObjectStore, Storage, StorageError,
+        SweepOutcome, TableHeadState, Unused,
     },
 };
 use std::time::Duration;
 use uuid::Uuid;
 
+/// How a change ended, as the bucket remembers it.
+#[derive(Clone)]
+pub(crate) struct Ended {
+    pub request_id: Uuid,
+    /// The digest of the request, in hexadecimal.
+    pub request_sha256: String,
+    pub response_status: u16,
+    pub response_body: String,
+}
+
+impl Ended {
+    fn new(
+        binding: &crate::storage::TableRequestBinding,
+        response_status: u16,
+        response_body: String,
+    ) -> Self {
+        Self {
+            request_id: binding.request_id(),
+            request_sha256: binding.body_digest().into(),
+            response_status,
+            response_body,
+        }
+    }
+}
+
 pub(crate) async fn decision<B: ObjectStore>(
     storage: &Storage<B>,
     request_id: Uuid,
     exact_body: Option<&[u8]>,
-) -> Result<Option<Decision>> {
+) -> Result<Option<Ended>> {
     let binding = match storage.load_table_request(request_id).await {
         Ok(binding) => binding,
         Err(StorageError::NotFound) => return Ok(None),
@@ -29,17 +54,57 @@ pub(crate) async fn decision<B: ObjectStore>(
 pub(crate) async fn replay<B: ObjectStore>(
     storage: &Storage<B>,
     binding: &crate::storage::TableRequestBinding,
-) -> Result<Option<Decision>> {
+) -> Result<Option<Ended>> {
+    if let Some(refusal) = binding.refusal() {
+        return Ok(Some(Ended::new(
+            binding,
+            refusal.status,
+            refusal.body.clone(),
+        )));
+    }
     let budget = HistoryBudget::new(
         4096,
         64 << 20,
         nabedra_rt::time::now() + Duration::from_secs(30),
     )
     .map_err(|_| unavailable())?;
-    storage
+    let found = storage
         .replay_table_request(binding, budget)
         .await
-        .map_err(|_| unavailable())
+        .map_err(|_| unavailable())?;
+    Ok(found.map(|found| Ended::new(binding, found.response_status, found.response_body)))
+}
+
+/// Lets a change that an earlier leader accepted go on under this one, or finds how it ended. The
+/// bucket decides: the change is made once, whoever still has a copy of the request.
+pub(crate) async fn readmit<B: ObjectStore>(
+    storage: &Storage<B>,
+    binding: crate::storage::TableRequestBinding,
+    fence: CatalogFence,
+) -> Result<std::result::Result<crate::storage::TableRequestBinding, Ended>> {
+    if binding.admitted_fence() == Some(fence) && binding.refusal().is_none() {
+        return Ok(Ok(binding));
+    }
+    let current = storage
+        .load_table_namespace()
+        .await
+        .map_err(|_| unavailable())?;
+    if current.is_frozen() || current.fence() != fence {
+        return Err(unavailable());
+    }
+    // The last write of the earlier leader can have come before the fence.
+    if let Some(ended) = replay(storage, &binding).await? {
+        return Ok(Err(ended));
+    }
+    // Everything stopped since then, and whoever asked was told that the change was given up.
+    if (binding.admitted_fence()).is_none_or(|admitted| admitted.run_id != fence.run_id) {
+        return Err(crate::node::interrupted());
+    }
+    let binding = storage
+        .readmit_table_request(binding.request_id(), fence)
+        .await
+        .map_err(|_| unavailable())?;
+    Ok(Ok(binding))
 }
 
 /// The metadata of a table gets a new generation once a minute, and what the last one left is

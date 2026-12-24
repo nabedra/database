@@ -208,7 +208,6 @@ async fn exercise_shared_worker(two_workers: bool, partition_outage: bool) {
     let budget = crate::scheduling::ResourceScheduler::new(vec![(0, resources)]).unwrap();
     let worker = Arc::new(Worker {
         test_job_barrier: Mutex::new(None),
-        test_terminal_replication_barrier: Mutex::new(None),
         initialization: id(30),
         ready,
         storage: storage.clone(),
@@ -231,7 +230,7 @@ async fn exercise_shared_worker(two_workers: bool, partition_outage: bool) {
         controls: Executor::new(8, 0).unwrap(),
         sending: Executor::new(job_slots, 0).unwrap(),
         operation_transport: Arc::new(Semaphore::new(slots)),
-        queue: super::super::queue_runtime::QueueRuntime::new(),
+        queue: super::super::queue_runtime::QueueRuntime::fixture(),
         remote_scheduler: super::super::coordinator::RemoteScheduler::new(),
         partition_transport: Arc::new(Semaphore::new(job_slots)),
         control_transport: Arc::new(Semaphore::new(8)),
@@ -327,7 +326,6 @@ async fn exercise_shared_worker(two_workers: bool, partition_outage: bool) {
         assert!(receiver2.lock().unwrap().fixture_initialize(receipt));
         let w2 = Arc::new(Worker {
             test_job_barrier: Mutex::new(None),
-            test_terminal_replication_barrier: Mutex::new(None),
             initialization: id(30),
             ready: ready2,
             storage: storage.clone(),
@@ -350,7 +348,7 @@ async fn exercise_shared_worker(two_workers: bool, partition_outage: bool) {
             controls: Executor::new(8, 0).unwrap(),
             sending: Executor::new(job_slots, 0).unwrap(),
             operation_transport: Arc::new(Semaphore::new(slots)),
-            queue: super::super::queue_runtime::QueueRuntime::new(),
+            queue: super::super::queue_runtime::QueueRuntime::fixture(),
             remote_scheduler: super::super::coordinator::RemoteScheduler::new(),
             partition_transport: Arc::new(Semaphore::new(job_slots)),
             control_transport: Arc::new(Semaphore::new(8)),
@@ -367,7 +365,7 @@ async fn exercise_shared_worker(two_workers: bool, partition_outage: bool) {
                     max_retained_result_bytes_per_worker: 16 << 20,
                     result_retention_ms: 300000,
                 },
-                [id(3), id(6)].into_iter().collect(),
+                [id(6)].into(),
             )
             .unwrap(),
         );
@@ -401,7 +399,7 @@ async fn exercise_shared_worker(two_workers: bool, partition_outage: bool) {
                 max_retained_result_bytes_per_worker: 16 << 20,
                 result_retention_ms: 300000,
             },
-            root.nodes.iter().map(|n| n.node_id).collect(),
+            [id(3)].into(),
         )
         .unwrap(),
     );
@@ -526,14 +524,7 @@ async fn check_metadata(
         .unwrap();
         let key = RequestKey::new(request_id, Some(ctx)).unwrap();
         let record = worker.queue.record(key.clone()).unwrap();
-        let arrived = Arc::new(Semaphore::new(0));
-        let release = Arc::new(Semaphore::new(0));
-        *worker.test_terminal_replication_barrier.lock().unwrap() =
-            Some((arrived.clone(), release.clone()));
-        let w = worker.clone();
-        let r = root.clone();
-        let execution = nabedra_rt::task::spawn(async move { run_queued(&w, r, record).await });
-        arrived.acquire().await.unwrap().forget();
+        run_queued(worker, root.clone(), record).await.unwrap();
         assert!(worker.queue.record(key.clone()).unwrap().state.terminal());
         let receipt = queue_command(
             worker,
@@ -545,11 +536,8 @@ async fn check_metadata(
             },
         )
         .await;
-        release.add_permits(1);
-        execution.await.unwrap().unwrap();
         assert!(
             matches!(receipt,Ok(QueueReply::Receipt{receipt}) if receipt.state==crate::request_queue::RequestState::Succeeded),
-            "durable terminal result must survive concurrent receipt before replication finishes"
         );
         let record = worker.queue.record(key).unwrap();
         assert_eq!(

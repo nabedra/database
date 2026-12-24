@@ -8,6 +8,8 @@ pub use backend::RuntimeStore;
 mod control_decision;
 mod decision;
 mod decision_index;
+#[cfg(feature = "olap")]
+pub(crate) mod disk_cache;
 mod history;
 mod listing;
 #[cfg(feature = "olap")]
@@ -191,6 +193,8 @@ impl ObjectKey {
             || self.0 == "cluster/bootstrap.json"
             || self.0 == "cluster/machines.json"
             || self.0.starts_with("table-control/heads/")
+            // The leader that may make a change, and that the change was refused.
+            || self.0.starts_with("table-control/requests/")
             || self.0.starts_with("table-control/stream-pin-activity/")
             || self.0.starts_with(listing::NAMESPACE_PINS_PREFIX)
     }
@@ -199,6 +203,10 @@ impl ObjectKey {
     }
     pub fn partition(table_id: Uuid, commit_id: Uuid, ordinal: u32) -> Self {
         Self(format!("tables/{table_id}/{commit_id}/{ordinal}.parquet"))
+    }
+    #[cfg(feature = "olap")]
+    fn is_file_of_table(&self) -> bool {
+        self.0.starts_with("tables/")
     }
     pub fn parse_partition(path: &str, table_id: Uuid) -> Result<Self, StorageError> {
         safe_path(path)?;
@@ -540,6 +548,9 @@ pub struct Storage<B> {
     index_cache: decision_index::PageCache,
     name_stage_witnesses: table_control::NameStageWitnesses,
     leases: table_control::PinLeases,
+    /// Where parts of files stay on this machine, and what tells this bucket from others there.
+    #[cfg(feature = "olap")]
+    disk: Option<(std::sync::Arc<disk_cache::DiskCache>, std::sync::Arc<str>)>,
 }
 
 impl<B: ObjectStore> Storage<B> {
@@ -550,7 +561,19 @@ impl<B: ObjectStore> Storage<B> {
             index_cache: Default::default(),
             name_stage_witnesses: Default::default(),
             leases: Default::default(),
+            #[cfg(feature = "olap")]
+            disk: None,
         }
+    }
+    /// Keeps the files that are read on this disk. `bucket` is another text for every bucket and prefix.
+    #[cfg(feature = "olap")]
+    pub(crate) fn with_disk(
+        mut self,
+        disk: Option<std::sync::Arc<disk_cache::DiskCache>>,
+        bucket: &str,
+    ) -> Self {
+        self.disk = disk.map(|disk| (disk, bucket.into()));
+        self
     }
     #[cfg(any(test, feature = "s3"))]
     pub(crate) fn namespace(&self) -> &Namespace {
@@ -580,6 +603,42 @@ impl<B: ObjectStore> Storage<B> {
             return Err(StorageError::Unavailable);
         }
         Ok(bytes)
+    }
+
+    #[cfg(feature = "olap")]
+    pub(crate) fn has_disk(&self) -> bool {
+        self.disk.is_some()
+    }
+
+    /// A part of a file of a table, and how many bytes of it the bucket was asked for. These files never
+    /// change, so what this machine has on its disk is right.
+    #[cfg(feature = "olap")]
+    pub(crate) async fn read_part(
+        &self,
+        key: &ObjectKey,
+        range: std::ops::Range<u64>,
+    ) -> Result<(bytes::Bytes, u64), StorageError> {
+        let Some((disk, bucket)) = self.disk.as_ref().filter(|_| key.is_file_of_table()) else {
+            let bytes = self.read_range(key, range).await?;
+            let asked = bytes.len() as u64;
+            return Ok((bytes.into(), asked));
+        };
+        self.check_lease(key).await?;
+        let name = disk_cache::Name::new(bucket, key.as_str());
+        let found = disk.read(name, range.clone()).await;
+        let Some(missing) = found.missing else {
+            return Ok((found.bytes.into(), 0));
+        };
+        let came = bytes::Bytes::from(self.read_range(key, missing.clone()).await?);
+        disk.keep(name, missing.start, came.clone()).await;
+        let asked = came.len() as u64;
+        if missing == range {
+            return Ok((came, asked));
+        }
+        let mut bytes = found.bytes;
+        let from = (missing.start - range.start) as usize;
+        bytes[from..from + came.len()].copy_from_slice(&came);
+        Ok((bytes.into(), asked))
     }
 
     pub async fn read(&self, key: &ObjectKey, max_bytes: usize) -> Result<Object, StorageError> {

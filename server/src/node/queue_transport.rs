@@ -25,9 +25,10 @@ const MAX_CLOCK_SKEW_MS: u64 = crate::storage::CLOCK_MARGIN_MS;
 /// Signed queue and stream message format. Version 2 (fx-sched, 2026-11-27)
 /// binds join copy resets to their control-root base, drops the unfenced
 /// `join` command and pages snapshots by bytes. Version 3 joins several
-/// machines at once and copies only the records a joiner lacks. A peer of
-/// another version is refused, never misread.
-pub(crate) const PROTOCOL_VERSION: u8 = 3;
+/// machines at once and copies only the records a joiner lacks. Version 4
+/// keeps accepted work on three machines and copies nothing when one joins.
+/// A peer of another version is refused, never misread.
+pub(crate) const PROTOCOL_VERSION: u8 = 4;
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Claims {
@@ -68,12 +69,13 @@ pub(crate) fn command_class(command: &str) -> Result<&'static str> {
     Ok(match command {
         "submit" => "ingress",
         "lookup" => "receipt",
-        "install" => "replica",
-        "snapshot" | "bootstrap" => "bootstrap",
-        "stats" | "occupancy" | "seal" | "unseal" | "fenced_join" | "stream_release" => "progress",
+        "keep" => "replica",
+        "kept" | "take" => "bootstrap",
+        "let_go" | "run" => "progress",
+        "stats" | "occupancy" | "seal" | "unseal" | "stream_release" => "progress",
         "stream_request" | "stream_keep" => "ingress",
         "stream_install" => "replica",
-        "stream_reset" | "stream_page" => "bootstrap",
+        "stream_page" => "bootstrap",
         _ => return Err(invalid()),
     })
 }
@@ -81,18 +83,18 @@ fn wire_command(bytes: &[u8]) -> Result<&'static str> {
     for command in [
         "submit",
         "lookup",
-        "install",
-        "snapshot",
-        "bootstrap",
+        "keep",
+        "kept",
+        "take",
+        "let_go",
+        "run",
         "stats",
         "occupancy",
         "seal",
         "unseal",
-        "fenced_join",
         "stream_request",
         "stream_install",
         "stream_keep",
-        "stream_reset",
         "stream_page",
         "stream_release",
     ] {
@@ -155,8 +157,7 @@ fn verify(
     let c: Claims = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
     if http::one(headers, "x-nabedra-queue-command")? != c.command
         || http::one(headers, "x-nabedra-queue-class")? != c.class
-        || (command_class(&c.command)? != c.class
-            && !(c.command == "install" && c.class == "bootstrap"))
+        || command_class(&c.command)? != c.class
     {
         return Err(invalid());
     }
@@ -479,8 +480,7 @@ pub(super) async fn exchange_accounted<T>(
     if let Some(class) = class {
         c.class = class.into();
     }
-    if command_class(&c.command)? != c.class && !(c.command == "install" && c.class == "bootstrap")
-    {
+    if command_class(&c.command)? != c.class {
         return Err(invalid());
     }
     let (a, s) = signed(signer, &c)?;

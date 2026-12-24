@@ -17,10 +17,12 @@ pub(crate) use payload_owner::LocalOutput;
 mod initialization;
 
 mod coordinator;
+pub(crate) use coordinator::interrupted;
 pub(crate) mod http;
 pub(crate) mod reading;
 pub mod runtime;
 
+pub(crate) mod data_dir;
 pub(crate) mod queue_runtime;
 pub(crate) mod queue_transport;
 pub(crate) mod stream;

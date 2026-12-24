@@ -108,6 +108,8 @@ impl<B: ObjectStore> Storage<B> {
             index_cache: Default::default(),
             name_stage_witnesses: Default::default(),
             leases: Default::default(),
+            #[cfg(feature = "olap")]
+            disk: self.disk.clone(),
         };
         followed.follow(pins);
         followed

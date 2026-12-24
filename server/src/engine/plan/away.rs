@@ -16,6 +16,7 @@ use super::{
     tree::{Node, Tree},
 };
 use crate::{
+    cluster::home,
     protocol::{ErrorCode, Outcome, ProtocolError, TableDescriptor},
     scheduling::MemoryCharge,
     storage::IndexedShard,
@@ -63,28 +64,86 @@ pub(crate) struct Leaf {
     pub files: Vec<(usize, IndexedShard)>,
     /// The steps as [`do_piece`] reads them.
     pub work: Arc<str>,
+    /// Whether the order of the files decides between rows that are equal otherwise.
+    ordered: bool,
+}
+
+/// Some files of a leaf that one worker reads.
+pub(crate) struct Piece<'a> {
+    /// The worker that has their copies on its disk, and the one that stands in for it.
+    pub homes: Vec<Uuid>,
+    pub files: Vec<&'a (usize, IndexedShard)>,
 }
 
 impl Leaf {
-    /// The files in pieces that take about as long as each other, for this many workers at once.
-    pub(crate) fn pieces(&self, workers: usize, most: usize) -> Vec<&[(usize, IndexedShard)]> {
-        let bytes = |files: &[(usize, IndexedShard)]| -> u64 {
-            files.iter().map(|(_, shard)| shard.file.byte_size).sum()
-        };
-        let (least, most_bytes) = test_piece_bytes().map_or(PIECE_BYTES, |bytes| (bytes, bytes));
-        let wanted = (bytes(&self.files) / (2 * workers as u64)).clamp(least, most_bytes);
-        let mut pieces = Vec::new();
-        let (mut start, mut size) = (0, 0);
-        for (at, (_, shard)) in self.files.iter().enumerate() {
-            let own = shard.file.byte_size;
-            if at > start && (size + own > wanted || at - start == most) {
-                pieces.push(&self.files[start..at]);
-                (start, size) = (at, 0);
-            }
-            size += own;
+    /// The files in pieces for these workers. Every file goes to its home, so that asking again finds
+    /// its copy. A worker that is the home of much more than its share leaves the rest to the ones that
+    /// stand in for it. The first pieces of all workers come first.
+    pub(crate) fn pieces(&self, workers: &[Uuid], most: usize) -> Vec<Piece<'_>> {
+        struct Plate<'a> {
+            all: u64,
+            size: u64,
+            next: usize,
+            done: usize,
+            piece: Option<Piece<'a>>,
         }
-        pieces.push(&self.files[start..]);
-        pieces
+        let total: u64 = (self.files.iter())
+            .map(|(_, shard)| shard.file.byte_size)
+            .sum();
+        let count = workers.len().max(1) as u64;
+        let (least, most_bytes) = test_piece_bytes().map_or(PIECE_BYTES, |bytes| (bytes, bytes));
+        let wanted = (total / (2 * count)).clamp(least, most_bytes);
+        let share = total / count + total / count / 4;
+        let mut plates: BTreeMap<Uuid, Plate<'_>> = BTreeMap::new();
+        for worker in workers {
+            let plate = Plate {
+                all: 0,
+                size: 0,
+                next: 0,
+                done: 0,
+                piece: None,
+            };
+            plates.insert(*worker, plate);
+        }
+        let mut pieces = Vec::new();
+        for (at, file) in self.files.iter().enumerate() {
+            let own = file.1.file.byte_size;
+            let name = file.1.file.object.as_bytes();
+            let ranked = home::ranked(name, workers.iter().map(|worker| (*worker, *worker)));
+            let fits = |worker: &&Uuid| {
+                let all = plates[*worker].all;
+                all == 0 || all + own <= share
+            };
+            let least = || ranked.iter().min_by_key(|worker| plates[*worker].all);
+            let Some(chosen) = ranked.iter().find(fits).or_else(least).copied() else {
+                break;
+            };
+            let plate = plates.get_mut(&chosen).expect("one for each worker");
+            let full = plate.piece.as_ref().is_some_and(|piece| {
+                plate.size + own > wanted
+                    || piece.files.len() == most
+                    || self.ordered && plate.next != at
+            });
+            if full && let Some(piece) = plate.piece.take() {
+                pieces.push((plate.done, piece));
+                (plate.done, plate.size) = (plate.done + 1, 0);
+            }
+            let piece = plate.piece.get_or_insert_with(|| {
+                let second = ranked.iter().find(|worker| **worker != chosen);
+                Piece {
+                    homes: std::iter::once(chosen).chain(second.copied()).collect(),
+                    files: Vec::new(),
+                }
+            });
+            piece.files.push(file);
+            plate.size += own;
+            plate.all += own;
+            plate.next = at + 1;
+        }
+        let last = plates.into_values();
+        pieces.extend(last.filter_map(|plate| Some((plate.done, plate.piece?))));
+        pieces.sort_by_key(|(done, piece)| (*done, piece.files[0].0));
+        pieces.into_iter().map(|(_, piece)| piece).collect()
     }
 }
 
@@ -319,6 +378,7 @@ impl Query {
                 .map(|number| (number, files.shards[number].clone()))
                 .collect(),
             work: work.into(),
+            ordered: matches!(tree.node, Node::Sort { .. }),
         })
     }
 }

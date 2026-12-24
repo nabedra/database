@@ -527,14 +527,6 @@ impl Registry {
         Ok(())
     }
 
-    pub(super) fn reset_replica(&self, authority: Authority) -> Result<(), ProtocolError> {
-        let mut state = self.live_state()?;
-        state.bind_run(authority.run)?;
-        state.observe(authority.run, authority.term)?;
-        state.clear();
-        Ok(())
-    }
-
     pub(super) fn observe(&self, authority: Authority) -> Result<(), ProtocolError> {
         self.live_state()?.observe(authority.run, authority.term)
     }
@@ -1021,7 +1013,8 @@ mod tests {
         };
         let current = Authority { term: 8, ..former };
         let registry = Registry::new();
-        registry.reset_replica(former).unwrap();
+        registry.set_run(former.run, true).unwrap();
+        registry.observe(former).unwrap();
         let now = super::super::now_ms();
         let key = Key {
             scope: Scope::from_context(None).unwrap(),
@@ -1072,7 +1065,7 @@ mod tests {
             reopened.handle_id()
         );
         assert_eq!(
-            registry.reset_replica(former).unwrap_err().code,
+            registry.observe(former).unwrap_err().code,
             ErrorCode::StorageUnavailable
         );
         assert_eq!(

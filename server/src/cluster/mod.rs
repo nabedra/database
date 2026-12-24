@@ -6,6 +6,7 @@ mod callback;
 pub mod configuration;
 pub(crate) mod controller;
 pub(crate) mod drain;
+pub(crate) mod home;
 pub(crate) mod leading;
 pub mod machine;
 pub mod member;

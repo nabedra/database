@@ -123,6 +123,9 @@ record!(Delivery {
 record!(Node {
     #[serde(default, skip_serializing_if="Option::is_none")]
     resources:Option<crate::config::WorkerResources>,
+    /// Where the machine is, if it said so.
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    zone: Option<String>,
     #[serde(deserialize_with="uuid")]
     node_id: Uuid,
     #[serde(deserialize_with="nullable_uuid")]
@@ -255,6 +258,7 @@ impl Node {
         )?;
         check(
             self.resource_id.as_deref().is_none_or(resource)
+                && self.zone.as_deref().is_none_or(resource)
                 && self.endpoint.as_deref().is_none_or(endpoint),
         )?;
         match self.ownership {

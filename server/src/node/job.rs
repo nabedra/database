@@ -310,6 +310,9 @@ impl Copy for QueueBinding {}
 record!(JobEnvelope {
     #[serde(default,skip_serializing_if="Option::is_none")]
     queue_binding:Option<QueueBinding>,
+    /// The storage that the request brought with it, and the right to use it.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    context: Option<crate::storage::context::RequestContext>,
     version: u32,
     cluster_id: Uuid,
     operation_id: Uuid,
@@ -709,37 +712,27 @@ impl JobEnvelope {
             Task::Prepare { file, .. } => file.as_ref(),
         }
     }
+    /// The name of the first file that it reads.
+    pub(super) fn file_name(&self) -> Option<&str> {
+        self.file().map(|file| match file {
+            FileInput::Partition { object, .. } | FileInput::Legacy { object, .. } => &**object,
+        })
+    }
 }
 
-/// Production dispatch calls this with its locally replicated complete request
-/// record and the current catalog fence before installing/executing the job.
-/// Membership/lease authority and attempt replay checks remain with dispatch.
+/// Whether the leader that the bucket names sent this job, for a request that it runs. Only the leader
+/// knows the request, so the caller checks before that it was the leader who signed the job.
 pub fn validate_queue_binding(
     job: &JobEnvelope,
-    record: &crate::request_queue::RequestRecord,
     fence: crate::storage::CatalogFence,
 ) -> Result<(), JobError> {
     let binding = job.queue_binding.ok_or_else(invalid)?;
+    let digests =
+        crate::request_queue::context_digests(job.context.as_ref()).map_err(|_| invalid())?;
     check(
-        !binding.run_id.is_nil()
-            && binding.scheduler_term > 0
-            && binding.membership_revision > 0
-            && binding.sequence > 0,
-    )?;
-    let (storage_digest, grant_digest) = record.binding_digests().map_err(|_| invalid())?;
-    check(
-        binding.storage_digest == storage_digest
-            && binding.grant_digest == grant_digest
-            && record.accepted
-            && !record.state.terminal()
-            && binding.run_id == record.run_id
+        (binding.storage_digest, binding.grant_digest) == digests
             && binding.run_id == fence.run_id
-            && binding.scheduler_term == record.scheduler_term
-            && binding.scheduler_term == fence.scheduler_term
-            && binding.membership_revision == record.membership_revision
-            && binding.sequence == record.sequence
-            && job.operation_id == record.request_id
-            && job.request_digest == record.digest,
+            && binding.scheduler_term == fence.scheduler_term,
     )
 }
 impl ResultEnvelope {
@@ -1195,6 +1188,7 @@ mod queue_binding_tests {
             .unwrap();
         let table:TableDescriptor=serde_json::from_value(serde_json::json!({"id":Uuid::from_u128(4),"name":"items","columns":[["id", "int"]],"key":"id","format":"parquet"})).unwrap();
         let job = JobEnvelope {
+            context: None,
             queue_binding: Some(QueueBinding {
                 storage_digest: None,
                 grant_digest: None,
@@ -1289,61 +1283,34 @@ mod queue_binding_tests {
         let binding = job.queue_binding.as_mut().unwrap();
         binding.storage_digest = storage;
         binding.grant_digest = grant;
-        validate_queue_binding(&job, &record, fence).unwrap();
-        record.context = Some(context("tenant-two", "accepted"));
-        assert!(validate_queue_binding(&job, &record, fence).is_err());
-        record.context = Some(context("tenant-one", "rotated"));
-        assert!(validate_queue_binding(&job, &record, fence).is_err());
+        assert!(validate_queue_binding(&job, fence).is_err());
+        job.context = record.context;
+        validate_queue_binding(&job, fence).unwrap();
+        let sent = parse_job(&encode_job(&job).unwrap()).unwrap();
+        assert!(sent == job);
+        job.context = Some(context("tenant-two", "accepted"));
+        assert!(validate_queue_binding(&job, fence).is_err());
+        job.context = Some(context("tenant-one", "rotated"));
+        assert!(validate_queue_binding(&job, fence).is_err());
     }
 
     #[test]
-    fn r05_native_jobs_reject_missing_stale_and_cross_bound_queue_identity() {
-        let (job, record, fence) = fixture();
-        validate_queue_binding(&job, &record, fence).unwrap();
+    fn r05_native_jobs_reject_a_missing_binding_and_another_leader() {
+        let (job, _, fence) = fixture();
+        validate_queue_binding(&job, fence).unwrap();
         let mut missing = job.clone();
         missing.queue_binding = None;
-        assert!(validate_queue_binding(&missing, &record, fence).is_err());
-        assert!(
-            !String::from_utf8(encode_job(&missing).unwrap())
-                .unwrap()
-                .contains("queue_binding"),
-            "direct legacy codec bytes omit the optional extension"
-        );
-        for index in 0..7 {
-            let mut changed = job.clone();
-            let binding = changed.queue_binding.as_mut().unwrap();
-            match index {
-                0 => binding.run_id = Uuid::from_u128(99),
-                1 => binding.scheduler_term += 1,
-                2 => binding.membership_revision += 1,
-                3 => binding.sequence += 1,
-                4 => changed.request_digest = "a".repeat(64),
-                5 => changed.operation_id = Uuid::from_u128(99),
-                6 => binding.sequence = 0,
-                _ => unreachable!(),
-            }
-            assert!(
-                validate_queue_binding(&changed, &record, fence).is_err(),
-                "changed field {index}"
-            );
-        }
-        assert!(
-            validate_queue_binding(
-                &job,
-                &record,
-                CatalogFence {
-                    run_id: fence.run_id,
-                    scheduler_term: fence.scheduler_term + 1
-                }
-            )
-            .is_err()
-        );
-        let mut unaccepted = record.clone();
-        unaccepted.accepted = false;
-        assert!(validate_queue_binding(&job, &unaccepted, fence).is_err());
-        let mut terminal = record;
-        terminal.state = crate::request_queue::RequestState::Succeeded;
-        assert!(validate_queue_binding(&job, &terminal, fence).is_err());
+        assert!(validate_queue_binding(&missing, fence).is_err());
+        let encoded = String::from_utf8(encode_job(&missing).unwrap()).unwrap();
+        assert!(!encoded.contains("queue_binding") && !encoded.contains("context"));
+        let mut changed = job.clone();
+        changed.queue_binding.as_mut().unwrap().run_id = Uuid::from_u128(99);
+        assert!(validate_queue_binding(&changed, fence).is_err());
+        let later = CatalogFence {
+            run_id: fence.run_id,
+            scheduler_term: fence.scheduler_term + 1,
+        };
+        assert!(validate_queue_binding(&job, later).is_err());
         let roundtrip = parse_job(&encode_job(&job).unwrap()).unwrap();
         assert_eq!(roundtrip.queue_binding, job.queue_binding);
     }

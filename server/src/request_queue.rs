@@ -2,6 +2,10 @@
 //! installation and must replicate each returned record before exposing its state.
 #[cfg(feature = "olap")]
 pub(crate) mod admission;
+#[cfg(feature = "olap")]
+pub(crate) mod copies;
+#[cfg(feature = "olap")]
+pub(crate) mod shelf;
 pub(crate) mod text;
 use crate::protocol::{self, ProtocolError, parse_request};
 use crate::storage::context::{RequestContext, StorageKey};
@@ -111,6 +115,21 @@ pub struct RequestRecord {
 #[cfg(any(feature = "olap", test))]
 type BindingDigests = (Option<[u8; 32]>, Option<[u8; 32]>);
 
+/// The digests of the storage that a context names, and of the right to use it.
+#[cfg(any(feature = "olap", test))]
+pub(crate) fn context_digests(
+    context: Option<&RequestContext>,
+) -> Result<BindingDigests, QueueError> {
+    let Some(context) = context else {
+        return Ok((None, None));
+    };
+    let key = context.storage_key().map_err(|_| QueueError::Invalid)?;
+    let bytes = serde_json::to_vec(context).map_err(|_| QueueError::Invalid)?;
+    Ok((
+        Some(Sha256::digest(key.digest().as_bytes()).into()),
+        Some(Sha256::digest(&bytes).into()),
+    ))
+}
 impl RequestRecord {
     pub fn identity(&self) -> RequestKey {
         RequestKey {
@@ -142,36 +161,7 @@ impl RequestRecord {
     }
     #[cfg(any(feature = "olap", test))]
     pub(crate) fn binding_digests(&self) -> Result<BindingDigests, QueueError> {
-        match &self.context {
-            None => Ok((None, None)),
-            Some(c) => {
-                let key = c.storage_key().map_err(|_| QueueError::Invalid)?;
-                let bytes = serde_json::to_vec(c).map_err(|_| QueueError::Invalid)?;
-                Ok((
-                    Some(Sha256::digest(key.digest().as_bytes()).into()),
-                    Some(Sha256::digest(&bytes).into()),
-                ))
-            }
-        }
-    }
-    /// Names the content of an accepted record, without who else has it. The body is named by its
-    /// own digest, which every member checked when it installed the record.
-    #[cfg(feature = "olap")]
-    pub(crate) fn copy_digest(&self) -> Result<String, QueueError> {
-        let bytes = serde_json::to_vec(&(
-            (self.run_id, self.scheduler_term, self.membership_revision),
-            (self.request_id, self.sequence, self.version),
-            (self.accepted, self.state, &self.digest, self.body.len()),
-            (
-                &self.context,
-                &self.pinned_catalog,
-                self.read_result_reservation,
-            ),
-            (self.response_status, &self.response_body),
-            (self.completed_at_ms, self.result_expired),
-        ))
-        .map_err(|_| QueueError::Invalid)?;
-        Ok(digest(&bytes))
+        context_digests(self.context.as_ref())
     }
     fn result_bytes(&self) -> usize {
         self.response_body.as_ref().map_or(0, Vec::len)
@@ -262,7 +252,6 @@ pub struct RequestQueue {
     members: BTreeSet<Uuid>,
     /// The control root that `members` came from. Later than `membership_revision` when members
     /// were only added, because that leaves the running attempts alone.
-    members_revision: u64,
     limits: QueueLimits,
     metadata_bytes_per_record: usize,
     reserve_read_results: bool,
@@ -497,7 +486,6 @@ impl RequestQueue {
             scheduler_term,
             membership_revision,
             members,
-            members_revision: membership_revision,
             limits,
             metadata_bytes_per_record,
             reserve_read_results: false,
@@ -525,10 +513,6 @@ impl RequestQueue {
     }
     pub fn members(&self) -> &BTreeSet<Uuid> {
         &self.members
-    }
-    #[cfg(feature = "olap")]
-    pub(crate) fn members_revision(&self) -> u64 {
-        self.members_revision
     }
     pub fn record(&self, id: impl Into<RequestKey>) -> Option<&RequestRecord> {
         let id = id.into();
@@ -1433,7 +1417,7 @@ impl RequestQueue {
         members: BTreeSet<Uuid>,
     ) -> Result<(), QueueError> {
         if term < self.scheduler_term
-            || membership_revision < self.members_revision
+            || membership_revision < self.membership_revision
             || term == self.scheduler_term && membership_revision == self.membership_revision
             || members.is_empty()
             || members.iter().any(Uuid::is_nil)
@@ -1486,7 +1470,6 @@ impl RequestQueue {
         }
         self.scheduler_term = term;
         self.membership_revision = membership_revision;
-        self.members_revision = membership_revision;
         self.members = members;
         Ok(())
     }
@@ -1506,118 +1489,18 @@ impl RequestQueue {
         Ok(())
     }
 
-    /// Add members without a new attempt for anybody: a request that runs keeps running, and a
-    /// record keeps its version. `copied` has the version of each record that all new members
-    /// have. A record that they lack is no longer ready, so the scheduler sends it, and only to
-    /// them. A member that is not the scheduler leaves that to the scheduler and passes nothing:
-    /// what everybody had, everybody has.
+    /// Drops the records that this names, whatever became of them, and returns their identities.
     #[cfg(feature = "olap")]
-    pub(crate) fn admit_members(
-        &mut self,
-        revision: u64,
-        members: BTreeSet<Uuid>,
-        copied: Option<&BTreeMap<RequestKey, u64>>,
-    ) -> Result<(), QueueError> {
-        if revision < self.members_revision || !members.is_superset(&self.members) {
-            return Err(QueueError::Stale);
-        }
-        self.check_member_count(members.len())?;
-        let added: Vec<Uuid> = members.difference(&self.members).copied().collect();
-        for (key, entry) in &mut self.records {
-            let record = &mut entry.record;
-            if match copied {
-                Some(copied) => copied.get(key.as_ref()) == Some(&record.version),
-                None => record.replicas == self.members,
-            } {
-                record.replicas.extend(&added);
-                self.acknowledgments += added.len();
-            }
-        }
-        self.members = members;
-        self.members_revision = revision;
-        Ok(())
-    }
-
-    /// Keep of a copy made earlier what the scheduler has as well, and return its sequences. The
-    /// scheduler lists only records that all `members` have.
-    #[cfg(feature = "olap")]
-    pub(crate) fn keep_copies(
-        &mut self,
-        members: BTreeSet<Uuid>,
-        held: &BTreeMap<u64, &str>,
-    ) -> Vec<u64> {
-        let (kept, dropped): (Vec<_>, Vec<_>) = self
-            .records
-            .iter()
-            .map(|(key, entry)| (key.clone(), &entry.record))
-            .partition(|(_, record)| {
-                held.get(&record.sequence)
-                    .is_some_and(|digest| record.copy_digest().as_deref() == Ok(*digest))
-            });
-        let kept: Vec<_> = kept
-            .into_iter()
-            .map(|(key, record)| (key, record.sequence))
+    pub(crate) fn forget(&mut self, which: impl Fn(&RequestRecord) -> bool) -> Vec<RequestKey> {
+        let keys: Vec<_> = (self.records.iter())
+            .filter(|(_, entry)| which(&entry.record))
+            .map(|(key, _)| key.as_ref().clone())
             .collect();
-        let dropped: Vec<_> = dropped.into_iter().map(|(key, _)| key).collect();
-        for key in dropped {
-            self.take_record(&key);
+        for key in &keys {
+            self.take_record(key);
         }
-        self.acknowledgments = kept.len() * members.len();
-        for (key, _) in &kept {
-            let entry = self.records.get_mut(key.as_ref()).expect("kept record");
-            entry.record.replicas = members.clone();
-        }
-        self.members = members;
-        self.members_revision = self.membership_revision;
-        kept.into_iter().map(|(_, sequence)| sequence).collect()
+        keys
     }
-
-    /// Note who has a copy of each record, after a takeover for which the new owner read the
-    /// copies of all the others. A copy counts when it is the same as the owner's. If a member
-    /// has a later version, this one gets a version after it, which that member can accept.
-    #[cfg(feature = "olap")]
-    pub(crate) fn note_copies(&mut self, own: Uuid, copies: &BTreeMap<RequestKey, PeerCopies>) {
-        for (key, entry) in &mut self.records {
-            let record = &mut entry.record;
-            if !record.accepted {
-                continue;
-            }
-            let copies = copies.get(key.as_ref());
-            // The takeover added one to the version here, and does the same at each member.
-            let before = record.version - 1;
-            let highest = copies.map_or(0, |copies| copies.highest);
-            self.acknowledgments -= record.replicas.len();
-            record.replicas.clear();
-            if copies.is_some_and(|copies| highest > before || copies.different == Some(before))
-                && let Some(version) = highest.checked_add(2).filter(|v| *v != u64::MAX)
-            {
-                record.version = version;
-            } else if let Some(copies) = copies {
-                record.replicas.extend(
-                    copies
-                        .same
-                        .iter()
-                        .filter(|(member, version)| {
-                            *version == before && self.members.contains(member)
-                        })
-                        .map(|(member, _)| *member),
-                );
-            }
-            record.replicas.insert(own);
-            self.acknowledgments += record.replicas.len();
-        }
-    }
-}
-/// The copies of one record that a new owner found at the other members.
-#[cfg(feature = "olap")]
-#[derive(Default)]
-pub(crate) struct PeerCopies {
-    /// The latest version that a member has.
-    pub(crate) highest: u64,
-    /// The members whose copy is the same as the owner's, and its version.
-    pub(crate) same: Vec<(Uuid, u64)>,
-    /// The version of a copy that differs from the owner's.
-    pub(crate) different: Option<u64>,
 }
 fn validate_response(id: Uuid, status: u16, body: &[u8]) -> Result<(), QueueError> {
     if body.len() > protocol::MAX_BODY_BYTES {
