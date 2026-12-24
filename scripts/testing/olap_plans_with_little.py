@@ -38,10 +38,12 @@ def main():
     plans = ROOT / 'scripts/testing/olap_plans_against_duckdb.py'
     asked = (['vectors'], ['random', '--seed', '7', '--queries', '400'], ['tpch', '--scale', '0.1'])
     failed = []
-    try:
-        store = tpch.Store(args.work / 'store')
-        for name, binary in (('defaults', args.binary.resolve()), ('little', little)):
-            server = tpch.Server(SimpleNamespace(binary=binary, work=args.work, logs=args.out), store)
+    for name, binary in (('defaults', args.binary.resolve()), ('little', little)):
+        work = args.work / name
+        try:
+            # TPC-H keeps its tables, including orders, which the vectors also create.
+            store = tpch.Store(work / 'store')
+            server = tpch.Server(SimpleNamespace(binary=binary, work=work, logs=args.out), store)
             for what in asked:
                 larger = ['--little', '--rows', '60000', '--queries', '150']
                 more = larger if name == 'little' and what[0] == 'random' else []
@@ -52,8 +54,8 @@ def main():
                     failed.append(f'{name} {" ".join(what)}')
             tpch.say(name, 'peak', server.peak())
             server.close()
-    finally:
-        tpch.clean()
+        finally:
+            tpch.clean()
     print('failed:', failed or 'none')
     sys.exit(bool(failed))
 
