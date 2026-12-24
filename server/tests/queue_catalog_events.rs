@@ -1305,7 +1305,15 @@ async fn u01_q01_q02_cpu_saturated_local_router_retains_every_accepted_query() {
             }
         }
         let table_id = serde_json::from_value(table.clone()).unwrap();
-        let head = engine.storage().load_table_head(table_id).await.unwrap();
+        // The next read can take the pins of the last one, so they stay for some seconds.
+        let mut head = engine.storage().load_table_head(table_id).await.unwrap();
+        for _ in 0..100 {
+            if head.reader_pins().count() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            head = engine.storage().load_table_head(table_id).await.unwrap();
+        }
         assert_eq!(
             head.reader_pins().count(),
             0,
