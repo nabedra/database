@@ -1891,6 +1891,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "hashbrown",
+ "libc",
  "num-bigint",
  "parquet",
  "regex",

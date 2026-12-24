@@ -815,6 +815,10 @@ impl LocalQueue {
     pub(crate) fn executor(&self) -> Executor {
         self.tasks.clone()
     }
+    /// Called when no read runs any more.
+    pub(crate) async fn release_pins<B: ObjectStore + 'static>(&self) {
+        self.pins.close::<B>().await;
+    }
 }
 /// Attempts of one local mutation before its actor leaves it reconciling.
 /// About five minutes at the capped backoff.

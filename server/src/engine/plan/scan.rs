@@ -18,7 +18,11 @@ use crate::{
 };
 use arrow_array::{BooleanArray, RecordBatch, RecordBatchOptions};
 use arrow_schema::SchemaRef;
-use nabedra_columnar::{Error, Result, functions::Bound, operators::Rows};
+use nabedra_columnar::{
+    Error, Result,
+    functions::Bound,
+    operators::{Rows, held_bytes},
+};
 use nabedra_protocol::check::{Column, Expr};
 use std::{
     cell::Cell,
@@ -483,23 +487,23 @@ impl Reader {
             return Ok(Rows::new(schema, None));
         }
         let scan = &self.work.scan;
-        // One batch as it was read and one without the rows that are left out.
+        // One batch as it was read, those that wait to be joined, and what they are joined to.
         let (_, bytes) = window.file.batch_size(&scan.read, &rows);
         let mut held = self.step.space.space.hold();
-        held.need(2 * bytes)?;
+        held.need(3 * bytes)?;
         let batches = window
             .file
             .clone()
             .batches(&scan.table.descriptor, &scan.read, &rows)
             .map_err(failed)?;
         let mut batches = batches.map(|batch| batch.map_err(failed));
-        let (mut ready, mut count) = (Vec::new(), 0);
+        let (mut ready, mut count, mut size) = (Vec::new(), 0, 0);
         let mut ended = false;
         let same = Arc::clone(&schema);
         Ok(Rows::new(
             schema,
             std::iter::from_fn(move || {
-                let _until_the_end = (&window, &held);
+                let _until_the_end = &window;
                 while !ended {
                     if let Err(error) = self.stop.check() {
                         ended = true;
@@ -514,13 +518,19 @@ impl Reader {
                             .seen
                             .rows_in
                             .fetch_add(batch.num_rows() as u64, Ordering::Relaxed);
+                        // Some rows can be larger than their page said.
+                        let now = 3 * held_bytes(&batch);
+                        if now > held.bytes() {
+                            held.need(now)?;
+                        }
                         self.met(&batch)
                     });
                     match next {
                         Ok(Some(batch)) => {
                             count += batch.num_rows();
+                            size += held_bytes(&batch);
                             ready.push(batch);
-                            if count >= FULL_BATCH {
+                            if count >= FULL_BATCH || 2 * size >= bytes {
                                 break;
                             }
                         }
@@ -531,7 +541,7 @@ impl Reader {
                         }
                     }
                 }
-                count = 0;
+                (count, size) = (0, 0);
                 match ready.len() {
                     0 => None,
                     1 => ready.pop().map(Ok),

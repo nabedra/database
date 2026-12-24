@@ -27,8 +27,14 @@ struct TempFile {
     file: File,
     named: Option<PathBuf>,
     bytes: u64,
+    /// Up to where the system was told to put it on the disk.
+    sent: u64,
     disk: Arc<Disk>,
 }
+
+/// Bytes that a file sends to the disk at once, and how many it can be behind.
+const SEND: u64 = 1 << 20;
+const BEHIND: u64 = 8 << 20;
 
 impl TempFile {
     fn new(disk: &Arc<Disk>) -> Result<Self> {
@@ -50,6 +56,7 @@ impl TempFile {
                         file,
                         named,
                         bytes: 0,
+                        sent: 0,
                         disk: Arc::clone(disk),
                     });
                 }
@@ -57,6 +64,33 @@ impl TempFile {
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error.into()),
             }
+        }
+    }
+
+    /// Sends what was written to the disk, a piece at a time. The system would gather gigabytes first, and
+    /// then whoever saves a small file on the same disk waits until they are written.
+    fn send(&mut self) {
+        #[cfg(target_os = "linux")]
+        while self.bytes - self.sent >= SEND {
+            use std::os::fd::AsRawFd;
+            let file = self.file.as_raw_fd();
+            // SAFETY: the file is open, and nothing of it is changed. When the system can't do it, it writes
+            // when it wants, as without it.
+            unsafe {
+                libc::sync_file_range(
+                    file,
+                    self.sent as i64,
+                    SEND as i64,
+                    libc::SYNC_FILE_RANGE_WRITE,
+                );
+                if let Some(before) = self.sent.checked_sub(BEHIND) {
+                    let done = libc::SYNC_FILE_RANGE_WAIT_BEFORE
+                        | libc::SYNC_FILE_RANGE_WRITE
+                        | libc::SYNC_FILE_RANGE_WAIT_AFTER;
+                    libc::sync_file_range(file, before as i64, SEND as i64, done);
+                }
+            }
+            self.sent += SEND;
         }
     }
 }
@@ -75,6 +109,7 @@ pub(super) struct RunWriter {
     file: TempFile,
     ipc: StreamWriter<Vec<u8>>,
     size: usize,
+    widest: usize,
 }
 
 impl RunWriter {
@@ -83,6 +118,7 @@ impl RunWriter {
             file: TempFile::new(&space.disk)?,
             ipc: StreamWriter::try_new(Vec::new(), schema)?,
             size: 0,
+            widest: 0,
         })
     }
 
@@ -90,7 +126,9 @@ impl RunWriter {
         let mut parts = Vec::new();
         split(batch, BATCH, PIECE_BYTES, &mut parts);
         for part in parts {
-            self.size += batch_bytes(&part);
+            let bytes = batch_bytes(&part);
+            self.size += bytes;
+            self.widest = self.widest.max(bytes);
             self.ipc.write(&part)?;
             self.flush()?;
         }
@@ -113,6 +151,7 @@ impl RunWriter {
                 had: needed.saturating_sub(bytes.len() as u64),
             }
         })?;
+        self.file.send();
         // Many files are written in turn, so none keeps room for its next batch.
         *bytes = Vec::new();
         Ok(())
@@ -123,6 +162,7 @@ impl RunWriter {
         self.flush()?;
         Ok(Run {
             size: self.size,
+            widest: self.widest,
             level: 1,
             stored: Stored::Disk(Arc::new(self.file)),
         })
@@ -134,6 +174,8 @@ impl RunWriter {
 pub(super) struct Run {
     /// Bytes of its values.
     pub size: usize,
+    /// Bytes of the largest batch that is read from the disk. In memory, 0.
+    widest: usize,
     /// How many times its rows were written. In memory, 0.
     level: usize,
     stored: Stored,
@@ -150,6 +192,7 @@ impl Run {
         let size = batches.iter().map(batch_bytes).sum();
         Self {
             size,
+            widest: 0,
             level: 0,
             stored: Stored::Memory(Arc::new(batches)),
         }
@@ -479,8 +522,8 @@ pub(super) fn add(
 }
 
 impl Merge {
-    /// Reads as many runs at once as memory allows, but at least 8, writing larger ones first
-    /// when there are more.
+    /// Reads as many runs at once as memory allows, but at least 8, or 2 when they have large rows,
+    /// writing larger ones first when there are more.
     pub fn new(
         schema: &SchemaRef,
         mut runs: Vec<Run>,
@@ -488,13 +531,17 @@ impl Merge {
         space: &Space,
     ) -> Result<Self> {
         let mut held = space.hold();
-        let mut together = runs.len().clamp(8, OPEN);
-        while !held.set(together * 2 * PIECE_BYTES) {
-            if together == 8 {
-                held.need(runs.len().min(8) * 2 * PIECE_BYTES)?;
+        // A batch of each run with its keys.
+        let widest = runs.iter().map(|run| run.widest).max().unwrap_or(0);
+        let each = 2 * widest.max(PIECE_BYTES);
+        let least = (16 * PIECE_BYTES / each).clamp(2, 8);
+        let mut together = runs.len().clamp(least, OPEN);
+        while !held.set(together * each) {
+            if together == least {
+                held.need(runs.len().min(least) * each)?;
                 break;
             }
-            together = (together / 2).max(8);
+            together = (together / 2).max(least);
         }
         while runs.len() > together {
             // The last pass reads `together` runs, so the first ones take only what is too many.

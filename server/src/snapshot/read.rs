@@ -605,8 +605,8 @@ impl ColumnFile {
         (batch, row * batch.min(most))
     }
 
-    /// The most bytes of one row in a page of these columns. Pages have about as many bytes, so where rows
-    /// are large they have few.
+    /// The most bytes of one row in a page of these columns, decoded. Pages have about as many bytes, so
+    /// where rows are large they have few.
     fn row_bytes(&self, columns: &[usize], rows: &[Range<usize>]) -> usize {
         let descriptor = self.metadata.parquet_schema();
         let metadata = self.metadata.metadata();
@@ -618,6 +618,7 @@ impl ColumnFile {
             .filter(|leaf| roots.contains(&descriptor.get_column_root_idx(*leaf)));
         let mut bytes = 0;
         for leaf in leaves {
+            let width = width(&descriptor.column(leaf));
             let (mut first, mut most) = (0, 0);
             for (at, group) in metadata.row_groups().iter().enumerate() {
                 let own = first..first + group.num_rows() as usize;
@@ -631,6 +632,9 @@ impl ColumnFile {
                     most = most.max(size.div_ceil(own.len()));
                     continue;
                 };
+                // What the texts of each page take when they are decoded. One that repeats itself is
+                // stored in a hundredth of that.
+                let texts = pages.unencoded_byte_array_data_bytes();
                 let pages = pages.page_locations();
                 for (place, page) in pages.iter().enumerate() {
                     let next = pages
@@ -639,8 +643,10 @@ impl ColumnFile {
                     let from = page.first_row_index as usize;
                     let to = next.unwrap_or(own.len());
                     if from < to && meet(&(own.start + from..own.start + to), rows) {
-                        let size = page.compressed_page_size.max(0) as usize;
-                        most = most.max(size.div_ceil(to - from));
+                        let text = texts.and_then(|texts| texts.get(place)).copied();
+                        let text = text.unwrap_or(0).max(0) as usize;
+                        let size = text.max(page.compressed_page_size.max(0) as usize);
+                        most = most.max(size.div_ceil(to - from) + width);
                     }
                 }
             }
@@ -696,6 +702,16 @@ impl ColumnFile {
 
 /// The rows of each page, and the smallest and largest value of each column in it.
 pub(crate) type PageBounds = (Vec<Range<usize>>, Vec<(ArrayRef, ArrayRef)>);
+
+/// Bytes of each value of a column beside its text.
+fn width(column: &parquet::schema::types::ColumnDescriptor) -> usize {
+    match column.physical_type() {
+        Type::BOOLEAN => 1,
+        Type::INT32 | Type::FLOAT | Type::BYTE_ARRAY => 4,
+        Type::INT64 | Type::DOUBLE => 8,
+        Type::INT96 | Type::FIXED_LEN_BYTE_ARRAY => 16,
+    }
+}
 
 /// Whether some of the rows are in one of the ranges.
 fn meet(own: &Range<usize>, ranges: &[Range<usize>]) -> bool {

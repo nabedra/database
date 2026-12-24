@@ -24,6 +24,10 @@ regex = { version = "=1.13.1", default-features = false, features = ["std", "per
 serde = { version = "=1.0.229", default-features = false, features = ["derive", "std"] }
 sha2 = { version = "=0.11.1", default-features = false }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Sending temporary files to the disk as they are written.
+libc = "=0.2.191"
+
 [dev-dependencies]
 # The examples exchange tables with DuckDB and expressions with PySpark.
 parquet = { version = "=60.1.0", default-features = false, features = ["arrow"] }

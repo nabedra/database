@@ -6,14 +6,20 @@ use crate::{Error, Resource, Result};
 
 /// The memory of a query. Operators ask before they grow.
 ///
-/// There are two questions, so that a query with little memory is slow and doesn't stop. What can go to
+/// There are three questions, so that a query with little memory is slow and doesn't stop. What can go to
 /// the disk asks with `grow`. What can't, such as the batches in work, asks with `need`: it gets what
-/// `grow` leaves free, and a refusal ends the query.
+/// `grow` leaves free, and a refusal ends the query. An operator that was refused asks for `little`, so
+/// that it doesn't write each batch to a file of its own. There can be many of them, so that leaves a part
+/// for `need` as well.
 pub trait Memory: Send + Sync {
     /// Whether the operator can hold this many bytes more. After `false` it uses temporary disk.
     fn grow(&self, bytes: usize) -> bool;
     /// Holds this many bytes more, or says with [`Error::Resources`] what the query had.
     fn need(&self, bytes: usize) -> Result<()>;
+    /// Whether an operator that has next to nothing can hold this many bytes more.
+    fn little(&self, bytes: usize) -> bool {
+        self.need(bytes).is_ok()
+    }
     /// Gives back bytes that were granted.
     fn shrink(&self, bytes: usize);
 }
@@ -144,10 +150,17 @@ impl Held {
         Ok(())
     }
 
-    /// As `set`, but a little is taken even when nothing is left for `grow`. Without it an operator would
-    /// write each batch to a file of its own, and reading thousands of files takes longer.
+    /// As `set`, but a little can be taken even when nothing is left for `grow`. Reading thousands of files
+    /// with a batch in each takes longer.
     pub(super) fn reach(&mut self, bytes: usize) -> bool {
-        self.set(bytes) || bytes <= LEAST && self.need(bytes).is_ok()
+        if self.set(bytes) {
+            return true;
+        }
+        let little = bytes <= LEAST && self.memory.little(bytes - self.bytes);
+        if little {
+            self.bytes = bytes;
+        }
+        little
     }
 
     pub fn bytes(&self) -> usize {

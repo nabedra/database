@@ -22,6 +22,8 @@ const PIECE: u64 = 8 << 20;
 const APART: u64 = 256 << 20;
 /// How long a query waits for memory that others hold, when it can't go on without it.
 const WAIT: Duration = Duration::from_secs(30);
+/// How long it waits for memory that its own threads hold.
+const WAIT_OWN: Duration = Duration::from_secs(5);
 
 /// The memory of one query. It can hold its own grant, and more while the worker has it.
 ///
@@ -30,6 +32,7 @@ const WAIT: Duration = Duration::from_secs(30);
 pub(super) struct Budget {
     scheduler: ResourceScheduler,
     node: u64,
+    threads: u64,
     limit: u64,
     /// All that the process can have.
     process: u64,
@@ -48,6 +51,14 @@ impl Drop for Budget {
 
 /// The most memory of a short read. One that needs more runs again as a long one.
 const SHORT_LIMIT: u64 = 256 << 20;
+
+/// The three questions of [`Memory`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Ask {
+    Grow,
+    Little,
+    Need,
+}
 
 /// Why memory was refused.
 enum Refused {
@@ -85,6 +96,7 @@ impl Budget {
         Arc::new(Self {
             scheduler: pool.scheduler().clone(),
             node: 0,
+            threads,
             limit: task.saturating_mul(threads).min(most).max(own),
             process: resources.memory_limit_bytes,
             headroom: apart + task.min(working / 16),
@@ -130,12 +142,17 @@ impl Budget {
 }
 
 impl Budget {
-    fn ask(&self, bytes: u64, needed: bool) -> std::result::Result<(), Refused> {
+    fn ask(&self, bytes: u64, ask: Ask) -> std::result::Result<(), Refused> {
+        let needed = ask == Ask::Need;
         let mut state = self.state();
         let used = state.used.checked_add(bytes).ok_or(Refused::Limit)?;
-        let (limit, headroom) = match needed {
-            true => (self.limit, self.apart),
-            false => (self.limit - self.limit / 4, self.headroom),
+        let (limit, headroom) = match ask {
+            Ask::Need => (self.limit, self.apart),
+            Ask::Little => (
+                self.limit - self.limit / 8,
+                self.headroom.midpoint(self.apart),
+            ),
+            Ask::Grow => (self.limit - self.limit / 4, self.headroom),
         };
         if used > limit {
             return Err(Refused::Limit);
@@ -156,12 +173,12 @@ impl Budget {
         if used > total {
             let missing = used - total;
             let piece = missing.max(PIECE).min(self.limit - total);
-            let ask = |bytes| {
+            let charge = |bytes| {
                 let scheduler = &self.scheduler;
                 scheduler.charge_memory_with_headroom(self.node, bytes, headroom)
             };
-            let charge = ask(piece).or_else(|error| match needed && missing < piece {
-                true => ask(missing),
+            let charge = charge(piece).or_else(|error| match needed && missing < piece {
+                true => charge(missing),
                 false => Err(error),
             });
             state.more.push(charge.map_err(|_| Refused::Worker)?);
@@ -174,11 +191,15 @@ impl Budget {
 
 impl Memory for Budget {
     fn grow(&self, bytes: usize) -> bool {
-        self.ask(bytes as u64, false).is_ok()
+        self.ask(bytes as u64, Ask::Grow).is_ok()
+    }
+
+    fn little(&self, bytes: usize) -> bool {
+        self.ask(bytes as u64, Ask::Little).is_ok()
     }
 
     fn need(&self, bytes: usize) -> Result<()> {
-        self.wait_for(bytes as u64, false)
+        self.wait_for(bytes as u64)
     }
 
     fn shrink(&self, bytes: usize) {
@@ -195,17 +216,19 @@ impl Memory for Budget {
 }
 
 impl Budget {
-    /// Takes memory that the query can't go on without. With `others` it also waits for what other
-    /// threads of the same query have.
-    fn wait_for(&self, bytes: u64, others: bool) -> Result<()> {
+    /// Takes memory that the query can't go on without. It waits for what other queries have, and for a
+    /// moment for what other threads of the same query have, which end a batch or a file meanwhile.
+    fn wait_for(&self, bytes: u64) -> Result<()> {
         let started = nabedra_rt::time::now_std();
         loop {
-            let Err(refused) = self.ask(bytes, true) else {
+            let Err(refused) = self.ask(bytes, Ask::Need) else {
                 return Ok(());
             };
             let needed = self.state().used.saturating_add(bytes);
-            let late = !waits() || nabedra_rt::time::elapsed(started) > WAIT;
-            if matches!(refused, Refused::Limit) && (late || !others || bytes > self.limit) {
+            let waited = nabedra_rt::time::elapsed(started);
+            let late = !waits() || waited > WAIT;
+            let alone = self.threads == 1 || bytes > self.limit;
+            if matches!(refused, Refused::Limit) && (late || alone || waited > WAIT_OWN) {
                 return Err(Error::Resources {
                     what: Resource::Memory,
                     needed,
@@ -261,6 +284,14 @@ impl Tally {
 impl Memory for Tally {
     fn grow(&self, bytes: usize) -> bool {
         let granted = self.whole.grow(bytes);
+        if granted {
+            self.count(bytes as u64);
+        }
+        granted
+    }
+
+    fn little(&self, bytes: usize) -> bool {
+        let granted = self.whole.little(bytes);
         if granted {
             self.count(bytes as u64);
         }
@@ -351,7 +382,7 @@ impl Files {
 
     pub fn space(self: &Arc<Self>, bytes: usize) -> Result<FileSpace> {
         if !self.memory.grow(bytes) {
-            self.memory.wait_for(bytes as u64, true)?;
+            self.memory.need(bytes)?;
         }
         Ok(self.granted(bytes))
     }
@@ -394,6 +425,14 @@ impl Memory for Capped {
             return false;
         }
         true
+    }
+
+    fn little(&self, bytes: usize) -> bool {
+        let granted = self.whole.little(bytes);
+        if granted {
+            self.used.fetch_add(bytes, Ordering::Relaxed);
+        }
+        granted
     }
 
     fn need(&self, bytes: usize) -> Result<()> {
