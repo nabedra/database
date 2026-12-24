@@ -4,6 +4,7 @@
 #   nine                      the load, the nine heaviest queries alone, the errors, and a client that leaves
 #   sort, group, join, window the 20 queries of that kind, 4 at once
 #   little                    64 MiB for each task
+#   quick                     a quarter of the rows, alone, one heavy query for each kind of step
 # Needs cargo, Docker, Python 3.11 or later and about 70 GB of free disk. Arguments go to olap_memory.py.
 set -euo pipefail
 root=$(git rev-parse --show-toplevel)
@@ -14,6 +15,12 @@ for kind in sort group join window; do
   case "-$request-" in *"-$kind-"*) part=(--queries "$kind" --steps load,four) ;; esac
 done
 case "-$request-" in *-little-*) part=(--queries s01 --steps load,little --rows 8000000 --huge 500) ;; esac
+case "-$request-" in *-quick-*)
+  part=(--queries s11,s12,s14,g03,g05,g07,g13,g14,g16,j07,j08,j16,w05,w15,w17,w18,w19 --steps load,alone
+    --rows 10000000 --huge 1250) ;;
+esac
+trace=()
+case "-$request-" in *-trace-*) trace=(--env NABEDRA_MEMORY_TRACE=1) ;; esac
 
 if [ -n "${GITHUB_ACTIONS:-}" ]; then
   # The runner is used once. What it brings for other languages makes room for the data.
@@ -34,4 +41,4 @@ df -h "$work"
 nproc
 free -g
 PYTHONDONTWRITEBYTECODE=1 "$work/venv/bin/python" -u "$root/scripts/testing/olap_memory.py" \
-  --binary "$work/nabedra-db" --work "$work" --out "$root/evidence/olap-memory" "${part[@]}" "$@"
+  --binary "$work/nabedra-db" --work "$work" --out "$root/evidence/olap-memory" "${part[@]}" "${trace[@]}" "$@"
