@@ -104,6 +104,16 @@ def cases(t, df, con, spark_sql):
            ours(col.s.replace("a", "12:30").to_timestamp(errors="null")),
            "SELECT try_cast(replace(s, 'a', '12:30') AS TIMESTAMP) FROM t ORDER BY id",
            spark(F.expr("try_cast(replace(s, 'a', '12:30') AS TIMESTAMP)")))
+    yield ("round-decimal", "col.big.round() < col.big",
+           ours(col.big.round() < col.big), "SELECT CAST(round(big) AS DECIMAL(38, 10)) < big FROM t ORDER BY id",
+           spark(F.round("big") < F.col("big")))
+    yield ("error-before-filter", "a quotient, explode(col.tags), then a filter that removes the row that divides by 0",
+           lambda: t.with_columns(r=col.id / (col.id - 1)).explode(col.tags).where(col.id.to_float().ceil() > 1)
+           .select(col.r).to_arrow().column("r").to_pylist(),
+           "SELECT r FROM (SELECT id, id / (id - 1) AS r, unnest(tags) AS u FROM t) WHERE ceil(CAST(id AS DOUBLE)) > 1",
+           lambda: [r[0] for r in df.selectExpr("id", "tags", "id / (id - 1) AS r")
+                    .selectExpr("id", "r", "explode(tags) AS u").where("ceil(CAST(id AS DOUBLE)) > 1")
+                    .select("r").collect()])
     yield ("float32-literal", "t.where(col.h == 0.1)",
            lambda: [row.id for row in t.where(col.h == 0.1).collect()],
            "SELECT id FROM t WHERE h = 0.1::DOUBLE", lambda: [r[0] for r in df.where(F.col("h") == 0.1).select("id").collect()])

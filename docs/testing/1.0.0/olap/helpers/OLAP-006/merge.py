@@ -36,11 +36,16 @@ CAUSES = (
 EXACT = "no difference: our float total is the exact one and a reference's is not"
 RANKS = "the check's mistake: PySpark numbers rows with 32 bits, fixed by a cast to 64"
 TRACED = {
-    **dict.fromkeys([(18, 140), (21, 236), (49, 247), (69, 196), (101, 147), (134, 25), (141, 118), (153, 124),
+    **dict.fromkeys([(18, 140), (21, 236), (49, 247), (179, 233), (75, 151), (75, 203), (69, 196), (101, 147), (134, 25), (141, 118), (153, 124),
                      (153, 229), (166, 168), (166, 220), (171, 95), (192, 73), (196, 142)], EXACT),
     **dict.fromkeys([(134, 8), (151, 234), (168, 16)], RANKS),
-    **dict.fromkeys([(142, 55), (168, 238)], "no difference: an approximate count within the error it asks for"),
-    **dict.fromkeys([(141, 81), (188, 153)], "read as documented: inside a list too, empty values sort last"),
+    **dict.fromkeys([(9, 222), (142, 55), (168, 238)], "no difference: an approximate total within the error it asks for"),
+    **dict.fromkeys([(61, 42), (107, 42), (141, 81), (188, 153)],
+                    "read as documented: inside a list or a record too, empty values sort last"),
+    (10, 153): "to-float-suffix",
+    (63, 177): "round-keeps-decimal-type",
+    (56, 145): "PySpark's own: its optimizer does not work out what an offset leaves out, and answers nothing",
+    (195, 115): "error-before-filter",
     (119, 89): "the check's mistake: it cut a literal to float32 where atan2 keeps it a double, as PySpark does",
     (168, 136): "PySpark's own bug: it works a condition out before the types of a union, and shows the value after",
     (142, 174): "constant-correlation",
