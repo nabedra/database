@@ -30,8 +30,8 @@ MAX_CONNECTIONS = 24
 KEPT_IDLE = 4
 KEPT_SECONDS = 25.0
 SPARE_SECONDS = 1.0
-# How many requests are prepared in one turn of the loop. Each one takes about 0.1 ms.
-TURN_REQUESTS = 16
+# How many requests are prepared, or answers read, in one turn of the loop. Each takes a few tenths of a millisecond.
+TURN_REQUESTS = 8
 # Other tasks get a turn after this long. 10,000 rows take longer to read.
 _TURN = 0.002
 _LINE = 65_536
@@ -241,24 +241,27 @@ class _Shared:
         self.asked: dict[str, tuple[asyncio.Task[Any], list[None]]] = {}
         self.long = asyncio.Lock()
         self._started = 0
+        # What waits for a turn: answers to read, which go first, and requests to prepare.
+        self._answered: deque[asyncio.Future[None]] = deque()
         self._starting: deque[asyncio.Future[None]] = deque()
         self.last: set[asyncio.Task[None]] = set()
 
-    async def start(self) -> None:
-        """Thousands of requests at once are prepared in several turns of the loop, so that the other tasks go on."""
+    async def start(self, answered: bool = False) -> None:
+        """Thousands of requests at once are prepared, and their answers read, in several turns of the loop, so that the
+        other tasks go on."""
         if self._started == 0:
             self._loop.call_soon(self._more)
         if self._started < TURN_REQUESTS:
             self._started += 1
             return
         turn = self._loop.create_future()
-        self._starting.append(turn)
+        (self._answered if answered else self._starting).append(turn)
         await turn
 
     def _more(self) -> None:
         self._started = 0
-        while self._starting and self._started < TURN_REQUESTS:
-            turn = self._starting.popleft()
+        while (waiting := self._answered or self._starting) and self._started < TURN_REQUESTS:
+            turn = waiting.popleft()
             if not turn.done():
                 turn.set_result(None)
                 self._started += 1
@@ -422,6 +425,7 @@ class _AsyncTransport(_Transport):
             if answer.status != HTTPStatus.OK:
                 raise OSError(f"The proxy answered {answer.status}")
             made_secure = await loop.start_tls(transport, connection, self._tls_context, server_hostname=self._host)
+            assert made_secure is not None
             connection.connection_made(made_secure)
         except BaseException:
             transport.abort()
@@ -456,6 +460,7 @@ class _AsyncTransport(_Transport):
                         timeout: float) -> None:
         await self.send(answer, method, route, body, {**headers, "Accept-Encoding": "identity"}, timeout,
                         lambda status, headers: _MAX_BODY)
+        await self._here().start(answered=True)
 
     def _line(self) -> _Line:
         return _SharedLine(self)
