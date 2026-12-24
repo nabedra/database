@@ -1234,7 +1234,7 @@
     {"module": "nabedra", "symbol": "Column.lastDay", "kind": "method", "params": [], "returns": "Column<\"date\" | Null<K>>"},
     {"module": "nabedra", "symbol": "Column.le", "kind": "method", "params": [{"name": "other", "kind": "positional", "type": "Same<K, N>"}], "returns": "Column<\"bool\" | Null<K> | N>", "typeParams": ["N extends null = never"]},
     {"module": "nabedra", "symbol": "Column.length", "kind": "method", "params": [], "returns": "Column<\"int\" | Null<K>>"},
-    {"module": "nabedra", "symbol": "Column.listContains", "kind": "method", "params": [{"name": "value", "kind": "positional", "type": "LiteralOf<Full<I>> | Typed<AsKind<Family<Full<I>>> | N>"}], "returns": "Column<\"bool\" | Null<K> | N>", "typeParams": ["N extends null = never"]},
+    {"module": "nabedra", "symbol": "Column.listContains", "kind": "method", "params": [{"name": "value", "kind": "positional", "type": "LiteralOf<Full<I>> | Typed<AsKind<Family<Full<I>>> | N>"}], "returns": "Column<\"bool\" | Null<K> | Null<I> | N>", "typeParams": ["N extends null = never"]},
     {"module": "nabedra", "symbol": "Column.listGet", "kind": "method", "params": [{"name": "place", "kind": "positional", "type": "number | bigint | Typed<Whole | null>"}], "returns": "Column<I | null>"},
     {"module": "nabedra", "symbol": "Column.listLength", "kind": "method", "params": [], "returns": "Column<\"int\" | Null<K>>"},
     {"module": "nabedra", "symbol": "Column.ln", "kind": "method", "params": [], "returns": "Column<\"float\" | null>"},
