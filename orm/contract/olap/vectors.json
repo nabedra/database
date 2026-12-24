@@ -225,7 +225,7 @@
       "request": {
         "method": "POST",
         "path": "/v1/operations",
-        "body": "{\"request_id\":\"@request_id\",\"operation\":\"query.count\",\"payload\":{\"plan\":{\"version\":2,\"from\":{\"table\":\"00000000-0000-0000-0000-000000000010\"},\"steps\":[]}}}",
+        "body": "{\"request_id\":\"@request_id\",\"operation\":\"query.count\",\"payload\":{\"plan\":{\"version\":2,\"from\":{\"table\":\"00000000-0000-0000-0000-000000000010\",\"columns\":[\"id\",\"age\",\"active\"]},\"steps\":[]}}}",
         "headers": {
           "authorization": "Bearer fixture",
           "x-nabedra-database": "analytics-v1",
@@ -263,7 +263,7 @@
       "request": {
         "method": "POST",
         "path": "/v1/operations",
-        "body": "{\"request_id\":\"@request_id\",\"operation\":\"query.collect\",\"payload\":{\"plan\":{\"version\":2,\"from\":{\"table\":\"00000000-0000-0000-0000-000000000010\"},\"steps\":[{\"do\":\"where\",\"all\":[[\"ge\",[\"col\",1],[\"int\",\"9007199254740993\"]],[\"col\",2]]},{\"do\":\"select\",\"columns\":[[\"id\",[\"col\",0]],[\"age\",[\"col\",1]]]},{\"do\":\"sort\",\"by\":[[\"desc\",[\"col\",1]]]},{\"do\":\"limit\",\"rows\":2}]}}}",
+        "body": "{\"request_id\":\"@request_id\",\"operation\":\"query.collect\",\"payload\":{\"plan\":{\"version\":2,\"from\":{\"table\":\"00000000-0000-0000-0000-000000000010\",\"columns\":[\"id\",\"age\",\"active\"]},\"steps\":[{\"do\":\"where\",\"all\":[[\"ge\",[\"col\",1],[\"int\",\"9007199254740993\"]],[\"col\",2]]},{\"do\":\"select\",\"columns\":[[\"id\",[\"col\",0]],[\"age\",[\"col\",1]]]},{\"do\":\"sort\",\"by\":[[\"desc\",[\"col\",1]]]},{\"do\":\"limit\",\"rows\":2}]}}}",
         "headers": {
           "authorization": "Bearer fixture",
           "x-nabedra-database": "analytics-v1",
@@ -288,7 +288,7 @@
       "request": {
         "method": "POST",
         "path": "/v1/operations",
-        "body": "{\"request_id\":\"@request_id\",\"operation\":\"query.count\",\"payload\":{\"plan\":{\"version\":2,\"from\":{\"table\":\"00000000-0000-0000-0000-000000000010\"},\"steps\":[{\"do\":\"where\",\"all\":[[\"ge\",[\"col\",1],[\"int\",\"9007199254740993\"]],[\"col\",2]]},{\"do\":\"select\",\"columns\":[[\"id\",[\"col\",0]],[\"age\",[\"col\",1]]]},{\"do\":\"sort\",\"by\":[[\"desc\",[\"col\",1]]]},{\"do\":\"limit\",\"rows\":2}]}}}",
+        "body": "{\"request_id\":\"@request_id\",\"operation\":\"query.count\",\"payload\":{\"plan\":{\"version\":2,\"from\":{\"table\":\"00000000-0000-0000-0000-000000000010\",\"columns\":[\"id\",\"age\",\"active\"]},\"steps\":[{\"do\":\"where\",\"all\":[[\"ge\",[\"col\",1],[\"int\",\"9007199254740993\"]],[\"col\",2]]},{\"do\":\"select\",\"columns\":[[\"id\",[\"col\",0]],[\"age\",[\"col\",1]]]},{\"do\":\"sort\",\"by\":[[\"desc\",[\"col\",1]]]},{\"do\":\"limit\",\"rows\":2}]}}}",
         "headers": {
           "authorization": "Bearer fixture",
           "x-nabedra-database": "analytics-v1",
@@ -308,7 +308,7 @@
       "request": {
         "method": "POST",
         "path": "/v1/operations",
-        "body": "{\"request_id\":\"@request_id\",\"operation\":\"query.explain\",\"payload\":{\"plan\":{\"version\":2,\"from\":{\"table\":\"00000000-0000-0000-0000-000000000010\"},\"steps\":[{\"do\":\"where\",\"all\":[[\"ge\",[\"col\",1],[\"int\",\"9007199254740993\"]],[\"col\",2]]},{\"do\":\"select\",\"columns\":[[\"id\",[\"col\",0]],[\"age\",[\"col\",1]]]},{\"do\":\"sort\",\"by\":[[\"desc\",[\"col\",1]]]},{\"do\":\"limit\",\"rows\":2}]}}}",
+        "body": "{\"request_id\":\"@request_id\",\"operation\":\"query.explain\",\"payload\":{\"plan\":{\"version\":2,\"from\":{\"table\":\"00000000-0000-0000-0000-000000000010\",\"columns\":[\"id\",\"age\",\"active\"]},\"steps\":[{\"do\":\"where\",\"all\":[[\"ge\",[\"col\",1],[\"int\",\"9007199254740993\"]],[\"col\",2]]},{\"do\":\"select\",\"columns\":[[\"id\",[\"col\",0]],[\"age\",[\"col\",1]]]},{\"do\":\"sort\",\"by\":[[\"desc\",[\"col\",1]]]},{\"do\":\"limit\",\"rows\":2}]}}}",
         "headers": {
           "authorization": "Bearer fixture",
           "x-nabedra-database": "analytics-v1",
@@ -348,7 +348,7 @@
       "request": {
         "method": "POST",
         "path": "/v1/operations",
-        "body": "{\"request_id\":\"@request_id\",\"operation\":\"query.collect\",\"payload\":{\"plan\":{\"version\":2,\"from\":{\"table\":\"00000000-0000-0000-0000-000000000010\"},\"steps\":[{\"do\":\"select\",\"columns\":[[\"id\",[\"col\",0]],[\"age\",[\"col\",1]]]},{\"do\":\"sort\",\"by\":[[\"asc\",[\"col\",1]]]}]}}}",
+        "body": "{\"request_id\":\"@request_id\",\"operation\":\"query.collect\",\"payload\":{\"plan\":{\"version\":2,\"from\":{\"table\":\"00000000-0000-0000-0000-000000000010\",\"columns\":[\"id\",\"age\",\"active\"]},\"steps\":[{\"do\":\"select\",\"columns\":[[\"id\",[\"col\",0]],[\"age\",[\"col\",1]]]},{\"do\":\"sort\",\"by\":[[\"asc\",[\"col\",1]]]}]}}}",
         "headers": {
           "authorization": "Bearer fixture",
           "x-nabedra-database": "analytics-v1",
@@ -373,7 +373,7 @@
       "request": {
         "method": "POST",
         "path": "/v1/operations",
-        "body": "{\"request_id\":\"@request_id\",\"operation\":\"query.collect\",\"payload\":{\"plan\":{\"version\":2,\"from\":{\"table\":\"00000000-0000-0000-0000-000000000010\"},\"steps\":[{\"do\":\"where\",\"all\":[[\"ge\",[\"col\",1],[\"int\",\"9007199254740993\"]]]},{\"do\":\"select\",\"columns\":[[\"active\",[\"col\",2]],[\"people\",[\"count_rows\"]],[\"total_age\",[\"sum\",[\"col\",1]]],[\"mean_age\",[\"avg\",[\"col\",1]]],[\"first_id\",[\"min\",[\"col\",0]]],[\"oldest\",[\"max\",[\"col\",1]]]]},{\"do\":\"sort\",\"by\":[[\"desc\",[\"col\",2]]]},{\"do\":\"limit\",\"rows\":2}]}}}",
+        "body": "{\"request_id\":\"@request_id\",\"operation\":\"query.collect\",\"payload\":{\"plan\":{\"version\":2,\"from\":{\"table\":\"00000000-0000-0000-0000-000000000010\",\"columns\":[\"id\",\"age\",\"active\"]},\"steps\":[{\"do\":\"where\",\"all\":[[\"ge\",[\"col\",1],[\"int\",\"9007199254740993\"]]]},{\"do\":\"select\",\"columns\":[[\"active\",[\"col\",2]],[\"people\",[\"count_rows\"]],[\"total_age\",[\"sum\",[\"col\",1]]],[\"mean_age\",[\"avg\",[\"col\",1]]],[\"first_id\",[\"min\",[\"col\",0]]],[\"oldest\",[\"max\",[\"col\",1]]]]},{\"do\":\"sort\",\"by\":[[\"desc\",[\"col\",2]]]},{\"do\":\"limit\",\"rows\":2}]}}}",
         "headers": {
           "authorization": "Bearer fixture",
           "x-nabedra-database": "analytics-v1",
@@ -402,7 +402,7 @@
       "request": {
         "method": "POST",
         "path": "/v1/operations",
-        "body": "{\"request_id\":\"@request_id\",\"operation\":\"query.collect\",\"payload\":{\"plan\":{\"version\":2,\"from\":{\"table\":\"00000000-0000-0000-0000-000000000010\"},\"steps\":[{\"do\":\"select\",\"columns\":[[\"people\",[\"count_rows\"]],[\"total_age\",[\"sum\",[\"col\",1]]],[\"mean_age\",[\"avg\",[\"col\",1]]],[\"first_id\",[\"min\",[\"col\",0]]]]}]}}}",
+        "body": "{\"request_id\":\"@request_id\",\"operation\":\"query.collect\",\"payload\":{\"plan\":{\"version\":2,\"from\":{\"table\":\"00000000-0000-0000-0000-000000000010\",\"columns\":[\"id\",\"age\",\"active\"]},\"steps\":[{\"do\":\"select\",\"columns\":[[\"people\",[\"count_rows\"]],[\"total_age\",[\"sum\",[\"col\",1]]],[\"mean_age\",[\"avg\",[\"col\",1]]],[\"first_id\",[\"min\",[\"col\",0]]]]}]}}}",
         "headers": {
           "authorization": "Bearer fixture",
           "x-nabedra-database": "analytics-v1",
@@ -429,7 +429,7 @@
       "request": {
         "method": "POST",
         "path": "/v1/operations",
-        "body": "{\"request_id\":\"@request_id\",\"operation\":\"query.collect\",\"payload\":{\"plan\":{\"version\":2,\"from\":{\"table\":\"00000000-0000-0000-0000-000000000010\"},\"steps\":[{\"do\":\"where\",\"all\":[[\"ge\",[\"col\",1],[\"int\",\"9007199254740993\"]],[\"col\",2]]},{\"do\":\"select\",\"columns\":[[\"id\",[\"col\",0]],[\"age\",[\"col\",1]]]},{\"do\":\"sort\",\"by\":[[\"desc\",[\"col\",1]]]},{\"do\":\"limit\",\"rows\":2}]}}}",
+        "body": "{\"request_id\":\"@request_id\",\"operation\":\"query.collect\",\"payload\":{\"plan\":{\"version\":2,\"from\":{\"table\":\"00000000-0000-0000-0000-000000000010\",\"columns\":[\"id\",\"age\",\"active\"]},\"steps\":[{\"do\":\"where\",\"all\":[[\"ge\",[\"col\",1],[\"int\",\"9007199254740993\"]],[\"col\",2]]},{\"do\":\"select\",\"columns\":[[\"id\",[\"col\",0]],[\"age\",[\"col\",1]]]},{\"do\":\"sort\",\"by\":[[\"desc\",[\"col\",1]]]},{\"do\":\"limit\",\"rows\":2}]}}}",
         "headers": {
           "authorization": "Bearer fixture",
           "x-nabedra-database": "analytics-v1",

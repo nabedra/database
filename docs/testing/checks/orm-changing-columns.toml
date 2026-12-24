@@ -1,0 +1,23 @@
+id = "orm-changing-columns"
+module = "orm-python"
+kinds = ["R", "D"]
+guarantees = ["ORM-G02"]
+scenarios = []
+tiers = ["T1"]
+# Programs in both languages keep their models while another one changes the columns of the tables.
+command = ["bash", "-euc", '''
+target=${CARGO_TARGET_DIR:-server/target}
+npm ci --prefix orm/typescript --no-audit --no-fund
+npm run build --prefix orm/typescript
+work=$(mktemp -d)
+for engine in olap oltp; do
+  cargo build --locked --release --manifest-path server/Cargo.toml --no-default-features --features "$engine" --bin nabedra-db
+  cp "$target/release/nabedra-db" "$work/nabedra-db-$engine"
+  python3 scripts/testing/realenv/changing_columns.py journey --engine "$engine" --binary "$work/nabedra-db-$engine" --directory "$work/$engine"
+done
+''']
+cwd = "."
+timeout_s = 3600
+needs = ["node", "python-orm"]
+result_parser = "exit-code"
+env = { CARGO_PROFILE_RELEASE_LTO = "off", CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "16" }

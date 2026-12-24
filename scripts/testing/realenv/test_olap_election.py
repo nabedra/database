@@ -199,7 +199,7 @@ class ElectionCluster(LocalCluster):
             for door in self.worker_doors:
                 door.gates[identity] = gate
         try:
-            accepted = db.submit("query.collect", plan(table_id, *steps), request_id=identity)
+            accepted = db.submit("query.collect", plan(table.describe(), *steps), request_id=identity)
             assert accepted.run_id == run and accepted.request_id == identity
             assert gate.entered.wait(15), "accepted read never attempted real shard work"
             require_pending(accepted)

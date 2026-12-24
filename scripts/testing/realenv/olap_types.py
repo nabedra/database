@@ -487,7 +487,7 @@ def journey(args):
 
         cluster.restart()
         assert client("table.describe", {"name": "everything"}) == table
-        everything = {"version": 2, "from": {"table": table["id"]}, "steps": []}
+        everything = {"version": 2, "from": {"table": table["id"], "columns": names}, "steps": []}
         counted = client("query.count", {"plan": everything})
         assert counted == count, (counted, count)
         key = ["col", names.index("id")]

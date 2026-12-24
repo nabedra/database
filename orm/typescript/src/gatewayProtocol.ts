@@ -104,8 +104,9 @@ function files(value: JsonObject, badRows: readonly unknown[]): void {
 function source({ from, steps }: JsonObject): void {
   requireProtocol(isJsonObject(from))
   if (Object.hasOwn(from, "table")) {
-    fields(from, ["table"])
+    fields(from, ["table", "columns"])
     identity(from.table)
+    names(from.columns)
   } else {
     fields(from, ["files", "format", "columns", "bad_rows"])
     files(from, ["stop", "skip", "keep"])

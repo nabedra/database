@@ -1006,7 +1006,7 @@ mod tests {
         pub(super) select: Option<&'static [&'static str]>,
         pub(super) limit: Option<usize>,
     }
-    const COLUMNS: [&str; 4] = ["id", "category", "price", "name"];
+    const COLUMNS: &[&str] = &["id", "category", "price", "name"];
     pub(super) fn price(row: &Row) -> f64 {
         match row["price"] {
             Scalar::Float64(price) => price,
@@ -1035,7 +1035,7 @@ mod tests {
                     .collect();
                 steps.push(json!({"do":"select","columns":columns}));
             }
-            plan(table, json!(steps))
+            plan(table, COLUMNS, json!(steps))
         }
         fn answer(&self, rows: &[Row]) -> Vec<Row> {
             let mut rows: Vec<Row> = rows.iter().filter(|r| (self.matches)(r)).cloned().collect();
@@ -1078,6 +1078,7 @@ mod tests {
     async fn reject_mixed_predicate(app: &axum::Router, table: Uuid) {
         let payload = plan(
             table,
+            COLUMNS,
             json!([{"do":"where","all":[["gt",["col",2],["text","1"]]]}]),
         );
         let body = json!({"request_id":nabedra_rt::ids::uuid_v4(),"operation":"query.collect","payload":payload});

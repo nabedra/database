@@ -347,6 +347,7 @@ register = "docs/testing/guarantees/orm.md"
 paths = [
   "orm/python/**",
   "orm/contract/**",
+  "scripts/testing/realenv/changing_columns.*",
   "orm/api-manifest.json",
   "scripts/testing/api_manifest.py",
   "scripts/testing/test_api_manifest.py",

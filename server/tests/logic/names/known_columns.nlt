@@ -1,0 +1,52 @@
+# name: names/known_columns
+
+# A program knows some columns of a table in an order of its own. Positions count in that list.
+
+statement ok
+{"op":"table.create","name":"t","columns":[["id","int"],["a","int"],["b","int"],["c","text"]],"key":"id","format":"parquet"}
+
+statement ok
+{"op":"table.insert_many","table":"t","columns":["id","a","b","c"],"values":[[1,2,3],[10,20,30],[7,7,8],["x","y","z"]]}
+
+# Without a select, the answer has the columns the program knows, and no more.
+query nosort
+{"op":"query.collect","table":"t","columns":["c","b","id"],"steps":[{"do":"sort","by":[["asc",["col",2]]]}]}
+----
+x	7	1
+y	7	2
+z	8	3
+
+query nosort
+{"op":"query.collect","table":"t","columns":["b"],"steps":[{"do":"sort","by":[["desc",["col",0]]]},{"do":"limit","rows":1}]}
+----
+8
+
+query nosort
+{"op":"query.count","table":"t","columns":["b","a"],"steps":[{"do":"where","all":[["ge",["col",1],["int","20"]]]}]}
+----
+2
+
+query nosort
+{"op":"query.count","table":"t","columns":["b","a"],"steps":[{"do":"where","all":[["ge",["col",0],["int","20"]]]}]}
+----
+0
+
+# The key is found by its name too.
+query nosort
+{"op":"query.collect","table":"t","columns":["c","id"],"steps":[{"do":"where","all":[["eq",["col",1],["int","3"]]]}]}
+----
+z	3
+
+# A column that is gone is refused by name, also when no step uses it.
+statement error the table "
+{"op":"query.count","table":"t","columns":["id","gone"],"steps":[]}
+
+statement error " has no column "gone", which the program that asks knows. Take it out of its model
+{"op":"query.collect","table":"t","columns":["id","gone","a"],"steps":[{"do":"select","columns":[["id",["col",0]]]}]}
+
+statement error " has no column "gone"
+{"op":"query.explain","table":"t","columns":["gone"],"steps":[]}
+
+# The table has a fourth column, and this program doesn't know it.
+statement error validation_error
+{"op":"query.collect","table":"t","columns":["id","a","b"],"steps":[{"do":"select","columns":[["c",["col",3]]]}]}

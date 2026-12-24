@@ -159,9 +159,10 @@ async fn write<B: ObjectStore + 'static, S: Store<B>>(
 ) -> Result<Exported, ProtocolError> {
     let table = Arc::new(pin.snapshot().descriptor.clone());
     let plan = PlanText::parse(&format!(
-        r#"{{"version":{},"from":{{"table":"{}"}},"steps":[]}}"#,
+        r#"{{"version":{},"from":{{"table":"{}","columns":{}}},"steps":[]}}"#,
         nabedra_protocol::plan::PLAN_VERSION,
         payload.table_id,
+        serde_json::to_string(&table.schema.keys().collect::<Vec<_>>()).expect("names are JSON"),
     ))?;
     let asked = Asked::new(store, pool, plan, std::slice::from_ref(pin), others).await?;
     let fit = Fit::new(Arc::clone(&table), &asked.columns()?)?;

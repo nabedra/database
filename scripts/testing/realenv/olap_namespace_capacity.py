@@ -248,10 +248,10 @@ def verify_rows(cluster, db, table_id, retries):
     count = handle.count()
     assert type(count) is int and count == WRITE_ROWS, count
     assert [vars(row) for row in handle.order_by(col.id)] == [{"id": key} for key in range(WRITE_ROWS)]
-    count, _ = successful_request(cluster, "query.count", plan(table_id), retries)
+    count, _ = successful_request(cluster, "query.count", plan(handle.describe()), retries)
     assert count == WRITE_ROWS, count
     aggregate, _ = successful_request(cluster, "query.collect", plan(
-        table_id, {"do": "select", "columns": [["total", ["count_rows"]]]},
+        handle.describe(), {"do": "select", "columns": [["total", ["count_rows"]]]},
     ), retries)
     assert aggregate == {"columns": [["total", "int"]], "values": [[WRITE_ROWS]], "next": None}, aggregate
 

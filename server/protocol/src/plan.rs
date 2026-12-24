@@ -6,6 +6,7 @@
 use crate::{
     check::{Schemas, TypedPlan},
     functions::Function,
+    protocol::{MAX_SCHEMA_COLUMNS, TableDescriptor},
     types::{ColumnType, Typed, shorten},
     values,
 };
@@ -92,8 +93,33 @@ pub struct Plan {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Source {
-    Table(Uuid),
+    Table(KnownTable),
     Files(Files),
+}
+
+/// A table with the columns that the program knows, in the program's order. Positions in the plan count
+/// in this list, so what others add to the table, drop from it or move in it changes no position.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnownTable {
+    pub id: Uuid,
+    pub columns: Vec<String>,
+}
+
+impl KnownTable {
+    /// Where each column is in the table as it is now.
+    pub fn places(&self, table: &TableDescriptor) -> Result<Vec<usize>> {
+        let place = |name: &String| {
+            table.schema.position(name).ok_or_else(|| {
+                PlanError::new(format!(
+                    "the table \"{}\" has no column \"{}\", which the program that asks knows. Take \
+                     it out of its model, or open the table again if it has none",
+                    shorten(&table.name),
+                    shorten(name)
+                ))
+            })
+        };
+        self.columns.iter().map(place).collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -276,8 +302,8 @@ impl Plan {
     pub fn tables(&self) -> BTreeSet<Uuid> {
         let mut found = BTreeSet::new();
         self.visit(&mut |source| {
-            if let Source::Table(id) = source {
-                found.insert(*id);
+            if let Source::Table(table) = source {
+                found.insert(table.id);
             }
         });
         found
@@ -531,6 +557,25 @@ fn choose<T: Copy>(json: Json, what: &str, choices: &[(&str, T)]) -> Result<T> {
     wrong(format!("{what} is one of {}, not {json}", names.join(", ")))
 }
 
+/// The names of the columns that a program knows of a table.
+fn known_columns(json: Json) -> Result<Vec<String>> {
+    let names = json
+        .list("\"columns\"")?
+        .into_iter()
+        .map(|name| name.text("the name of a column"))
+        .collect::<Result<Vec<_>>>()?;
+    if names.is_empty() || names.len() > MAX_SCHEMA_COLUMNS {
+        return wrong(format!(
+            "\"columns\" has the 1 to {MAX_SCHEMA_COLUMNS} columns that the program knows"
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    match names.iter().find(|name| !seen.insert(*name)) {
+        Some(name) => wrong(format!("\"columns\" has \"{}\" twice", shorten(name))),
+        None => Ok(names),
+    }
+}
+
 struct Reader {
     steps: usize,
     expressions: usize,
@@ -561,18 +606,22 @@ impl Reader {
     fn from(json: Json) -> Result<Source> {
         let mut object = Fields::new(json, "\"from\"")?;
         if let Some(table) = object.optional("table") {
+            let columns = object.required("columns")?;
             object.end()?;
             let text = table.text("\"table\"")?;
-            return Uuid::parse_str(&text)
+            let id = Uuid::parse_str(&text)
                 .ok()
                 .filter(|_| text.len() == 36)
-                .map(Source::Table)
                 .ok_or_else(|| {
                     PlanError::new(format!("\"{}\" isn't the ID of a table", shorten(&text)))
-                });
+                })?;
+            let columns = known_columns(columns)?;
+            return Ok(Source::Table(KnownTable { id, columns }));
         }
         let Some(path) = object.optional("files") else {
-            return wrong("\"from\" is {\"table\": id} or {\"files\": path, ...}");
+            return wrong(
+                "\"from\" is {\"table\": id, \"columns\": [name...]} or {\"files\": path, ...}",
+            );
         };
         let path = path.text("\"files\"")?;
         if path.is_empty() {

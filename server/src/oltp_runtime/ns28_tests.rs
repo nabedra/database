@@ -78,6 +78,8 @@ async fn refused(app: &Router, operation: &str, payload: Value) -> Value {
     reply["error"]["code"].clone()
 }
 
+const COLUMNS: &[&str] = &["id", "rank", "text", "active"];
+
 fn row(id: i64, rank: f64, text: &str) -> Value {
     json!({"id":id,"rank":rank,"text":text,"active":true})
 }
@@ -207,13 +209,14 @@ async fn o01_o03_o04_o07_o08_o10_pool_path_thirteen_operations_types_order_confl
 
         // O04: default key order, descending ties in ascending key order, top-k,
         // and/or/not filters, count with limit, signed zero equality.
-        let all = plan(&id, json!([keys()]));
+        let all = plan(&id, COLUMNS, json!([keys()]));
         assert_eq!(
             rows(&data(&app, "query.collect", all.clone()).await),
             json!([{"id":i64::MIN},{"id":-1},{"id":0},{"id":4},{"id":i64::MAX}])
         );
         let ordered = plan(
             &id,
+            COLUMNS,
             json!([{"do":"sort","by":[["desc",["col",1]]]}, {"do":"limit","rows":4}, keys()]),
         );
         assert_eq!(
@@ -222,6 +225,7 @@ async fn o01_o03_o04_o07_o08_o10_pool_path_thirteen_operations_types_order_confl
         );
         let filtered = plan(
             &id,
+            COLUMNS,
             json!([{"do":"where","all":[["ge",["col",0],["int","-1"]],
                 ["not",["or",["eq",["col",0],["int","4"]],["not",["col",3]]]]]},
                 {"do":"limit","rows":2}, keys()]),
@@ -233,6 +237,7 @@ async fn o01_o03_o04_o07_o08_o10_pool_path_thirteen_operations_types_order_confl
         assert_eq!(data(&app, "query.count", filtered).await, json!(2));
         let zero = plan(
             &id,
+            COLUMNS,
             json!([{"do":"where","all":[["eq",["col",1],["float",-0.0]]]}]),
         );
         assert_eq!(data(&app, "query.count", zero).await, json!(3));
@@ -272,7 +277,7 @@ async fn o01_o03_o04_o07_o08_o10_pool_path_thirteen_operations_types_order_confl
             data(&app, "table.delete", json!({"table_id":id,"key":3})).await,
             json!(false)
         );
-        let point = plan(&id, json!([{"do":"where","all":[["eq",["col",0],["int","-1"]]]}]));
+        let point = plan(&id, COLUMNS, json!([{"do":"where","all":[["eq",["col",0],["int","-1"]]]}]));
         let explanation = data(&app, "query.explain", point.clone()).await;
         assert!(
             explanation
@@ -323,7 +328,7 @@ async fn o01_o03_o04_o07_o08_o10_pool_path_thirteen_operations_types_order_confl
             Value::Null
         );
         assert_eq!(
-            data(&app, "query.count", plan(&id, json!([]))).await,
+            data(&app, "query.count", plan(&id, COLUMNS, json!([]))).await,
             json!(6)
         );
 
@@ -430,7 +435,7 @@ async fn o10_o21_pool_path_growth_past_old_row_and_byte_limits_survives_cold_res
             data(&app, "table.get", json!({"table_id":id,"key":100_000})).await,
             row(100_000, 5.0, &text)
         );
-        let all = plan(&id, json!([]));
+        let all = plan(&id, COLUMNS, json!([]));
         assert_eq!(data(&app, "query.count", all.clone()).await, json!(total));
         eprintln!("O21 full count after {} ms", nabedra_rt::time::elapsed(started).as_millis());
         // Every row comes once and in order, in parts that each fit in an answer.
@@ -454,13 +459,14 @@ async fn o10_o21_pool_path_growth_past_old_row_and_byte_limits_survives_cold_res
             data(
                 &app,
                 "query.count",
-                plan(&id, json!([{"do":"limit","rows":100_001}]))
+                plan(&id, COLUMNS, json!([{"do":"limit","rows":100_001}]))
             )
             .await,
             json!(100_001)
         );
         let range = plan(
             &id,
+            COLUMNS,
             json!([{"do":"where","all":[["ge",["col",0],["int","100000"]]]},
                 {"do":"limit","rows":3}, keys()]),
         );

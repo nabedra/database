@@ -139,7 +139,7 @@ async fn o12_u01_protected_index_management_uses_exact_catalog_job() {
         assert_eq!(admin(&app, nabedra_rt::ids::uuid_v4(), resume, stale).await.0, StatusCode::CONFLICT);
         assert_eq!(admin(&app, nabedra_rt::ids::uuid_v4(), resume, selector.clone()).await.0, StatusCode::TOO_MANY_REQUESTS);
 
-        let query = plan(&table, json!([{"do":"where","all":[["eq",["col",1],["int","7"]]]},
+        let query = plan(&table, &["id", "category", "label"], json!([{"do":"where","all":[["eq",["col",1],["int","7"]]]},
             {"do":"select","columns":[["id",["col",0]],["label",["col",2]]]}]));
         assert!(!data(&app, "query.explain", query.clone()).await.as_str().unwrap().contains("by_category"));
         data(&app, "table.update", json!({"table_id":table,"key":1,"values":{"label":"updated"}})).await;
@@ -296,7 +296,7 @@ async fn d11_o12_index_status_during_ready_publication_is_never_outcome_unknown(
         assert_eq!(Some(closed.archive_evidence().txn), held_ready);
         let (code, observed) = admin(&app, nabedra_rt::ids::uuid_v4(), "storage.index.status", selector).await;
         assert_eq!((code, observed["data"]["state"].clone()), (StatusCode::OK, json!("ready")), "{observed}");
-        let query = plan(&table, json!([{"do":"where","all":[["eq",["col",1],["int","7"]]]},
+        let query = plan(&table, &["id", "category", "label"], json!([{"do":"where","all":[["eq",["col",1],["int","7"]]]},
             {"do":"select","columns":[["id",["col",0]],["label",["col",2]]]}]));
         assert!(data(&app, "query.explain", query.clone()).await.as_str().unwrap().contains("by_category"));
         assert_eq!(answered(&data(&app, "query.collect", query).await), json!([{"id":1,"label":"one"}]));

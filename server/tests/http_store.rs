@@ -269,7 +269,7 @@ async fn api_reopens_persisted_partitions_and_preserves_query_and_batch_atomicit
         true,
     )
     .unwrap();
-    let plan = json!({"version":2,"from":{"table":table_id},"steps":[
+    let plan = json!({"version":2,"from":{"table":table_id,"columns":["id","rank","label"]},"steps":[
         {"do":"where","all":[["ge",["col",1],["int","1"]]]},
         {"do":"sort","by":[["desc",["col",1]],["asc",["col",0]]]},
         {"do":"limit","rows":3},
@@ -325,7 +325,7 @@ async fn api_reopens_persisted_partitions_and_preserves_query_and_batch_atomicit
     let (status, result) = request(
         &app,
         "query.count",
-        json!({"plan":{"version":2,"from":{"table":table_id},"steps":[]}}),
+        json!({"plan":{"version":2,"from":{"table":table_id,"columns":["id","rank","label"]},"steps":[]}}),
     )
     .await;
     assert_eq!(status, 200);

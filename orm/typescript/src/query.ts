@@ -1,13 +1,13 @@
 /** A question to the database, one step after another. */
 import type { Column, Columns, Condition, Flat, KindOf, Ordering, RowOf, RowShape, Shape, Typed } from "./column.js"
-import { ProtocolError } from "./errors.js"
+import { NotFoundError, ProtocolError, ValidationError } from "./errors.js"
 import {
   Expression, beyondOltp, bind, checkColumn, checkCondition, checkOrder, checkRow, declaredType, isPlainColumn, isUnfinished, label, orderWire, ownerOf,
   shapeEntries, unfinished, type Owner, type Why,
 } from "./expression.js"
 import { checkName, familyOf, inWords, shown, widest, type Family, type Kind, type ListKind, type Type } from "./kinds.js"
 import { closest, explainMissing, quoted, refuse, suggest } from "./mistakes.js"
-import { Plan, Step, baseStep, movedRefs, stepColumn, type Connection, type StepColumn, type TableDescription } from "./plan.js"
+import { Plan, Step, baseStep, fitted, movedRefs, stepColumn, type Connection, type StepColumn, type TableDescription } from "./plan.js"
 import { decodePage, readResult, rowsAsText, type Page, type ResultRow } from "./results.js"
 import { arrowBatchStream, arrowOf, batchStream, streamSnapshot, type BatchStream, type StreamOptions, type StreamSnapshot } from "./stream.js"
 import type { JsonObject } from "./transport.js"
@@ -358,7 +358,8 @@ export class Query<S extends Shape> implements AsyncIterable<Flat<RowOf<S>>> {
   async toArrow(): Promise<Uint8Array> {
     const state = checked(states.get(this)!)
     needsOlap(state, "toArrow()")
-    return arrowOf(state.connection.transport, run => retryMissing(async again => run(await planOf(state, again))))
+    return arrowOf(state.connection.transport, send =>
+      withTables(state.connection, [...state.plan.tables()], tables => send(planOf(state, tables))))
   }
 
   /**
@@ -384,21 +385,21 @@ export class Query<S extends Shape> implements AsyncIterable<Flat<RowOf<S>>> {
   stream(options: StreamOptions = {}): BatchStream<Flat<RowOf<S>>[]> {
     const state = checked(states.get(this)!)
     needsOlap(state, "stream()")
-    return batchStream<Flat<RowOf<S>>>(state.connection.transport, () => planOf(state, true), state.step.columns, options)
+    return batchStream<Flat<RowOf<S>>>(state.connection.transport, () => planOfStream(state), state.step.columns, options)
   }
 
   /** The same batches, each one as an Arrow IPC stream. */
   streamArrow(options: StreamOptions = {}): BatchStream<Uint8Array> {
     const state = checked(states.get(this)!)
     needsOlap(state, "streamArrow()")
-    return arrowBatchStream(state.connection.transport, () => planOf(state, true), options)
+    return arrowBatchStream(state.connection.transport, () => planOfStream(state), options)
   }
 
   /** One moment of this query, for several streams that each read a part of it. */
   streamSnapshot({ shards }: { shards: number }): StreamSnapshot {
     const state = checked(states.get(this)!)
     needsOlap(state, "streamSnapshot()")
-    return streamSnapshot(state.connection.transport, () => planOf(state, true), shards)
+    return streamSnapshot(state.connection.transport, () => planOfStream(state), shards)
   }
 }
 
@@ -463,12 +464,17 @@ function checked(state: State): State {
   return state
 }
 
-/** With `again` the tables are looked up first. A stream does so always, because it isn't asked for twice as other queries are. */
-async function planOf(state: State, again = false): Promise<JsonObject> {
-  const owners = [...state.plan.tables()]
-  const found = await Promise.all(owners.map(owner => state.connection.describe(owner, again)))
-  return { version: 2, ...state.plan.toWire(new Map(owners.map((owner, index): [Owner, TableDescription] => [owner, found[index]]))) }
+type Tables = ReadonlyMap<Owner, TableDescription>
+async function lookUp(connection: Connection, owners: readonly Owner[], again: boolean): Promise<Tables> {
+  const found = await Promise.all(owners.map(owner => connection.describe(owner, again)))
+  return new Map(owners.map((owner, index) => [owner, found[index]]))
 }
+
+const planOf = (state: State, tables: Tables): JsonObject => ({ version: 2, ...state.plan.toWire(tables) })
+
+/** The plan of a stream, which looks up its tables first, because it isn't asked for twice as other queries are. */
+const planOfStream = async (state: State): Promise<JsonObject> =>
+  planOf(state, await lookUp(state.connection, [...state.plan.tables()], true))
 
 export function wholeCount(data: unknown): bigint {
   if (typeof data === "bigint" && data >= 0n && data < 1n << 64n) return data
@@ -479,25 +485,24 @@ export function wholeCount(data: unknown): bigint {
 async function ask<T>(
   state: State, operation: string, options: Record<string, unknown>, decode: (data: unknown) => T, parse?: (body: Buffer) => unknown,
 ): Promise<T> {
-  const { transport, known } = checked(state).connection
-  const before = [...state.plan.tables()].some(known)
-  let changed = false
-  const part = (data: unknown): T => {
-    // A table with a column more than when this program asked for it answers with that column too.
-    const heads = operation === "query.collect" ? (data as { columns?: unknown } | null)?.columns : undefined
-    changed = before && Array.isArray(heads) && heads.length !== state.step.columns.length
-    return decode(data)
-  }
-  return retryMissing(async again => transport.request(operation, { plan: await planOf(state, again), ...options }, part, parse), () => changed)
+  const { connection } = checked(state)
+  return withTables(connection, [...state.plan.tables()],
+    tables => connection.transport.request(operation, { plan: planOf(state, tables), ...options }, decode, parse))
 }
 
-/** A table that was dropped and made again has another ID, and one that changed other columns, so ask for it once more before giving up. */
-export async function retryMissing<T>(run: (again: boolean) => Promise<T>, changed = () => false): Promise<T> {
+/** Send something about these tables. One that was dropped and made again has another ID, and gets one more try. */
+export async function withTables<T>(connection: Connection, owners: readonly Owner[], send: (tables: Tables) => Promise<T>): Promise<T> {
+  const known = owners.some(owner => connection.known(owner))
+  const tables = await lookUp(connection, owners, false)
   try {
-    return await run(false)
+    return await send(tables)
   } catch (error) {
-    if ((error as { code?: unknown }).code !== "not_found" && !changed()) throw error
-    return run(true)
+    if (!known || !(error instanceof NotFoundError || error instanceof ValidationError || error instanceof ProtocolError)) throw error
+    // When a model no longer fits its table, this says so better than the server can.
+    const now = await lookUp(connection, owners, true)
+    now.forEach((table, owner) => fitted(owner, table))
+    if (error instanceof ProtocolError || owners.every(owner => now.get(owner)!.id === tables.get(owner)!.id)) throw error
+    return send(now)
   }
 }
 

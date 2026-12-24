@@ -1216,6 +1216,7 @@ async fn o12_o19_native_index_closure_pitr_and_repeat_restore() {
                 "query.explain",
                 plan(
                     table_id,
+                    &["id", "value"],
                     json!([{"do":"where","all":[["eq",["col",1],["int","7"]]]},
                         {"do":"select","columns":[["id",["col",0]]]}]),
                 ),

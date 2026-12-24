@@ -663,17 +663,18 @@ class Database:
     def _forget(self) -> None:
         self._tables = {}
 
-    def _resolve(self, source: object) -> tuple[dict[str, object], list[object], bool]:
-        """The "from" of a plan, the step that fits a table to its model, and whether the table was already known."""
+    def _resolve(self, source: object) -> tuple[dict[str, object], bool]:
+        """The "from" of a plan, and whether the table was already known. Positions count in its columns."""
         from .table import Described, matched
 
         if isinstance(source, dict):
-            return source, [], False
+            return source, False
         if isinstance(source, Described):
-            return {'table': source.id}, [], False
+            return {'table': source.id, 'columns': list(source.scope.named)}, False
         model = cast('type[Model]', source)
         table, known = self._describe(cast(str, model.__table__))
-        return {'table': table.id}, matched(model, table), known
+        matched(model, table)
+        return {'table': table.id, 'columns': list(model.__columns__)}, known
 
     def _send(self, operation: str, payload: dict[str, object], decode: object) -> object:
         return self._transport.request(operation, payload, decode=decode)  # type: ignore[arg-type]

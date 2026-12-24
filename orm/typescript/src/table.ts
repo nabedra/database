@@ -6,7 +6,7 @@ import { checkName, encodeOptional, encodeValue, example, inWords, isInteger, pa
 import { quoted, refuse, suggest } from "./mistakes.js"
 import type { KeyOf } from "./model.js"
 import { Plan, baseStep, fitted, stepColumn, type Connection, type StepColumn, type TableDescription } from "./plan.js"
-import { Query, retryMissing, wholeCount } from "./query.js"
+import { Query, wholeCount, withTables } from "./query.js"
 import { decodeRow } from "./results.js"
 import { hasFields, isJsonObject, type JsonObject } from "./transport.js"
 
@@ -250,8 +250,8 @@ export class Table<S extends Shape> extends Query<S> {
   }
 
   #send<T>(operation: string, payload: JsonObject, decode: (data: unknown) => T): Promise<T> {
-    return retryMissing(async again => {
-      const table = await this.#connection.describe(this.#owner, again)
+    return withTables(this.#connection, [this.#owner], async tables => {
+      const table = tables.get(this.#owner)!
       fitted(this.#owner, table)
       return this.#connection.transport.request(operation, { table_id: table.id, ...payload }, decode)
     })

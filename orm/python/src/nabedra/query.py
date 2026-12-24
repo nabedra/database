@@ -9,7 +9,7 @@ from ._plan import JOIN, VALUE, Scope, Slot, Wire, bind, positions, sort_keys
 from ._types import PHRASES, Type, shown, widest
 from ._where import on_user_line, unknown_name
 from .columns import Column, Expression, Ordering, _unfinished, label, orderings, reference
-from .errors import NotFoundError, ProtocolError, QueryError
+from .errors import NotFoundError, ProtocolError, QueryError, ValidationError
 from .models import Model, Row
 
 if TYPE_CHECKING:
@@ -426,8 +426,8 @@ class Query(Generic[R]):
     # Asking for rows
     def _tree(self) -> tuple[dict[str, object], bool]:
         """The source and steps as the server reads them, and whether a table was already known."""
-        source, first, known = self._db._resolve(self._source)
-        steps: list[object] = [*first]
+        source, known = self._db._resolve(self._source)
+        steps: list[object] = []
         for step in self._steps:
             if isinstance(step, _Pair):
                 other, other_known = step.other._tree()
@@ -441,25 +441,19 @@ class Query(Generic[R]):
         return {"from": source, "steps": steps}, known
 
     def _ask(self, operation: str, decode: object, **more: object) -> object:
-        """Send the plan. A table that another program made again or changed gets one more try."""
+        """Send the plan. A table that another program made again gets one more try."""
         tree, known = self._tree()
-        changed = False
-
-        def part(data: object) -> object:
-            # A table with a column more than when this program asked for it answers with that column too.
-            nonlocal changed
-            heads = data.get("columns") if type(data) is dict and operation == "query.collect" else None
-            changed = type(heads) is list and len(heads) != len(self._scope.slots)
-            return cast("Callable[[object], object]", decode)(data)
-
         try:
-            return self._db._send(operation, {"plan": {"version": 2, **tree}, **more}, part)
-        except (NotFoundError, ProtocolError) as error:
-            if not known or isinstance(error, ProtocolError) and not changed:
+            return self._db._send(operation, {"plan": {"version": 2, **tree}, **more}, decode)
+        except (NotFoundError, ValidationError, ProtocolError) as error:
+            if not known:
                 raise
+            # When a model no longer fits its table, this says so better than the server can.
             self._db._forget()
-        tree, _ = self._tree()
-        return self._db._send(operation, {"plan": {"version": 2, **tree}, **more}, decode)
+            now, _ = self._tree()
+            if now == tree or isinstance(error, ProtocolError):
+                raise
+        return self._db._send(operation, {"plan": {"version": 2, **now}, **more}, decode)
 
     def _ask_arrow(self, after: str | None) -> tuple[bytes, str | None]:
         """One part of the answer as an Arrow stream, and what asks for the next one."""

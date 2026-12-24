@@ -200,7 +200,7 @@ def model_journey(db, evidence):
     assert typed.count() == before and typed.get('new') is None
 
     # Past the checks of the ORM, the server makes its own.
-    source = {'version': 2, 'from': {'table': described.id}}
+    source = {'version': 2, 'from': {'table': described.id, 'columns': list(described.columns)}}
     for operation, payload in [
         ('table.insert', {'table_id': described.id, 'row': {**good, 'paid': 1}}),
         ('query.collect', {'plan': {**source, 'steps': [{'do': 'select', 'columns': [['missing', ['col', 4]]]}]}}),

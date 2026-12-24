@@ -168,7 +168,7 @@ class StreamingTests(unittest.TestCase):
         self.assertEqual(snapshot[2], caps[2])
         self.assertEqual({event[2] for event in (stream_caps, open_call, batch, close)}, {close[2]})
         self.assertEqual(close_snapshot[2], snapshot[2])
-        self.assertEqual(open_call[-1]['plan']['from'], {'table': fixture.table_id})
+        self.assertEqual(open_call[-1]['plan']['from'], {'table': fixture.table_id, 'columns': ['id', 'score', 'active']})
         self.assertEqual(open_call[-1]['snapshot_id'], fixture.snapshot_id)
         self.assertEqual(open_call[-1]['shard'], 1)
         self.assertEqual(open_call[-1]['expected_run_id'], fixture.run_id)

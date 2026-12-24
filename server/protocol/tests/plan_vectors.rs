@@ -1,9 +1,9 @@
 //! The queries both ORMs send, from `orm/contract/olap/plan-vectors.json`: the server gives each the
 //! columns the file says. The mistakes in the file never reach the server; `plan_contract.rs` has wrong
 //! plans.
-use nabedra_protocol::{check::Column, plan::Plan, types::Typed};
+use nabedra_protocol::{check::Column, plan::Plan, protocol::TableDescriptor, types::Typed};
 use serde::Deserialize;
-use serde_json::value::RawValue;
+use serde_json::{Value, json, value::RawValue};
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
@@ -15,7 +15,9 @@ struct Vectors {
 #[derive(Deserialize)]
 struct Table {
     id: Uuid,
-    columns: Vec<(String, String)>,
+    name: String,
+    columns: Value,
+    key: Value,
 }
 #[derive(Deserialize)]
 struct Query {
@@ -48,10 +50,14 @@ fn every_shared_query_gives_the_columns_it_says() {
         "/../../orm/contract/olap/plan-vectors.json"
     );
     let vectors: Vectors = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    let tables: BTreeMap<Uuid, Vec<Column>> = vectors
+    let tables: BTreeMap<Uuid, TableDescriptor> = vectors
         .tables
-        .values()
-        .map(|table| (table.id, columns(&table.columns)))
+        .into_values()
+        .map(|table| {
+            let described = json!({"id": table.id, "name": table.name, "columns": table.columns,
+                "key": table.key, "format": "parquet"});
+            (table.id, serde_json::from_value(described).unwrap())
+        })
         .collect();
     assert!(!vectors.queries.is_empty());
     let mut wrong = Vec::new();

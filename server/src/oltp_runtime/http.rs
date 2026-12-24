@@ -851,20 +851,22 @@ mod tests {
                 .extend(form.as_object().unwrap().clone());
             payload
         };
-        let condition = |condition| plan(table, json!([{"do": "where", "all": [condition]}]));
+        let condition =
+            |condition| plan(table, &["id"], json!([{"do": "where", "all": [condition]}]));
         let cases = [
             // Steps, functions and types that only an OLAP table has.
             (
                 "query.collect",
                 plan(
                     table,
+                    &["id"],
                     json!([{"do": "select", "columns": [["total", ["count_rows"]]]}]),
                 ),
                 "OLAP table",
             ),
             (
                 "query.count",
-                plan(table, json!([{"do": "distinct"}])),
+                plan(table, &["id"], json!([{"do": "distinct"}])),
                 "OLAP table",
             ),
             (
@@ -876,6 +878,7 @@ mod tests {
                 "query.explain",
                 plan(
                     table,
+                    &["id"],
                     json!([{"do": "limit", "rows": 1, "per": [["col", 0]]}]),
                 ),
                 "OLAP table",

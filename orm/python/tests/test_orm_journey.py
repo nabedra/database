@@ -158,7 +158,7 @@ class Journey(unittest.TestCase):
         orders.count()
         self.answers.update({"table.describe": table("orders", COLUMNS, table_id=OTHER), "query.count": [gone, 7]})
         self.assertEqual(orders.count(), 7)  # The known id is gone, so the name is looked up once more.
-        self.assertEqual(self.sent("query.count")["plan"]["from"], {"table": OTHER})
+        self.assertEqual(self.sent("query.count")["plan"]["from"], {"table": OTHER, "columns": [name for name, _ in COLUMNS]})
         self.answers["query.count"] = [gone, gone]
         with self.assertRaises(NotFoundError):
             orders.count()
@@ -170,8 +170,8 @@ class Journey(unittest.TestCase):
         extra = [["note", "text?"], *reversed(COLUMNS)]
         self.answers["table.describe"] = table("orders", extra)
         self.server.database().table(Order).count()
-        self.assertEqual(self.sent("query.count")["plan"]["steps"], [
-            {"do": "select", "columns": [[name, ["col", 6 - at]] for at, (name, _) in enumerate(COLUMNS)]}])
+        self.assertEqual(self.sent("query.count")["plan"]["from"]["columns"], [name for name, _ in COLUMNS])
+        self.assertEqual(self.sent("query.count")["plan"]["steps"], [])
         for columns, message in (
                 (COLUMNS[:-1], 'The table "orders" has no column "tags", and Order does.'),
                 ([["id", "int"], *COLUMNS[1:]], '"id" is an int in the table "orders", and text in Order.'),

@@ -145,7 +145,7 @@ async fn run(seed: u64, keyed: bool) -> (u64, usize) {
     run.send("table.insert_many", one).await.unwrap();
     // One row with this number.
     let plan = |n: i64| {
-        json!({"version": 2, "from": {"table": source},
+        json!({"version": 2, "from": {"table": source, "columns": ["n"]},
             "steps": [{"do": "select", "columns": [["n", ["int", n.to_string()]]]}]})
     };
     if keyed {

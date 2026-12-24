@@ -826,7 +826,7 @@ mod tests {
             .unwrap();
         assert_eq!(inserted.status, 200);
 
-        let plan = |steps| json!({"version": 2, "from": {"table": table_id}, "steps": steps});
+        let plan = |steps| json!({"version": 2, "from": {"table": table_id, "columns": ["id", "country"]}, "steps": steps});
         let projection = plan(json!([
             {"do": "select", "columns": [["id", ["col", 0]]]},
             {"do": "sort", "by": [["asc", ["col", 0]]]}

@@ -108,7 +108,7 @@ class ReceiptsTests(unittest.TestCase):
 
     def test_client_selector_reaches_submission_and_poll(self):
         table_id = str(uuid.uuid4())
-        plan = {'version': 2, 'from': {'table': table_id}, 'steps': []}
+        plan = {'version': 2, 'from': {'table': table_id, 'columns': ['id']}, 'steps': []}
         identity = str(uuid.uuid4())
         with Database(self.url, 'scope-token', database='tenant-a') as database:
             receipt = database.submit('query.count', {'plan': plan}, request_id=identity)

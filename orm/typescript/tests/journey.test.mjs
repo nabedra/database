@@ -154,17 +154,18 @@ test("a table created again or changed by others", async t => {
   await table_.count()
   Object.assign(answers, { "table.describe": table("orders", columns, "id", OTHER), "query.count": [gone(), 7n] })
   assert.equal(await table_.count(), 7n)  // The known ID is gone, so the name is looked up once more.
-  assert.deepEqual(sent("query.count").plan.from, { table: OTHER })
+  assert.deepEqual(sent("query.count").plan.from, { table: OTHER, columns: columns.map(([name]) => name) })
   answers["query.count"] = [gone(), gone()]
   await assert.rejects(table_.count(), NotFoundError)
 
   answers["query.count"] = 1n
   answers["table.describe"] = table("orders", [["note", "text?"], ...columns.toReversed()])
   await database().table(orders).count()
-  assert.deepEqual(sent("query.count").plan.steps, [{ do: "select", columns: columns.map(([name], at) => [name, ["col", 6 - at]]) }])
+  assert.deepEqual(sent("query.count").plan.from.columns, columns.map(([name]) => name))
+  assert.deepEqual(sent("query.count").plan.steps, [])
   for (const [changed, message] of [
-    [columns.slice(0, -1), /The table "orders" has no column "tags", and the model does/],
-    [[["id", "int"], ...columns.slice(1)], /"id" is an int in the table "orders", and text in the model/],
+    [columns.slice(0, -1), /The table "orders" has no column "tags", and the model orders does/],
+    [[["id", "int"], ...columns.slice(1)], /"id" is an int in the table "orders", and text in the model orders/],
     [[columns[0], ["country", "text?"], ...columns.slice(2)], /"country" can be empty in the table "orders"/],
   ]) {
     answers["table.describe"] = table("orders", changed)

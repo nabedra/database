@@ -62,9 +62,9 @@ class Rows:
 
 
 class SQL:
-    """`tables` gives the name of the table and its number of columns for each id."""
+    """`tables` gives the name of the table for each id."""
 
-    def __init__(self, tables: dict[str, tuple[str, list[str]]]) -> None:
+    def __init__(self, tables: dict[str, str]) -> None:
         self.tables = tables
 
     def query(self, plan: dict[str, Any]) -> str:
@@ -73,7 +73,7 @@ class SQL:
         return f"SELECT {picked} FROM ({rows.sql})" + (" ORDER BY place" if rows.placed else "")
 
     def rows(self, plan: dict[str, Any]) -> Rows:
-        name, columns = self.tables[plan["from"]["table"]]
+        name, columns = self.tables[plan["from"]["table"]], plan["from"]["columns"]
         picked = ", ".join(f'"{each}" AS c{at}' for at, each in enumerate(columns))
         rows = Rows(f'SELECT {picked} FROM "{name}"', len(columns))
         for step in plan["steps"]:

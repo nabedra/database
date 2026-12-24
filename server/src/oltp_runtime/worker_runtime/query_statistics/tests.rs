@@ -75,7 +75,7 @@ async fn o03_o04_native_query_plan_residual_order_and_operator_observations() {
         ]))).await, json!(6));
 
         let id = json!({"do":"select","columns":[["id",["col",0]]]});
-        let labelled = |key: i64, label: &str| plan(table_id, json!([
+        let labelled = |key: i64, label: &str| plan(table_id, &["id", "label", "score"], json!([
             {"do":"where","all":[["eq",["col",0],["int",key.to_string()]], ["eq",["col",1],["text",label]]]}, id,
         ]));
         let point = labelled(i64::MIN, "private-point-literal");
@@ -88,7 +88,7 @@ async fn o03_o04_native_query_plan_residual_order_and_operator_observations() {
         let miss = labelled(i64::MIN, "another-private-literal");
         assert_eq!(rows(&data(&app, "query.collect", miss).await), json!([]));
 
-        let range = |limit: u64| plan(table_id, json!([
+        let range = |limit: u64| plan(table_id, &["id", "label", "score"], json!([
             {"do":"where","all":[
                 ["ge",["col",0],["int","-2"]],
                 ["lt",["col",0],["int","1"]],
@@ -103,7 +103,7 @@ async fn o03_o04_native_query_plan_residual_order_and_operator_observations() {
         assert_eq!(rows(&data(&app, "query.collect", range(2)).await), json!([{"id":-2},{"id":-1}]));
         assert_eq!(data(&app, "query.count", range(1)).await, json!(1));
 
-        let empty = plan(table_id, json!([{"do":"where","all":[
+        let empty = plan(table_id, &["id", "label", "score"], json!([{"do":"where","all":[
             ["ge",["col",0],["int",i64::MAX.to_string()]], ["lt",["col",0],["int",i64::MAX.to_string()]],
         ]}]));
         let explain = data(&app, "query.explain", empty.clone()).await;
@@ -111,7 +111,7 @@ async fn o03_o04_native_query_plan_residual_order_and_operator_observations() {
         assert_eq!(rows(&data(&app, "query.collect", empty).await), json!([]));
 
         let labels = json!({"do":"where","all":[["eq",["col",1],["text","private-point-literal"]]]});
-        let scan = plan(table_id, json!([labels, id]));
+        let scan = plan(table_id, &["id", "label", "score"], json!([labels, id]));
         let explain = data(&app, "query.explain", scan.clone()).await;
         assert!(explain.as_str().unwrap().contains("access primary scan on id\nscope shards 1; primary-key lower unbounded, upper unbounded"));
         assert_eq!(rows(&data(&app, "query.collect", scan.clone()).await), json!([{"id":i64::MIN}]));
@@ -147,7 +147,7 @@ async fn o03_o04_native_query_plan_residual_order_and_operator_observations() {
         let covering = data(&app, "query.explain", scan.clone()).await;
         assert!(covering.as_str().unwrap().contains("access secondary by_label seek; composite-prefix 1; lower unbounded; upper unbounded; covering true\nscope shards 1"));
         assert_eq!(rows(&data(&app, "query.collect", scan.clone()).await), json!([{"id":i64::MIN}]));
-        let lookup = plan(table_id, json!([labels]));
+        let lookup = plan(table_id, &["id", "label", "score"], json!([labels]));
         let noncover = data(&app, "query.explain", lookup.clone()).await;
         assert!(noncover.as_str().unwrap().contains("access secondary by_label seek; composite-prefix 1; lower unbounded; upper unbounded; covering false\nscope shards 1"));
         assert_eq!(rows(&data(&app, "query.collect", lookup).await), json!([{

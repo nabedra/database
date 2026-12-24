@@ -37,7 +37,7 @@ pub(crate) use source::{Store, one_row, outside_tables};
 pub(crate) use temp::Temp;
 
 use crate::{
-    protocol::{ErrorCode, Outcome, ProtocolError},
+    protocol::{ErrorCode, Outcome, ProtocolError, TableDescriptor},
     scheduling::MemoryCharge,
     storage::IndexedShard,
     worker_pool::WorkerPool,
@@ -82,8 +82,8 @@ impl Tables {
 }
 
 impl Schemas for Tables {
-    fn columns(&self, table: Uuid) -> Option<Vec<Column>> {
-        self.0.get(&table).map(Table::columns)
+    fn table(&self, id: Uuid) -> Option<&TableDescriptor> {
+        self.0.get(&id).map(|table| &*table.descriptor)
     }
 }
 

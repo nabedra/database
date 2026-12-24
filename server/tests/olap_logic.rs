@@ -226,7 +226,8 @@ fn parse(text: &str) -> Result<File, String> {
 
 struct Translator {
     prefix: String,
-    tables: BTreeMap<String, String>,
+    /// The ID and the columns of each table when it was created.
+    tables: BTreeMap<String, (String, Value)>,
 }
 
 impl Translator {
@@ -259,9 +260,14 @@ impl Translator {
         }
         if op.starts_with("query.") {
             if let Some(steps) = payload.remove("steps") {
+                let columns = payload.remove("columns").unwrap_or_else(|| {
+                    let known = table.as_ref().and_then(Value::as_str);
+                    let known = known.and_then(|name| self.tables.get(name));
+                    known.map_or_else(|| json!(["id"]), |(_, columns)| columns.clone())
+                });
                 payload.insert(
                     "plan".into(),
-                    json!({"version": 2, "from": {"table": table}, "steps": steps}),
+                    json!({"version": 2, "from": {"table": table, "columns": columns}, "steps": steps}),
                 );
             }
             if let Some(plan) = payload.get_mut("plan") {
@@ -275,7 +281,7 @@ impl Translator {
         let id = self
             .tables
             .get(name)
-            .map_or(MISSING_TABLE_ID, String::as_str);
+            .map_or(MISSING_TABLE_ID, |(id, _)| id.as_str());
         id.into()
     }
 
@@ -305,7 +311,9 @@ impl Translator {
                 (data.get("name"), data.get("id"))
         {
             let logical = name.strip_prefix(&self.prefix).unwrap_or(name);
-            self.tables.insert(logical.into(), id.clone());
+            let columns = data["columns"].as_array().into_iter().flatten();
+            let columns = columns.map(|column| column[0].clone()).collect();
+            self.tables.insert(logical.into(), (id.clone(), columns));
         }
     }
 
@@ -972,14 +980,14 @@ fn rendering_and_translation() {
     let (op, payload) = tr
         .translate(
             r#"{"op":"query.count","table":"t","steps":[
-                {"do":"union","with":{"from":{"table":"gone"},"steps":[]}},{"do":"limit","rows":3}]}"#,
+                {"do":"union","with":{"from":{"table":"gone","columns":["id"]},"steps":[]}},{"do":"limit","rows":3}]}"#,
         )
         .unwrap();
     assert_eq!(op, "query.count");
     assert_eq!(
         payload,
-        json!({"plan":{"version":2,"from":{"table":"abc"},"steps":[
-            {"do":"union","with":{"from":{"table":MISSING_TABLE_ID},"steps":[]}},
+        json!({"plan":{"version":2,"from":{"table":"abc","columns":["id"]},"steps":[
+            {"do":"union","with":{"from":{"table":MISSING_TABLE_ID,"columns":["id"]},"steps":[]}},
             {"do":"limit","rows":3}]}})
     );
     let (_, payload) = tr

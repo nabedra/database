@@ -533,7 +533,7 @@ async fn u02_real_transport_preserves_maximum_expression_depth_and_rejects_one_o
             let mut condition=serde_json::json!(["is_null",["col",0]]);
             for _ in 2..depth {condition=serde_json::json!(["not",condition]);}
             serde_json::json!({"request_id":id,"operation":"query.count","payload":{"plan":{
-                "version":2,"from":{"table":Uuid::from_u128(99)},"steps":[{"do":"where","all":[condition]}]}}}).to_string()
+                "version":2,"from":{"table":Uuid::from_u128(99),"columns":["id"]},"steps":[{"do":"where","all":[condition]}]}}}).to_string()
         };
         let valid=Uuid::new_v4();
         let raw=make(valid,nabedra_protocol::plan::MAX_EXPRESSION_DEPTH);

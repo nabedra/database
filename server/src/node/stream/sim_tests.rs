@@ -296,7 +296,7 @@ impl Spec {
             request_id,
             expected_run_id: run,
             plan: serde_json::from_value(
-                json!({"version": 2, "from": {"table": table}, "steps": steps}),
+                json!({"version": 2, "from": {"table": table, "columns": ["id", "text"]}, "steps": steps}),
             )
             .unwrap(),
             batch_rows: self.batch_rows,

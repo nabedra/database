@@ -13,16 +13,12 @@ use crate::{
     query_semantics::{compare, compare_floats},
 };
 use nabedra_protocol::{
-    check::Column,
     functions::Function,
-    plan::{Expression, Order, Plan, Step, Value},
+    plan::{Expression, Order, Plan, Source, Step, Value},
     types::{ColumnType, Typed},
     values,
 };
-use std::{
-    cmp::Ordering,
-    collections::{BTreeMap, BTreeSet},
-};
+use std::{cmp::Ordering, collections::BTreeSet};
 
 pub(in super::super) struct RowQuery {
     pub(in super::super) filter: Option<Node>,
@@ -288,15 +284,22 @@ pub(in super::super) fn lower(
     plan: &Plan,
     table: &TableDescriptor,
 ) -> Result<RowQuery, ProtocolError> {
+    let Source::Table(known) = &plan.from else {
+        return Err(failure(
+            ErrorCode::ValidationError,
+            "files need an OLAP database",
+        ));
+    };
+    known.places(table)?;
     let mut lowering = Lowering {
         table,
-        input: table
-            .schema
+        input: known
+            .columns
             .iter()
-            .map(|(name, ty)| OutputColumn {
+            .map(|name| OutputColumn {
                 name: name.clone(),
                 column: name.clone(),
-                ty: ty.clone().with(table.is_nullable(name)),
+                ty: table.schema[name].clone().with(table.is_nullable(name)),
             })
             .collect(),
         mixed: false,
@@ -304,16 +307,7 @@ pub(in super::super) fn lower(
     };
     let query = lowering.steps(&plan.steps);
     if query.is_err() || lowering.mixed || lowering.foreign.is_some() {
-        let columns: Vec<Column> = table
-            .schema
-            .iter()
-            .map(|(name, ty)| Column {
-                name: name.clone(),
-                ty: ty.clone(),
-                nullable: table.is_nullable(name),
-            })
-            .collect();
-        plan.check(&BTreeMap::from([(table.id, columns)]))?;
+        plan.check(table)?;
     }
     if let Some(ty) = lowering.foreign {
         return Err(failure(

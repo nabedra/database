@@ -178,30 +178,24 @@ export class Plan {
     if (!("table" in this.source)) return { from: { ...this.source }, steps }
     const { table } = this.source
     const description = tables.get(table)!
-    const picked = fitted(table, description)
-    return { from: { table: description.id }, steps: picked === null ? steps : [picked, ...steps] }
+    fitted(table, description)
+    // Positions count in this list, and not in the columns the table has now.
+    return { from: { table: description.id, columns: table.columns.map(([name]) => name) }, steps }
   }
 }
 
-/**
- * Compare a model with its table. When the table has more columns, or another order, a first step picks the
- * model's, so the positions in the plan stay right.
- */
-export function fitted(owner: Owner, { name: table, columns }: TableDescription): JsonObject | null {
+/** Check a model against its table. The table can have more columns, and in another order. */
+export function fitted(owner: Owner, { name: table, columns }: TableDescription): void {
   const wrong = (message: string): never => { throw new ValidationError(message) }
-  const places = owner.columns.map(([name, type]) => {
-    const place = columns.findIndex(column => column.name === name)
-    if (place < 0) {
-      return wrong(`The table "${table}" has no column "${name}", and the model does. It has: ${columns.map(column => column.name).join(", ")}. `
-        + `Write db.table(${owner.label}).addColumn(${owner.label}.${name}) to add it.`)
+  for (const [name, type] of owner.columns) {
+    const there = columns.find(column => column.name === name)?.type
+    if (there === undefined) {
+      return wrong(`The table "${table}" has no column "${name}", and the model ${owner.label} does. It has: ${columns.map(column => column.name).join(", ")}. `
+        + `Take it out of the model, or write db.table(${owner.label}).addColumn(${owner.label}.${name}) to add it.`)
     }
-    const there = columns[place].type
     if (familyOf(there) !== familyOf(type)) {
-      wrong(`"${name}" is ${inWords(there)} in the table "${table}", and ${inWords(type)} in the model. Change its type in the model.`)
+      wrong(`"${name}" is ${inWords(there)} in the table "${table}", and ${inWords(type)} in the model ${owner.label}. Change its type there.`)
     }
-    if (there.empty && !type.empty) wrong(`"${name}" can be empty in the table "${table}", and the model says it can't. Add .optional() to it in the model.`)
-    return place
-  })
-  if (places.length === columns.length && places.every((place, index) => place === index)) return null
-  return { do: "select", columns: owner.columns.map(([name], index) => [name, ["col", places[index]]]) }
+    if (there.empty && !type.empty) wrong(`"${name}" can be empty in the table "${table}", and the model ${owner.label} says it can't. Add .optional() to it there.`)
+  }
 }
