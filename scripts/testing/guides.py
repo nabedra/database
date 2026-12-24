@@ -27,7 +27,6 @@ import os
 from pathlib import Path
 import queue
 import re
-import shutil
 import signal
 import socket
 import subprocess
@@ -36,7 +35,6 @@ import tempfile
 import textwrap
 import threading
 import time
-import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
 GUIDES = ROOT / "docs" / "guides"
