@@ -514,7 +514,6 @@ impl RequestQueue {
     pub fn members(&self) -> &BTreeSet<Uuid> {
         &self.members
     }
-    #[cfg(feature = "olap")]
     pub fn record(&self, id: impl Into<RequestKey>) -> Option<&RequestRecord> {
         let id = id.into();
         self.records.get(&id).map(|entry| &entry.record)

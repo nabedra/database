@@ -747,7 +747,7 @@ async fn worker_process(
         crate::cluster::configuration::Storage::Http(s) => &s.namespace,
         crate::cluster::configuration::Storage::S3(s) => &s.namespace,
     };
-    let control_key = match &input.template.storage {
+    let control_key: Option<crate::storage::context::StorageKey> = match &input.template.storage {
         crate::cluster::configuration::Storage::S3(options) => {
             #[cfg(feature = "s3")]
             {
