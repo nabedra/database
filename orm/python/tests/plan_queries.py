@@ -50,6 +50,8 @@ class Reading(Model, table="readings", key="id"):
     place: Column[int] = column(bits=16)
     level: Column[int] = column(bits=32)
     heat: Column[float] = column(bits=32)
+    near: Column[list[int]] = column(bits=8)
+    marks: Column[list[int | None]] = column(bits=8)
 
 
 class Sales(Model):
@@ -299,6 +301,80 @@ def math_on_small_numbers(db: Database) -> Query[Row]:
         both=Reading.level // place, part=place * 0.5, exact=place * Decimal("0.05"), total=place.sum().over(),
         most=greatest(place, 5), filled=place.null_if(100000).fill_null(0), kind=when(place > 100000, 1).otherwise(place),
         warm=heat * 0.5, warmer=heat + 1, cold=heat / 2)
+
+
+def rounding_a_decimal(db: Database) -> Query[Row]:
+    """9999999999.99 rounds to 10000000000, which has a digit more. What comes after keeps that type."""
+    return db.table(Order).select(
+        whole=Order.price.round(), tens=Order.price.round(-1), same=Order.price.round(5), mean=Order.price.round().avg().over(),
+        up=Order.price.round() > Order.price, either=when(Order.quantity > 1, Order.price.round()).otherwise(Order.price))
+
+
+def lists_of_small_numbers(db: Database) -> Query[Row]:
+    """Two lists of one item type are one type, also when only one of them can have empty items."""
+    near, marks = Reading.near, Reading.marks
+    return db.table(Reading).select(
+        has=marks.list_contains(7), never=marks.list_contains(300), first=near.list_get(0), same=near == marks, alike=marks.same_as(near),
+        either=when(Reading.place > 0, near).otherwise(marks), other=when(Reading.place > 0, marks).otherwise(near),
+        before=near.list_get(0).previous(default=0).over(order_by=Reading.id))
+
+
+def union_of_lists(db: Database) -> Query[Row]:
+    return (db.table(Reading).select(Reading.id, seen=Reading.near)
+        .union(db.table(Reading).select(Reading.id, seen=Reading.marks)))
+
+
+def not_a_number_as_a_value(db: Database) -> Query[Row]:
+    """A value alone is a column too: as a group, and in what over() looks at."""
+    nan = float("nan")
+    return db.table(Visit).select(odd=Visit.seconds.is_in([nan]), visits=count(), most=when(Visit.paid, nan).otherwise(0.0).max())
+
+
+def infinities_in_totals(db: Database) -> Query[Row]:
+    """Between two infinities there is no number, and a column that never changes goes with no other."""
+    high, low = float("inf"), float("-inf")
+    return db.table(Visit).select(
+        up=when(Visit.paid, high).otherwise(Visit.seconds).percentile(0.5),
+        down=when(Visit.paid, low).otherwise(Visit.seconds).percentile(0.5),
+        both=when(Visit.paid, high).otherwise(low).percentile(0.3), all=when(Visit.paid, high).percentile(0.25),
+        still=(Visit.id - Visit.id).correlation(when(Visit.paid, high).otherwise(Visit.seconds)),
+        moves=Visit.id.correlation(when(Visit.paid, high).otherwise(Visit.seconds)))
+
+
+def a_filter_after_what_fails(db: Database) -> Query[Row]:
+    """The visit with id 1 divides by zero, and the filter removes it, whatever the server does first."""
+    return (db.table(Visit).with_columns(share=Visit.id / (Visit.id - 1), place=row_number().over(order_by=Visit.id))
+        .explode(Visit.tags).where(Visit.id.to_float().ceil() > 1).select(col.share, col.place))
+
+
+def an_empty_condition_before_what_fails(db: Database) -> Query[Row]:
+    return (db.table(Order).where(Order.coupon != "X").where(Order.quantity / Order.coupon.fill_null("").length() > 1)
+            .select(Order.id))
+
+
+def a_filter_on_one_side_of_a_full_join(db: Database) -> Query[Row]:
+    return (db.table(Order).with_columns(share=Order.quantity / (Order.quantity - 1))
+            .join(db.table(Customer), on=Order.customer_id == Customer.id, how="full")
+            .where(Order.quantity.to_float() > 1, Order.quantity.fill_null(0) > 1).select(Order.id, col.share))
+
+
+def a_full_join_that_asks_one_side_only(db: Database) -> Query[Row]:
+    """A customer without an order has neither of the two columns, though the join wants them equal."""
+    return (db.table(Order).join(db.table(Customer), on=Order.coupon == Order.country, how="full")
+            .select(name=Customer.name, either=Order.coupon.fill_null(Order.country)))
+
+
+def a_value_next_to_a_total(db: Database) -> Query[Row]:
+    """The value is no group, so there is one row also without orders, and the total can be empty."""
+    return (db.table(Order).where(Order.quantity > 1000)
+            .select(label=concat("all ", "orders"), revenue=Order.price.sum().optional(), orders=count()))
+
+
+def windows_over_values(db: Database) -> Query[Row]:
+    nan = float("nan")
+    return db.table(Visit).select(
+        Visit.id, place=row_number().over(order_by=[Visit.seconds == nan, Visit.id]),
+        total=Visit.weight.fill_null(nan).sum().over(Visit.page))
 
 
 def math_on_floats(db: Database) -> Query[Row]:

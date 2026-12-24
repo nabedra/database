@@ -98,7 +98,7 @@ def bind(value: Expression[object], scope: Scope, grouped: bool = True) -> tuple
         assert kind_ is not None
         return wires[0], kind_, empties[0]  # type: ignore[return-value]
     plain = value._plain
-    result, made = check(fn, value._args, types, lambda at: label(value._args[at]), plain)
+    result, made = check(fn, value._args, types, lambda at: label(value._args[at]), plain, value._options)
     for at, wire_ in enumerate(made):
         if wire_ is not None:
             wires[at] = wire_
@@ -109,8 +109,9 @@ def bind(value: Expression[object], scope: Scope, grouped: bool = True) -> tuple
         if "default" in options:
             first = types[0]
             assert first is not None
-            options["default"] = check("fill_null", (value._args[0], options["default"]), (first, None),
-                                       lambda at: label(value._args[0]))[1][1]
+            result, filled = check("fill_null", (value._args[0], options["default"]), (first, None),
+                                   lambda at: label(value._args[0]))
+            options["default"] = filled[1]
             empty = empties[0]
         if options.get("errors") == "null":
             empty = VALUE
@@ -141,6 +142,8 @@ def _empty(fn: str, value: Expression[object], types: Sequence[Type | None], emp
     for empty in empties:
         if empty is not None:
             return empty
+    if rule == "item" and types[0] is not None and types[0].item is not None and types[0].item[1]:
+        return VALUE
     return None
 
 

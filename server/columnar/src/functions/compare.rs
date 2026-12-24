@@ -19,7 +19,7 @@ use arrow_schema::DataType;
 use super::bound::{Args, Bound, Function};
 use super::kernel::{Side, Value, bools, is_valid, union, zip_bits};
 use super::logic;
-use super::types::{decimal_size, is_decimal, is_number};
+use super::types::{decimal_size, is_decimal};
 use crate::Result;
 
 pub(super) const FUNCTIONS: &[Function] = &[
@@ -119,10 +119,10 @@ impl Test {
     }
 }
 
-type Comparison = Arc<dyn Fn(&[Value], usize) -> Result<ArrayRef> + Send + Sync>;
+pub(super) type Comparison = Arc<dyn Fn(&[Value], usize) -> Result<ArrayRef> + Send + Sync>;
 
 /// Compares the first two values, which have the type `data_type`. Empty where either is.
-pub(super) fn comparison(data_type: &DataType, test: Test) -> Comparison {
+fn comparison(data_type: &DataType, test: Test) -> Comparison {
     let data_type = data_type.clone();
     Arc::new(move |values, rows| {
         let (a, b) = (&values[0], &values[1]);
@@ -298,50 +298,93 @@ fn order_or_empty(a: &dyn Array, i: usize, b: &dyn Array, j: usize) -> Ordering 
 
 fn compare(mut args: Args, test: Test) -> Result<Bound> {
     args.count(2, 2)?;
-    if let Some((left, right)) = apart(&args, 0, 1) {
-        return args.strict(DataType::Boolean, false, move |values, rows, nulls| {
-            let order = decimal_order(&values[0], left, &values[1], right);
-            Ok(bools(
-                BooleanBuffer::collect_bool(rows, |row| test.accepts(order(row))),
-                nulls,
-            ))
-        });
-    }
-    let data_type = args.unify(&[0, 1])?;
-    let run = comparison(&data_type, test);
+    let run = meet(&mut args, &[0, 1])?.comparison(0, 1, test);
     args.strict(DataType::Boolean, false, move |values, rows, _| {
         run(values, rows)
     })
 }
 
-/// The scales of two decimals that no decimal of 38 digits holds together. Comparing them must
-/// not round either.
-fn apart(args: &Args, a: usize, b: usize) -> Option<(i32, i32)> {
-    let (a, b) = (args.data_type(a), args.data_type(b));
-    if !is_decimal(a) && !is_decimal(b) || !is_number(a) || !is_number(b) {
-        return None;
+/// How values that are compared meet.
+pub(super) enum Meeting {
+    /// In one type that holds them all.
+    One(DataType),
+    /// Decimals that no decimal of 38 digits holds together. Each keeps its own scale, because
+    /// comparing them must not round any.
+    Apart(Vec<i32>),
+}
+
+/// Gives the arguments in `places` types in which they can be compared.
+pub(super) fn meet(args: &mut Args, places: &[usize]) -> Result<Meeting> {
+    let types = places.iter().map(|place| args.data_type(*place));
+    let Some(sizes) = apart(types) else {
+        return Ok(Meeting::One(args.unify(places)?));
+    };
+    for (place, (digits, scale)) in places.iter().zip(&sizes) {
+        args.widen(*place, &DataType::Decimal128(*digits as u8, *scale as i8))?;
     }
-    let ((p1, s1), (p2, s2)) = (decimal_size(a)?, decimal_size(b)?);
-    ((p1 - s1).max(p2 - s2) + s1.max(s2) > 38 && is_decimal(a) && is_decimal(b)).then_some((s1, s2))
+    Ok(Meeting::Apart(
+        sizes.into_iter().map(|(_, scale)| scale).collect(),
+    ))
+}
+
+/// The digits and scales of decimals and ints that no decimal of 38 digits holds together.
+pub(super) fn apart<'a>(types: impl Iterator<Item = &'a DataType>) -> Option<Vec<(i32, i32)>> {
+    let (mut whole, mut scale, mut decimals) = (0, 0, false);
+    let mut sizes = Vec::new();
+    for data_type in types {
+        decimals |= is_decimal(data_type);
+        let size = match data_type {
+            DataType::Null => (1, 0),
+            other => decimal_size(other)?,
+        };
+        (whole, scale) = (whole.max(size.0 - size.1), scale.max(size.1));
+        sizes.push(size);
+    }
+    (decimals && whole + scale > 38).then_some(sizes)
+}
+
+impl Meeting {
+    /// Compares the arguments at two of the places that met. Empty where either is.
+    pub fn comparison(&self, a: usize, b: usize, test: Test) -> Comparison {
+        let scales = match self {
+            Self::One(data_type) => return comparison(data_type, test),
+            Self::Apart(scales) => (scales[a], scales[b]),
+        };
+        Arc::new(move |values, rows| {
+            let (a, b) = (&values[0], &values[1]);
+            if a.is_one_null() || b.is_one_null() {
+                return Ok(arrow_array::new_null_array(&DataType::Boolean, rows));
+            }
+            let order = decimal_order(a, scales.0, b, scales.1);
+            let bits = BooleanBuffer::collect_bool(rows, |row| test.accepts(order(row)));
+            Ok(bools(bits, union(values)))
+        })
+    }
 }
 
 fn decimal_order(a: &Value, left: i32, b: &Value, right: i32) -> impl Fn(usize) -> Ordering {
+    let order = exact_order(left, right);
+    let (a, b) = (a.side::<Decimal128Type>(), b.side::<Decimal128Type>());
+    move |row| order(a.at(row), b.at(row))
+}
+
+/// Compares decimals of two scales without rounding either.
+pub(super) fn exact_order(left: i32, right: i32) -> impl Fn(i128, i128) -> Ordering {
     let scale = left.max(right);
     let raise = |by: i32| i256::from_i128(10i128.pow(by as u32));
     let (raise_a, raise_b) = (raise(scale - left), raise(scale - right));
-    let (a, b) = (a.side::<Decimal128Type>(), b.side::<Decimal128Type>());
-    move |row| {
-        let a = i256::from_i128(a.at(row)).wrapping_mul(raise_a);
-        a.cmp(&i256::from_i128(b.at(row)).wrapping_mul(raise_b))
+    move |a, b| {
+        let a = i256::from_i128(a).wrapping_mul(raise_a);
+        a.cmp(&i256::from_i128(b).wrapping_mul(raise_b))
     }
 }
 
 fn between(mut args: Args) -> Result<Bound> {
     args.count(3, 3)?;
-    let data_type = args.unify(&[0, 1, 2])?;
+    let meeting = meet(&mut args, &[0, 1, 2])?;
     let (low, high) = (
-        comparison(&data_type, Test::Ge),
-        comparison(&data_type, Test::Le),
+        meeting.comparison(0, 1, Test::Ge),
+        meeting.comparison(0, 2, Test::Le),
     );
     let nullable = !(0..3).all(|place| args.is_never_null(place));
     args.seeing(DataType::Boolean, nullable, move |values, rows| {
@@ -356,25 +399,36 @@ enum Choices {
     Ints(HashSet<i64>),
     Texts(HashSet<Box<str>>),
     Other(ArrayRef),
+    /// Each with its own way to compare the value with it.
+    Apart(Vec<(Value, Comparison)>),
 }
 
 fn is_in(mut args: Args) -> Result<Bound> {
     args.count(1, usize::MAX)?;
     let places: Vec<_> = (0..args.len()).collect();
-    let data_type = args.unify(&places)?;
+    let meeting = meet(&mut args, &places)?;
     let mut constants = Vec::with_capacity(places.len());
     for place in &places[1..] {
         constants.push(args.constant(*place)?.clone());
     }
     let has_empty = constants.iter().any(|constant| constant.is_null(0));
-    constants.retain(|constant| constant.is_valid(0));
-    args.keep(1);
-    let choices = if constants.is_empty() {
+    let choices = if constants.iter().all(|constant| constant.is_null(0)) {
         Choices::Ints(HashSet::new())
+    } else if let Meeting::Apart(_) = meeting {
+        let present = constants.iter().zip(1..).filter(|one| one.0.is_valid(0));
+        Choices::Apart(
+            present
+                .map(|(constant, place)| {
+                    let equal = meeting.comparison(0, place, Test::Eq);
+                    (Value::One(constant.clone()), equal)
+                })
+                .collect(),
+        )
     } else {
+        constants.retain(|constant| constant.is_valid(0));
         let parts: Vec<&dyn Array> = constants.iter().map(|constant| &**constant).collect();
         let all = arrow_select::concat::concat(&parts)?;
-        match data_type {
+        match all.data_type() {
             DataType::Int64 => Choices::Ints(
                 all.as_primitive::<Int64Type>()
                     .values()
@@ -392,8 +446,8 @@ fn is_in(mut args: Args) -> Result<Bound> {
             _ => Choices::Other(all),
         }
     };
-    let nothing = constants.is_empty() && !has_empty;
-    if nothing {
+    args.keep(1);
+    if places.len() == 1 {
         // Not in an empty list, whatever the value is.
         return args.seeing(DataType::Boolean, false, |_, rows| {
             Ok(bools(BooleanBuffer::new_unset(rows), None))
@@ -419,6 +473,14 @@ fn is_in(mut args: Args) -> Result<Bound> {
                 }
                 found
             }
+            Choices::Apart(choices) => {
+                let mut found = BooleanBuffer::new_unset(rows);
+                for (choice, equal) in choices {
+                    let equal = equal(&[value.clone(), choice.clone()], rows)?;
+                    found = &found | &logic::is_true(&Value::Many(equal), rows);
+                }
+                found
+            }
         };
         // Not found, but one of the choices is empty: nobody knows.
         let nulls = match has_empty {
@@ -431,11 +493,7 @@ fn is_in(mut args: Args) -> Result<Bound> {
 
 fn same_as(mut args: Args) -> Result<Bound> {
     args.count(2, 2)?;
-    let apart = apart(&args, 0, 1);
-    let data_type = match apart {
-        Some(_) => DataType::Null,
-        None => args.unify(&[0, 1])?,
-    };
+    let equal = meet(&mut args, &[0, 1])?.comparison(0, 1, Test::Eq);
     args.seeing(DataType::Boolean, false, move |values, rows| {
         let (a, b) = (&values[0], &values[1]);
         let empty = |value: &Value| match value {
@@ -447,15 +505,7 @@ fn same_as(mut args: Args) -> Result<Bound> {
             },
         };
         let (no_a, no_b) = (empty(a), empty(b));
-        let equal = match apart {
-            Some((left, right)) => {
-                let order = decimal_order(a, left, b, right);
-                BooleanBuffer::collect_bool(rows, |row| order(row).is_eq())
-            }
-            None if data_type == DataType::Null => BooleanBuffer::new_unset(rows),
-            None => bits(&data_type, Test::Eq, a, b, rows),
-        };
-        let equal = &(&equal & &!&no_a) & &!&no_b;
+        let equal = logic::is_true(&Value::Many(equal(values, rows)?), rows);
         Ok(Arc::new(BooleanArray::new(&equal | &(&no_a & &no_b), None)))
     })
 }

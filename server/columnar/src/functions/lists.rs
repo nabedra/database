@@ -3,12 +3,12 @@
 use arrow_array::Array;
 use arrow_array::UInt32Array;
 use arrow_array::cast::AsArray;
-use arrow_array::types::Int64Type;
+use arrow_array::types::{Decimal128Type, Int64Type};
 use arrow_buffer::NullBuffer;
 use arrow_schema::DataType;
 
 use super::bound::{Args, Bound, Function};
-use super::compare::is_member;
+use super::compare::{apart, exact_order, is_member};
 use super::kernel::{bools, each_optional, primitive};
 use super::types::common;
 use crate::Result;
@@ -61,26 +61,49 @@ fn list_contains(mut args: Args) -> Result<Bound> {
     let wanted = args.data_type(1).clone();
     // The value takes the type of the items. A wider value than the items can't be found by
     // making it smaller, so then both become the wider type.
-    let to = match args.item(1).as_constant() {
-        Some(constant) if super::convert::fit(constant, &item).is_some() => item.clone(),
-        _ => common(&item, &wanted).ok_or_else(|| args.wrong(1))?,
+    let fits = args
+        .item(1)
+        .as_constant()
+        .is_some_and(|constant| super::convert::fit(constant, &item).is_some());
+    let sizes = match fits {
+        true => None,
+        false => apart([&item, &wanted].into_iter()),
     };
-    if to != item {
+    let decimal = |(digits, scale): (i32, i32)| DataType::Decimal128(digits as u8, scale as i8);
+    let (inside, to) = match sizes.as_deref() {
+        Some([a, b]) => (decimal(*a), decimal(*b)),
+        _ if fits => (item.clone(), item.clone()),
+        _ => {
+            let to = common(&item, &wanted).ok_or_else(|| args.wrong(1))?;
+            (to.clone(), to)
+        }
+    };
+    if inside != item {
         let mut list = args.data_type(0).clone();
         if let DataType::List(field) = &mut list {
-            *field = std::sync::Arc::new(field.as_ref().clone().with_data_type(to.clone()));
+            *field = std::sync::Arc::new(field.as_ref().clone().with_data_type(inside));
         }
         args.widen(0, &list)?;
     }
     args.widen(1, &to)?;
-    args.strict(DataType::Boolean, true, |values, rows, nulls| {
+    let apart = sizes.map(|sizes| exact_order(sizes[0].1, sizes[1].1));
+    args.strict(DataType::Boolean, true, move |values, rows, nulls| {
         let lists = values[0].array().as_list::<i32>();
         let (offsets, items) = (lists.offsets(), lists.values());
         let (found, nulls) = each_optional(rows, nulls, |row| {
             let list = values[0].at(row);
             let mut places = offsets[list] as usize..offsets[list + 1] as usize;
             let has_empty = items.nulls().is_some() && places.clone().any(|i| items.is_null(i));
-            let found = places.any(|item| is_member(items, item, &values[1], row));
+            let found = match &apart {
+                Some(order) => {
+                    let (items, wanted) = (items.as_primitive::<Decimal128Type>(), &values[1]);
+                    let wanted = wanted.side::<Decimal128Type>().at(row);
+                    places.any(|item| {
+                        items.is_valid(item) && order(items.value(item), wanted).is_eq()
+                    })
+                }
+                None => places.any(|item| is_member(items, item, &values[1], row)),
+            };
             // Not found, but one of the items is empty: nobody knows.
             Ok((found || !has_empty).then_some(found))
         })?;

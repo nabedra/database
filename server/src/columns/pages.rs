@@ -4,9 +4,10 @@
 use super::{pieces::Pieces, snappy, unpack};
 use bytes::Bytes;
 use parquet::{
-    basic::{Compression, Encoding},
+    basic::{Compression, Encoding, Type as Physical},
     column::page::{Page, PageMetadata, PageReader},
     errors::{ParquetError, Result},
+    file::metadata::ColumnChunkMetaData,
 };
 use std::{ops::Range, sync::Arc};
 
@@ -50,6 +51,9 @@ pub(super) struct Pages {
     /// What is left of the chunk.
     left: Range<u64>,
     unpack: Option<Unpack>,
+    /// Whether the column has 32-bit integers, and then whether its pages have repetition and
+    /// definition levels.
+    ints: Option<(bool, bool)>,
     /// The next page, once somebody looked at it.
     header: Option<Header>,
 }
@@ -59,11 +63,14 @@ fn damaged() -> ParquetError {
 }
 
 impl Pages {
-    pub fn new(source: Source, chunk: Range<u64>, codec: Compression) -> Option<Self> {
+    pub fn new(source: Source, range: Range<u64>, chunk: &ColumnChunkMetaData) -> Option<Self> {
+        let column = chunk.column_descr();
         Some(Self {
             source,
-            left: chunk,
-            unpack: unpacker(codec)?,
+            left: range,
+            unpack: unpacker(chunk.compression())?,
+            ints: (chunk.column_type() == Physical::INT32)
+                .then(|| (column.max_rep_level() > 0, column.max_def_level() > 0)),
             header: None,
         })
     }
@@ -125,7 +132,7 @@ impl Pages {
 impl PageReader for Pages {
     fn get_next_page(&mut self) -> Result<Option<Page>> {
         self.look()?;
-        let Some((header, body)) = self.pass() else {
+        let Some((mut header, body)) = self.pass() else {
             return Ok(None);
         };
         if header.uncompressed > MAX_PAGE_BYTES {
@@ -134,7 +141,13 @@ impl PageReader for Pages {
             )));
         }
         let body = self.bytes(body)?;
-        let buf = plain(&header, body, self.unpack).ok_or_else(damaged)?;
+        let mut buf = plain(&header, body, self.unpack).ok_or_else(damaged)?;
+        if let Some(levels) = self.ints
+            && let Some(narrow) = without_wide_steps(&header, &buf, levels)
+        {
+            buf = narrow;
+            header.encoding = PLAIN;
+        }
         let encoding = |number: i64| Encoding::try_from_number(number).ok_or_else(damaged);
         Ok(Some(match header.kind {
             Kind::Values { levels } => Page::DataPage {
@@ -230,6 +243,108 @@ fn plain(header: &Header, body: Bytes, unpack: Option<Unpack>) -> Option<Bytes> 
     all.extend_from_slice(plain);
     all.extend_from_slice(&values);
     Some(all.into())
+}
+
+/// The encodings that matter here.
+const PLAIN: i64 = 0;
+const RLE: i64 = 3;
+const DELTA_BINARY_PACKED: i64 = 5;
+
+/// The same page with its 32-bit integers written plainly, when a step from one to the next is wider than
+/// they are. DuckDB takes the steps in 64 bits, and the Parquet crate refuses those that need them. The last
+/// 32 bits of the sum are the value whichever way the writer counted.
+fn without_wide_steps(header: &Header, page: &Bytes, levels: (bool, bool)) -> Option<Bytes> {
+    if header.encoding != DELTA_BINARY_PACKED {
+        return None;
+    }
+    let mut start = 0;
+    match header.kind {
+        Kind::Values { levels: how } => {
+            for (is_there, how) in [(levels.0, how.1), (levels.1, how.0)] {
+                if is_there {
+                    if how != RLE {
+                        return None;
+                    }
+                    let length = page.get(start..start + 4)?;
+                    start += 4 + u32::from_le_bytes(length.try_into().ok()?) as usize;
+                }
+            }
+        }
+        Kind::ValuesV2 {
+            definition,
+            repetition,
+            ..
+        } => start = definition as usize + repetition as usize,
+        _ => return None,
+    }
+    let (levels, steps) = page.split_at_checked(start)?;
+    let most = header.values as usize;
+    let mut is_wide = false;
+    let first = read_steps(steps, most, |smallest, width, _, _| {
+        is_wide |= i32::try_from(smallest).is_err() || width > 32;
+        Some(())
+    })?;
+    if !is_wide && i32::try_from(first?).is_ok() {
+        return None;
+    }
+    let mut plain = Vec::new();
+    plain.try_reserve_exact(levels.len() + 4 * most).ok()?;
+    plain.extend_from_slice(levels);
+    let mut last = first?;
+    plain.extend_from_slice(&(last as i32).to_le_bytes());
+    read_steps(steps, most, |smallest, width, packed, count| {
+        for index in 0..count {
+            let bit = index * width;
+            let mut bytes = [0; 16];
+            let rest = packed.get(bit / 8..)?;
+            let some = rest.len().min(16);
+            bytes[..some].copy_from_slice(&rest[..some]);
+            let step = u128::from_le_bytes(bytes) >> (bit % 8) & ((1 << width) - 1);
+            last = last.wrapping_add(smallest).wrapping_add(step as i64);
+            plain.extend_from_slice(&(last as i32).to_le_bytes());
+        }
+        Some(())
+    })?;
+    Some(plain.into())
+}
+
+/// Goes over what DELTA_BINARY_PACKED packs together: the smallest step, the bits of each, their bytes and
+/// how many they are. Gives the first value, `Some(None)` without any, and None when it is damaged.
+fn read_steps(
+    bytes: &[u8],
+    most: usize,
+    mut each: impl FnMut(i64, usize, &[u8], usize) -> Option<()>,
+) -> Option<Option<i64>> {
+    let mut head = Thrift { bytes, at: 0 };
+    let mut size = || usize::try_from(head.varint()?).ok();
+    let (block, packs, values) = (size()?, size()?, size()?);
+    let first = head.zigzag()?;
+    let together = block.checked_div(packs)?;
+    if values > most || together == 0 || !together.is_multiple_of(32) {
+        return None;
+    }
+    let Some(mut left) = values.checked_sub(1) else {
+        return Some(None);
+    };
+    while left > 0 {
+        let smallest = head.zigzag()?;
+        let widths = bytes.get(head.at..head.at.checked_add(packs)?)?;
+        head.at += packs;
+        for width in widths {
+            if left == 0 {
+                break;
+            }
+            let width = usize::from(*width);
+            if width > 64 {
+                return None;
+            }
+            let end = head.at.checked_add((together / 8).checked_mul(width)?)?;
+            let count = left.min(together);
+            each(smallest, width, bytes.get(head.at..end)?, count)?;
+            (head.at, left) = (end, left - count);
+        }
+    }
+    Some(Some(first))
 }
 
 /// The numbers that the format gives the encodings.

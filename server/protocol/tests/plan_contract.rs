@@ -114,7 +114,7 @@ fn expressions_have_the_types_pyspark_gives_them() {
         (json!(["add", ["col", 5], ["col", 5]]), "float32?"),
         (json!(["add", ["col", 5], ["col", 0]]), "float?"),
         (json!(["add", ["col", 2], ["col", 4]]), "float"),
-        (json!(["round", ["col", 2], {"digits": 1}]), "decimal(10,2)"),
+        (json!(["round", ["col", 2], {"digits": 1}]), "decimal(10,1)"),
         (json!(["floor", ["col", 2]]), "int"),
         (
             json!(["fill_null", ["col", 13], ["col", 14]]),

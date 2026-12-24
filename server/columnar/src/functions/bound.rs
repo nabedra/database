@@ -52,6 +52,8 @@ enum Node {
     /// Conditions with their values, and the last value.
     When(Vec<(Bound, Bound)>, Option<Box<Bound>>),
     FillNull(Box<Bound>, Box<Bound>),
+    /// A condition, and true where it fails.
+    TrueIfFails(Box<Bound>),
 }
 
 /// The rows an expression is calculated for.
@@ -61,6 +63,17 @@ struct Rows<'a> {
     /// Whether a branch is calculated only for the rows that take it. Set after a failure, so
     /// that branches inside branches don't try everything twice at each level.
     careful: bool,
+}
+
+impl Rows<'_> {
+    fn slice(&self, start: usize, count: usize) -> Rows<'static> {
+        let part = |column: &ArrayRef| column.slice(start, count);
+        Rows {
+            columns: Cow::Owned(self.columns.iter().map(part).collect()),
+            count,
+            careful: self.careful,
+        }
+    }
 }
 
 impl std::fmt::Debug for Bound {
@@ -152,9 +165,20 @@ impl Bound {
         Self::new(function, node, data_type, nullable)
     }
 
+    pub(super) fn true_if_fails(condition: Self) -> Result<Self> {
+        condition.is_condition()?;
+        Ok(Self {
+            data_type: DataType::Boolean,
+            nullable: condition.nullable,
+            label: condition.label.clone(),
+            node: Node::TrueIfFails(Box::new(condition)),
+        })
+    }
+
     fn args(&self) -> Vec<&Self> {
         match &self.node {
             Node::Column(_) | Node::Constant(_) => vec![],
+            Node::TrueIfFails(condition) => vec![condition],
             Node::Strict(args, _) | Node::Seeing(args, _) => args.iter().collect(),
             Node::And(a, b) | Node::Or(a, b) | Node::FillNull(a, b) => vec![a, b],
             Node::When(cases, last) => cases
@@ -222,14 +246,19 @@ impl Bound {
 
     /// The rows for which a condition is true, not false or empty.
     pub fn matches(&self, batch: &RecordBatch) -> Result<BooleanBuffer> {
-        if self.data_type != DataType::Boolean {
-            return Err(Error::Type(format!(
-                "a condition is a bool, but {} is {}",
-                self.label,
-                type_name(&self.data_type)
-            )));
-        }
+        self.is_condition()?;
         Ok(logic::is_true(&self.value(batch)?, batch.num_rows()))
+    }
+
+    fn is_condition(&self) -> Result<()> {
+        if self.data_type == DataType::Boolean {
+            return Ok(());
+        }
+        Err(Error::Type(format!(
+            "a condition is a bool, but {} is {}",
+            self.label,
+            type_name(&self.data_type)
+        )))
     }
 
     fn value(&self, batch: &RecordBatch) -> Result<Value> {
@@ -319,6 +348,18 @@ impl Bound {
                 let instead = instead.run_where(rows, &!&present)?;
                 logic::choose(&present, value, instead)
             }
+            Node::TrueIfFails(condition) => Ok(match condition.run(rows) {
+                Ok(value) => value,
+                Err(_) if rows.count == 1 => Value::One(Arc::new(BooleanArray::from(vec![true]))),
+                // Halves until the rows that fail are alone, which are few in most data.
+                Err(_) => {
+                    let half = rows.count / 2;
+                    let first = self.run(&rows.slice(0, half))?.into_array(half)?;
+                    let count = rows.count - half;
+                    let second = self.run(&rows.slice(half, count))?.into_array(count)?;
+                    Value::Many(arrow_select::concat::concat(&[&first, &second])?)
+                }
+            }),
         }
     }
 

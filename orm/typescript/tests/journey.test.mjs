@@ -181,6 +181,13 @@ test("values that don't fit are refused before anything is sent", async t => {
     [{ country: null }, /"country" can't be empty in row 1/], [{ at: "yesterday" }, /"at" is a timestamp, and row 1 has "yesterday"/],
     [{ tags: "new" }, /"tags" is a list/], [{ contry: "ES" }, /orders has no column "contry", which row 1 has. Did you mean "country"\?/],
   ]) await assert.rejects(made.insert({ ...one, ...change }), { name: "ValidationError", message })
+  await assert.rejects(made.insertMany([one, { ...one, country: "a\ud800" }]),
+    { name: "ValidationError", message: /"country" has a text with half a character in it in row 2, which can't be saved/ })
+  const shops = db.table(model("orders", { id: text(), at: record({ city: text(), zip: text().optional() }).optional() }, { key: "id" }))
+  for (const [at, message] of [
+    [new Map([["city", "Vigo"]]), /"at" is a record, and row 1 has an object/], [new Set(), /"at" is a record/], [new Date(0), /"at" is a record/],
+    [{ city: "Vigo", zipp: "1" }, /^"at" has no field "zipp"\. Did you mean "zip"\?$/],
+  ]) await assert.rejects(shops.insert({ id: "a", at }), { name: "ValidationError", message })
   await assert.rejects(made.insertMany(Array(10_001).fill(one)), LimitExceededError)
   assert.equal(await made.insertMany([]), 0)
   await assert.rejects(made.insert(), { name: "ValidationError", message: "insert() needs a row. Write insert({ ... })." })

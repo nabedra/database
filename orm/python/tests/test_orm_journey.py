@@ -7,6 +7,7 @@ import io
 import subprocess
 import sys
 import unittest
+from uuid import UUID
 from unittest.mock import patch
 
 from local_server import OTHER, TABLE, LocalServer, Refuse, result, table
@@ -24,6 +25,16 @@ class Order(Model, table="orders", key="id"):
     at: Column[datetime]
     coupon: Column[str | None] = column(default=None)
     tags: Column[list[str]] = column(default=[])
+
+
+class Place(Model):
+    city: Column[str]
+    zip: Column[str | None]
+
+
+class Shop(Model, table="orders", key="id"):
+    id: Column[str]
+    at: Column[Place | None]
 
 
 class Sales(Model):
@@ -188,6 +199,15 @@ class Journey(unittest.TestCase):
                 ({"tags": "new"}, '"tags" is a list')):
             with self.subTest(message), self.assertRaisesRegex(ValidationError, message):
                 orders.insert(Order(**{**vars(ONE), **change}))
+        with self.assertRaisesRegex(ValidationError, '"country" has a text with half a character in it in row 2, which can\'t be saved'):
+            orders.insert_many([ONE, Order(**{**vars(ONE), "country": "a\ud800"})])
+        for at, message in (
+                (object(), '"at" is a record, and one row has object. Give it a model or a dict.'),
+                (UUID(int=7), '"at" is a record, and one row has UUID. Give it a model or a dict.'),
+                ({"city": "Vigo", "zipp": "1"}, '"at" has no field "zipp". Did you mean "zip"?')):
+            with self.subTest(message), self.assertRaises(ValidationError) as refused:
+                self.db.table(Shop).insert(Shop(id="a", at=at))
+            self.assertEqual(str(refused.exception), message)
         with self.assertRaises(LimitExceededError):
             orders.insert_many([ONE] * 10_001)
         self.assertEqual(orders.insert_many([]), 0)

@@ -12,7 +12,8 @@ from itertools import repeat
 import re
 from typing import TYPE_CHECKING, Any, cast
 
-from ._types import PHRASES, Type, parse, shown, timestamp_text
+from ._functions import suggest
+from ._types import PHRASES, WHOLE_TEXT, Type, half_text, parse, shown, timestamp_text
 from .errors import NabedraError, ProtocolError, ValidationError
 from .models import Model, Row
 
@@ -45,6 +46,10 @@ def encoded(name: str, kind: Type, empty: bool, values: Sequence[object], before
     plain: list[object]
     if family in ("text", "bool"):
         _only(name, kind, seen, str if family == "text" else bool, present, before)
+        half = half_text(cast("list[str]", present)) if family == "text" else None
+        if half is not None:
+            raise ValidationError(f'"{name}" has a text with half a character in it in row {_place(values, half, before)}, which '
+                                  f"can't be saved. {WHOLE_TEXT}")
         return list(values)
     if family == "int":
         _only(name, kind, seen, int, present, before)
@@ -128,9 +133,14 @@ def _nested(name: str, kind: Type, value: object) -> object:
         if not isinstance(value, list | tuple):
             raise ValidationError(f'"{name}" is a list, and one row has {type(value).__name__}. Give it a list.')
         return encoded(f"an item of {name}", kind.item[0], kind.item[1], value)
-    fields = value if isinstance(value, Mapping) else getattr(value, "__dict__", None)
+    # Any other object also has its own fields in __dict__, but nobody said that they are those of the record.
+    fields = value if isinstance(value, Mapping) else value.__dict__ if isinstance(value, Model | Row) else None
     if fields is None:
         raise ValidationError(f'"{name}" is a record, and one row has {type(value).__name__}. Give it a model or a dict.')
+    known = [field for field, _, _ in kind.fields]
+    if not fields.keys() <= set(known):
+        odd = next(field for field in fields if field not in known)
+        raise ValidationError(f'"{name}" has no field "{odd}". {suggest(str(odd), known, "It has")}')
     return {field: encoded(f"{name}.{field}", inner, empty, (fields.get(field),))[0]
             for field, inner, empty in kind.fields}
 

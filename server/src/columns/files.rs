@@ -6,6 +6,7 @@ use super::{
     ITEM, data_type, field,
     pages::{self, Pages, Source},
     pieces::Pieces,
+    writer::{Calendar, Writer},
 };
 use crate::protocol::{ColumnType, ErrorCode, Outcome, ProtocolError, Typed};
 use arrow_array::{
@@ -48,6 +49,7 @@ pub struct Foreign {
     metadata: Arc<ParquetMetaData>,
     fields: Fields,
     columns: Vec<Result<Column, ProtocolError>>,
+    calendar: Calendar,
 }
 
 /// What is needed at the end of a file to know its columns and where they are.
@@ -86,11 +88,16 @@ impl Foreign {
             .zip(root.get_fields())
             .map(|(field, column)| microseconds(field, column))
             .collect();
+        let writer = Writer(metadata.file_metadata().key_value_metadata());
+        let (odd, calendar) = (writer.odd_columns(), writer.calendar());
         let columns = fields
             .iter()
             .zip(root.get_fields())
             .map(|(field, column)| {
                 refuse_logical_types(column, column.name())?;
+                if let Some(what) = odd.get(column.name()) {
+                    return Err(no_type(column.name(), what));
+                }
                 let typed = contract_type(field, field.name())?;
                 Ok(Column {
                     name: field.name().clone(),
@@ -103,6 +110,7 @@ impl Foreign {
             metadata,
             fields: fields.into(),
             columns,
+            calendar,
         })))
     }
 
@@ -190,8 +198,8 @@ impl Foreign {
         let low = converter.row_group_mins([group]).ok()?;
         let high = converter.row_group_maxes([group]).ok()?;
         Some((
-            convert(&low, ty, name).ok()?,
-            convert(&high, ty, name).ok()?,
+            convert(&low, ty, name, &self.calendar).ok()?,
+            convert(&high, ty, name, &self.calendar).ok()?,
         ))
     }
 
@@ -240,6 +248,7 @@ impl Foreign {
             schema: Arc::new(Schema::new(schema)),
             reader: Some(reader),
             left: self.rows(group),
+            calendar: self.calendar.clone(),
         })
     }
 }
@@ -273,7 +282,7 @@ impl RowGroups for Group {
         let wrong = || ParquetError::General("it is damaged".into());
         let chunk = self.metadata.row_group(self.group).column(leaf);
         let range = chunk_range(chunk, self.source.pieces.length()).ok_or_else(wrong)?;
-        let pages = Pages::new(self.source.clone(), range, chunk.compression());
+        let pages = Pages::new(self.source.clone(), range, chunk);
         Ok(Box::new(One(Some(pages.ok_or_else(wrong)?))))
     }
 
@@ -308,6 +317,7 @@ pub struct GroupRows {
     reader: Option<ParquetRecordBatchReader>,
     /// Rows that have to come yet.
     left: usize,
+    calendar: Calendar,
 }
 
 impl GroupRows {
@@ -331,7 +341,10 @@ impl GroupRows {
             .order
             .iter()
             .zip(&self.columns)
-            .map(|(at, column)| convert(batch.column(*at), &column.ty, &column.name))
+            .map(|(at, column)| {
+                let array = batch.column(*at);
+                convert(array, &column.ty, &column.name, &self.calendar)
+            })
             .collect::<Result<Vec<_>, _>>()?;
         self.reader = Some(reader);
         let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
@@ -467,6 +480,9 @@ fn refuse_logical_types(column: &Type, path: &str) -> Result<(), ProtocolError> 
     Ok(())
 }
 
+/// In the place of a time zone, on the times that a file has in 96 bits.
+const BITS_96: &str = "96 bits";
+
 fn microseconds(field: &Field, column: &Type) -> Field {
     fn physical<'a>(column: &'a Type, wanted: &mut impl FnMut(&'a Type)) {
         if column.is_primitive() {
@@ -495,7 +511,9 @@ fn microseconds(field: &Field, column: &Type) -> Field {
             DataType::Struct(fields) => {
                 DataType::Struct(fields.iter().map(|field| inside(field)).collect())
             }
-            _ if leaves.next() == Some(true) => DataType::Timestamp(TimeUnit::Microsecond, None),
+            _ if leaves.next() == Some(true) => {
+                DataType::Timestamp(TimeUnit::Microsecond, Some(BITS_96.into()))
+            }
             other => other.clone(),
         }
     }
@@ -544,7 +562,12 @@ fn contract_type(field: &Field, path: &str) -> Result<Typed, ProtocolError> {
     Ok(ty.with(field.is_nullable()))
 }
 
-fn convert(array: &ArrayRef, ty: &ColumnType, column: &str) -> Result<ArrayRef, ProtocolError> {
+fn convert(
+    array: &ArrayRef,
+    ty: &ColumnType,
+    column: &str,
+    calendar: &Calendar,
+) -> Result<ArrayRef, ProtocolError> {
     let any = array.as_any();
     let nulls = array.nulls().cloned();
     macro_rules! widen {
@@ -567,9 +590,26 @@ fn convert(array: &ArrayRef, ty: &ColumnType, column: &str) -> Result<ArrayRef, 
             let values: Decimal128Array = array.iter().map(|value| value.map(i128::from)).collect();
             Arc::new(values.with_data_type(data_type(ty))) as ArrayRef
         }),
-        (DataType::Timestamp(unit, _), _) => Some(timestamps(array, *unit, column)?),
+        (DataType::Timestamp(unit, zone), _) => {
+            // Spark never changed a time that has no zone.
+            let is_old = match zone.as_deref() {
+                Some(BITS_96) => calendar.old_96,
+                Some(_) => calendar.old,
+                None => false,
+            };
+            Some(timestamps(
+                array,
+                *unit,
+                column,
+                is_old.then_some(calendar),
+            )?)
+        }
         (DataType::Date32, _) => {
             let days = any.downcast_ref::<Date32Array>().ok_or_else(damaged)?;
+            let days = match calendar.old {
+                true => &days.unary(Calendar::day),
+                false => days,
+            };
             if days
                 .iter()
                 .flatten()
@@ -577,11 +617,11 @@ fn convert(array: &ArrayRef, ty: &ColumnType, column: &str) -> Result<ArrayRef, 
             {
                 return Err(outside(column));
             }
-            Some(array.clone())
+            Some(Arc::new(days.clone()) as ArrayRef)
         }
         (DataType::List(_), ColumnType::List(item)) => {
             let list = any.downcast_ref::<ListArray>().ok_or_else(damaged)?;
-            let items = convert(list.values(), &item.ty, column)?;
+            let items = convert(list.values(), &item.ty, column, calendar)?;
             ListArray::try_new(
                 Arc::new(field(ITEM, item)),
                 list.offsets().clone(),
@@ -597,7 +637,7 @@ fn convert(array: &ArrayRef, ty: &ColumnType, column: &str) -> Result<ArrayRef, 
                 .columns()
                 .iter()
                 .zip(fields)
-                .map(|(array, (_, typed))| convert(array, &typed.ty, column))
+                .map(|(array, (_, typed))| convert(array, &typed.ty, column, calendar))
                 .collect::<Result<Vec<_>, _>>()?;
             StructArray::try_new_with_length(
                 fields
@@ -622,8 +662,13 @@ fn outside(column: &str) -> ProtocolError {
     ))
 }
 
-/// Microseconds in UTC, or a refusal when that would lose digits.
-fn timestamps(array: &ArrayRef, unit: TimeUnit, column: &str) -> Result<ArrayRef, ProtocolError> {
+/// Microseconds in UTC, or a refusal when that would lose digits. With `old`, from that calendar.
+fn timestamps(
+    array: &ArrayRef,
+    unit: TimeUnit,
+    column: &str,
+    old: Option<&Calendar>,
+) -> Result<ArrayRef, ProtocolError> {
     let any = array.as_any();
     let changed: Result<TimestampMicrosecondArray, ProtocolError> = match unit {
         TimeUnit::Microsecond => any
@@ -649,7 +694,13 @@ fn timestamps(array: &ArrayRef, unit: TimeUnit, column: &str) -> Result<ArrayRef
             }),
         TimeUnit::Second => return Err(damaged()),
     };
-    let changed = changed?;
+    let mut changed = changed?;
+    if let Some(calendar) = old {
+        changed = changed.try_unary(|value| {
+            let same = calendar.time(value);
+            same.map_err(|why| refused(&format!("column \"{column}\" {why}")))
+        })?;
+    }
     if changed
         .iter()
         .flatten()

@@ -49,7 +49,10 @@ def camel_case(name):
 def annotation(value):
     if value is inspect.Signature.empty:
         return None
-    return value if isinstance(value, str) else without_address(inspect.formatannotation(value))
+    if isinstance(value, str):
+        return value
+    # Python before 3.14 writes `X | None` of a type variable as `typing.Optional[X]`.
+    return re.sub(r"typing\.Optional\[([^\[\]]+)\]", r"\1 | None", without_address(inspect.formatannotation(value)))
 
 
 def without_address(text):

@@ -255,6 +255,14 @@ empty too, and so can a total without groups, which may have no rows to add up. 
 | `bytes()` | `Uint8Array` |
 | `list(text())`, `record({ city: text() })` | A list, and an object |
 
+A value in a query takes the type and the size of the column next to it:
+
+- With a `float(32)`, `0.1` is a number of 32 bits too, so `where(Order.weight.eq(0.1))` finds the rows that were
+  written as `0.1`. For the 64-bit `0.1` of PySpark, write `Order.weight.toFloat().eq(0.1)`.
+- With an `int(8)`, `int(16)` or `int(32)`, a result that doesn't fit is an error and never another number. When
+  `Order.small.mul(100)` has to be larger, write `Order.small.toInt().mul(100)`.
+- Decimals are compared exactly, with every digit. PySpark first rounds them when both together need more than 38.
+
 `RowOf<typeof Order>` is the type of a row, and `NewRow<typeof Order>` of one to
 insert.
 

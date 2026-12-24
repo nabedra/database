@@ -126,12 +126,20 @@ class Column(Expression[T], Generic[T]):
     @overload  # type: ignore[override]
     def __eq__(self: Expression[Decimal | None], other: int | Decimal | Expression[int | None] | Expression[Decimal | None]) -> Column[bool]: ...  # noqa: E501
     @overload
+    def __eq__(self: Expression[list[U] | None], other: Expression[list[U | None] | None]) -> Column[bool]: ...
+    @overload
+    def __eq__(self: Expression[list[U | None] | None], other: Expression[list[U] | None]) -> Column[bool]: ...
+    @overload
     def __eq__(self, other: T | Expression[T | None]) -> Column[bool]: ...
     def __eq__(self, other: object) -> Column[bool]:
         return self._compared("eq", other)
 
     @overload  # type: ignore[override]
     def __ne__(self: Expression[Decimal | None], other: int | Decimal | Expression[int | None] | Expression[Decimal | None]) -> Column[bool]: ...  # noqa: E501
+    @overload
+    def __ne__(self: Expression[list[U] | None], other: Expression[list[U | None] | None]) -> Column[bool]: ...
+    @overload
+    def __ne__(self: Expression[list[U | None] | None], other: Expression[list[U] | None]) -> Column[bool]: ...
     @overload
     def __ne__(self, other: T | Expression[T | None]) -> Column[bool]: ...
     def __ne__(self, other: object) -> Column[bool]:
@@ -207,7 +215,13 @@ class Column(Expression[T], Generic[T]):
         """Is it empty?"""
         return self._call("is_null")
 
-    def same_as(self, other: T | Expression[T | None]) -> Column[bool]:
+    @overload
+    def same_as(self: Expression[list[U] | None], other: Expression[list[U | None] | None]) -> Column[bool]: ...
+    @overload
+    def same_as(self: Expression[list[U | None] | None], other: Expression[list[U] | None]) -> Column[bool]: ...
+    @overload
+    def same_as(self, other: T | Expression[T | None]) -> Column[bool]: ...
+    def same_as(self, other: object) -> Column[bool]:
         """Equal, and two empty values are equal too."""
         return self._call("same_as", other)
 
@@ -516,7 +530,7 @@ class Column(Expression[T], Generic[T]):
     @overload
     def round(self: Expression[Decimal | None], digits: int = 0) -> Column[Decimal | None]: ...
     def round(self, digits: int = 0) -> object:
-        """To this many decimals. A half goes away from zero."""
+        """To this many decimals. A half goes away from zero. A decimal keeps that many digits after the point."""
         _whole("round", digits, -38)
         return _make("round", (self,), (), {"digits": digits} if digits else None)
 
@@ -959,7 +973,7 @@ class Column(Expression[T], Generic[T]):
     @overload
     def to_text(self: Expression[object]) -> Column[str | None]: ...
     def to_text(self) -> object:
-        """As text."""
+        """As text. Bytes are read as UTF-8, with U+FFFD for what isn't text."""
         return self._call("to_text")
 
     @overload
@@ -1000,7 +1014,7 @@ class Column(Expression[T], Generic[T]):
     def to_decimal(self, digits: int, scale: int) -> Column[Decimal | None]: ...
     def to_decimal(self, digits: int, scale: int, *, errors: str | None = None) -> object:
         """to_decimal(12, 2) has 12 digits, 2 of them after the point. More of them are rounded."""
-        _digits(digits, scale, "to_decimal")
+        _digits(digits, scale, "to_decimal(12, 2)")
         return self._call("to_decimal", plain=(digits, scale), options=_errors(errors))
 
     @overload
@@ -1036,6 +1050,10 @@ class Column(Expression[T], Generic[T]):
     def fill_null(self: Expression[V | None], value: V | Expression[V]) -> Column[V]: ...
     @overload
     def fill_null(self: Expression[list[U] | None], value: Expression[list[U]]) -> Column[list[U]]: ...
+    @overload
+    def fill_null(self: Expression[list[U] | None], value: Expression[list[U | None]]) -> Column[list[U | None]]: ...
+    @overload
+    def fill_null(self: Expression[list[U | None] | None], value: Expression[list[U]]) -> Column[list[U | None]]: ...
     def fill_null(self, value: object) -> object:
         """This value where the column is empty."""
         if value is None:
@@ -1060,6 +1078,7 @@ class Column(Expression[T], Generic[T]):
         return self._call("list_length")
 
     def list_contains(self: Expression[list[U] | None], item: U | Expression[U]) -> Column[bool]:
+        """Whether an item is this value. Empty when none is and one of them is empty."""
         return _make("list_contains", (self, item))
 
     def list_get(self: Expression[list[U] | None], at: int | Expression[int]) -> Column[U | None]:
@@ -1409,7 +1428,7 @@ def _make(fn: str, args: tuple[object, ...], plain: tuple[object, ...] = (),
             if moved is not None:
                 return moved
         if known:
-            result, _ = check(fn, args, types, lambda at: label(args[at]), plain)
+            result, _ = check(fn, args, types, lambda at: label(args[at]), plain, options)
         if spec.total:
             if total or window:
                 raise QueryError(f"{fn}() is a total of {'a total' if total else 'an over()'}, which takes two steps. "
@@ -1506,10 +1525,10 @@ def _error(fn: str, error: object) -> dict[str, object] | None:
     return {"error": error}
 
 
-def _digits(digits: object, scale: object, fn: str) -> None:
+def _digits(digits: object, scale: object, right: str) -> None:
     if type(digits) is not int or type(scale) is not int or not 0 < digits <= 38 or not 0 <= scale <= digits:
         raise QueryError(f"A decimal has 1 to 38 digits, and its scale is part of them. {shown(digits)} and {shown(scale)} "
-                         f"don't fit. Write {fn}(12, 2).")
+                         f"don't fit. Write {right}.")
 
 
 def _span(last: object, order: tuple[Ordering, ...]) -> dict[str, object]:
@@ -1600,6 +1619,10 @@ class When(Column[T | None], Generic[T]):
 
     @overload
     def otherwise(self, value: T | Expression[T]) -> Column[T]: ...
+    @overload
+    def otherwise(self: When[list[U]], value: Expression[list[U | None]]) -> Column[list[U | None]]: ...
+    @overload
+    def otherwise(self: When[list[U | None]], value: Expression[list[U]]) -> Column[list[U | None]]: ...
     @overload
     def otherwise(self: When[Decimal], value: int | Expression[int]) -> Column[Decimal]: ...
     @overload
