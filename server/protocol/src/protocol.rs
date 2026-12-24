@@ -43,6 +43,8 @@ pub enum ErrorCode {
     #[doc(hidden)]
     SplitPublicationPending,
     OutcomeUnknown,
+    /// The machine that did the work stopped, and nothing of it is there.
+    Interrupted,
     InternalError,
 }
 impl ErrorCode {
@@ -51,7 +53,7 @@ impl ErrorCode {
             Self::ValidationError | Self::UnsupportedOperation => 400,
             Self::Unauthorized => 401,
             Self::NotFound => 404,
-            Self::Conflict => 409,
+            Self::Conflict | Self::Interrupted => 409,
             Self::LimitExceeded => 413,
             Self::Overloaded => 429,
             Self::StorageUnavailable | Self::SplitPublicationPending | Self::OutcomeUnknown => 503,

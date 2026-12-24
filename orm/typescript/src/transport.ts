@@ -85,6 +85,11 @@ const reads = new Set([
   "table.describe", "table.describe_id", "table.list", "table.list_page",
   "table.get", "files.describe", "query.collect", "query.count", "query.explain", "table.export",
 ])
+// Changes that take long. A request that was sent before changes nothing twice, so they are sent until the
+// database says what they did.
+const longChanges = new Set(["table.load", "query.save"])
+// How long another machine needs at most to go on with the work of one that stopped.
+const takeoverSeconds = 60
 const strictIntegers = new Set([
   "table.create", "table.describe", "table.describe_id", "table.list", "table.add_column", "table.drop_column",
   "table.get", "query.collect", "query.count", "table.insert_many", "table.load", "query.save", "table.export",
@@ -100,7 +105,11 @@ export const errorMappings: ReadonlyMap<string, { status: number; type: typeof N
   ["overloaded", { status: 429, type: OverloadedError }],
   ["storage_unavailable", { status: 503, type: StorageError }],
   ["outcome_unknown", { status: 503, type: UnknownOutcomeError }],
+  ["interrupted", { status: 409, type: StorageError }],
 ])
+const lostRead = "The database stopped answering. Nothing was changed, so ask again"
+const lostChange = "The database stopped answering, so nobody knows whether this was done. A save() with the same job is "
+  + "safe to repeat. Look at the table before you repeat another change"
 const maxReadRetries = 10
 const retryBaseSeconds = 0.1
 const retryCapSeconds = 2
@@ -403,7 +412,9 @@ function validateServerError(
   failure: (message: string) => NabedraError,
   read: boolean,
 ): never {
-  if (statusCode < 400 || statusCode > 599
+  // An answer that took long began before anybody knew whether it is an error.
+  const late = statusCode === 200
+  if ((!late && (statusCode < 400 || statusCode > 599))
       || !hasFields(value, "request_id", "error")
       || (value.request_id !== null && value.request_id !== requestId)) {
     throw failure("Invalid error response envelope")
@@ -411,6 +422,7 @@ function validateServerError(
   const error = value.error
   if (!isReceiptError(error) || error.code.length === 0) throw failure("Invalid error details")
   const known = errorMappings.get(error.code)
+  if (late) statusCode = known?.status ?? 500
   if ((known?.status ?? 500) !== statusCode
       || (error.code === "outcome_unknown" && error.outcome !== "unknown")) {
     throw failure("Error code/status/outcome mismatch")
@@ -630,11 +642,10 @@ export class Transport {
       mutation: boolean
       timeout?: number
       integers?: "bigint"
-      deadline?: number
       parse?: (body: Buffer) => unknown
     },
   ): Promise<{ status: number; value: JsonObject }> {
-    const { body, requestId, mutation, timeout, integers, deadline, parse } = options
+    const { body, requestId, mutation, timeout, integers, parse } = options
     const failure = (message: string, statusCode: number | null, network = false): NabedraError => {
       const kind = mutation ? UnknownOutcomeError : (network ? TransportError : ProtocolError)
       return new kind(message, { requestId, statusCode })
@@ -644,11 +655,12 @@ export class Transport {
       response = await this.exchange(method, route, {
         body,
         headers: { "Content-Type": "application/json", Accept: "application/json" },
-        timeout, deadline,
+        timeout,
       })
     } catch (error) {
       if (!(error instanceof ProtocolError || error instanceof TransportError)) throw error
-      throw failure(error.message, error.statusCode, error instanceof TransportError)
+      const lost = error instanceof TransportError
+      throw failure(lost ? (mutation ? lostChange : lostRead) : error.message, error.statusCode, lost)
     }
 
     const { status, headers } = response
@@ -675,8 +687,11 @@ export class Transport {
 
   /**
    * POST one operation. With readRetries, a read that fails with TransportError, OverloadedError or StorageError
-   * is sent again with a new request ID, after a jittered exponential backoff, while the attempts and the
-   * timeout allow. Mutations are never resent.
+   * is sent again with a new request ID, after a jittered exponential backoff, for the timeout after the first
+   * failure.
+   *
+   * A change is sent again only when that can't do it twice: as a new request when the server says that nothing of it
+   * was done, and save and load as the same request when their answer is lost.
    */
   async request<T = unknown>(
     operation: string,
@@ -684,19 +699,41 @@ export class Transport {
     decode?: (data: unknown) => T,
     parse?: (body: Buffer) => unknown,
   ): Promise<T> {
-    if (mutations.has(operation) || this.#readRetries === 0) return this.#requestOnce(operation, payload, decode, undefined, parse)
-    // One absolute deadline, in performance.now() seconds, for every attempt and backoff.
-    const deadline = performance.now() / 1000 + this.timeout
+    if (mutations.has(operation)) return this.#change(operation, payload, decode)
+    return this.#readAgain(() => this.#requestOnce(operation, payload, decode, parse))
+  }
+
+  async #readAgain<T>(read: () => Promise<T>): Promise<T> {
+    let end: number | undefined
     for (let attempt = 0; ; ++attempt) {
       try {
-        return await this.#requestOnce(operation, payload, decode, deadline, parse)
+        return await read()
       } catch (error) {
         const delay = Math.random() * Math.min(retryCapSeconds, retryBaseSeconds * 2 ** attempt)
-        if (!retryableRead(error) || attempt === this.#readRetries || performance.now() / 1000 + delay >= deadline) {
-          throw error
-        }
+        end ??= performance.now() / 1000 + this.timeout
+        if (!retryableRead(error) || attempt === this.#readRetries || performance.now() / 1000 + delay >= end) throw error
         await new Promise(resolve => setTimeout(resolve, delay * 1000))
-        if (performance.now() / 1000 >= deadline) throw error
+        if (performance.now() / 1000 >= end) throw error
+      }
+    }
+  }
+
+  async #change<T>(operation: string, payload: JsonObject, decode?: (data: unknown) => T): Promise<T> {
+    let requestId = randomUUID(), end: number | undefined
+    for (let attempt = 0; ; ++attempt) {
+      try {
+        return await this.#requestOnce(operation, payload, decode, undefined, requestId)
+      } catch (error) {
+        if (error instanceof NabedraError && error.code === "interrupted") requestId = randomUUID()
+        else if (!longChanges.has(operation) || !(error instanceof UnknownOutcomeError)) throw error
+        // The beginning of an answer says that somebody did the work until then.
+        if (end === undefined || (error as NabedraError).statusCode === 200) {
+          end = performance.now() / 1000 + Math.max(this.timeout, takeoverSeconds)
+          attempt = 0
+        }
+        const delay = Math.random() * Math.min(retryCapSeconds, retryBaseSeconds * 2 ** attempt)
+        if (performance.now() / 1000 + delay >= end) throw error
+        await new Promise(resolve => setTimeout(resolve, delay * 1000))
       }
     }
   }
@@ -705,24 +742,25 @@ export class Transport {
     operation: string,
     payload: JsonObject,
     decode?: (data: unknown) => T,
-    deadline?: number,
     parse?: (body: Buffer) => unknown,
+    requestId: string = randomUUID(),
   ): Promise<T> {
     const mutation = mutations.has(operation)
     if (!mutation && !reads.has(operation)) throw new ValidationError("Unsupported v0 operation")
     if (decode !== undefined && typeof decode !== "function") {
       throw new ValidationError("Result decoder must be callable")
     }
-    const requestId = randomUUID()
     const body = operationBody(operation, payload, requestId)
     const { status, value } = await this.#envelope("POST", "/v1/operations", {
-      body, requestId, mutation, integers: strictIntegers.has(operation) ? "bigint" : undefined, deadline, parse,
+      body, requestId, mutation, integers: strictIntegers.has(operation) ? "bigint" : undefined, parse,
     })
     const failure = (message: string): NabedraError => {
       const kind = mutation ? UnknownOutcomeError : ProtocolError
       return new kind(message, { requestId, statusCode: status })
     }
-    if (status !== 200) validateServerError(value, requestId, status, failure, !mutation)
+    if (status !== 200 || Object.hasOwn(value, "error")) {
+      validateServerError(value, requestId, status, failure, !mutation)
+    }
     if (!hasFields(value, "request_id", "data") || value.request_id !== requestId) {
       throw failure("Invalid success envelope or request ID")
     }
@@ -739,23 +777,17 @@ export class Transport {
 
   /** One part of a result in Arrow, and the text that asks for the next one. */
   async requestArrow(payload: JsonObject): Promise<{ body: Buffer; next: string | null }> {
-    const deadline = performance.now() / 1000 + this.timeout
-    for (let attempt = 0; ; ++attempt) {
-      try {
-        return await this.#arrowOnce(payload, deadline)
-      } catch (error) {
-        const delay = Math.random() * Math.min(retryCapSeconds, retryBaseSeconds * 2 ** attempt)
-        if (!retryableRead(error) || attempt === this.#readRetries || performance.now() / 1000 + delay >= deadline) throw error
-        await new Promise(resolve => setTimeout(resolve, delay * 1000))
-      }
-    }
+    return this.#readAgain(() => this.#arrowOnce(payload))
   }
 
-  async #arrowOnce(payload: JsonObject, deadline: number): Promise<{ body: Buffer; next: string | null }> {
+  async #arrowOnce(payload: JsonObject): Promise<{ body: Buffer; next: string | null }> {
     const requestId = randomUUID()
     const { status, headers, body } = await this.exchange("POST", "/v1/operations", {
-      body: operationBody("query.collect", payload, requestId), deadline,
+      body: operationBody("query.collect", payload, requestId),
       headers: { "Content-Type": "application/json", Accept: "application/vnd.apache.arrow.stream, application/json" },
+    }).catch((error: unknown) => {
+      if (!(error instanceof TransportError)) throw error
+      throw new TransportError(lostRead, { requestId, statusCode: error.statusCode })
     })
     const failure = (message: string): NabedraError => new ProtocolError(message, { requestId, statusCode: status })
     const content = headers["content-type"]?.split(";", 1)[0].trim().toLowerCase()
@@ -767,7 +799,14 @@ export class Transport {
     try {
       if (content === "application/json") value = parseJson(body)
     } catch { /* Refused below. */ }
-    if (status === 200 || !isJsonObject(value)) throw failure("Expected Arrow data")
+    if (status === 200 && hasFields(value, "request_id", "data") && value.request_id === requestId
+        && hasFields(value.data, "arrow", "next") && typeof value.data.arrow === "string") {
+      const { arrow, next } = value.data
+      return { body: Buffer.from(arrow as string, "base64"), next: typeof next === "string" ? next : null }
+    }
+    if (!isJsonObject(value) || (status === 200 && !Object.hasOwn(value, "error"))) {
+      throw failure("Expected Arrow data")
+    }
     validateServerError(value, requestId, status, failure, true)
   }
 

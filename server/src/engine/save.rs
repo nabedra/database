@@ -32,11 +32,12 @@ use crate::{
 use nabedra_protocol::{ExactCount, check::Column};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     pin::Pin,
-    sync::{Arc, atomic::AtomicU32},
+    sync::{Arc, Mutex, Weak, atomic::AtomicU32},
     time::Duration,
 };
+use tokio::sync::OwnedMutexGuard;
 use uuid::Uuid;
 
 /// How often the rows are fitted to a table that others change at the same time.
@@ -100,6 +101,16 @@ fn failed(code: ErrorCode, message: impl Into<String>) -> ProtocolError {
     ProtocolError::new(code, message, Outcome::NotApplied)
 }
 
+fn is_there(payload: &SavePayload) -> ProtocolError {
+    failed(
+        ErrorCode::Conflict,
+        format!(
+            "table \"{}\" is there already. The modes \"replace\", \"append\" and \"merge\" change it",
+            payload.name
+        ),
+    )
+}
+
 fn unknown() -> ProtocolError {
     ProtocolError::new(
         ErrorCode::OutcomeUnknown,
@@ -124,6 +135,28 @@ fn budget() -> Result<HistoryBudget, ProtocolError> {
     HistoryBudget::new(4096, 64 << 20, deadline).map_err(|_| unknown())
 }
 
+/// Who does a job now, by the leader that lets it, the table and the job.
+type Turns = BTreeMap<(Uuid, u64, String, String), Weak<tokio::sync::Mutex<()>>>;
+
+/// Waits until nobody on this server does the same job. All changes of a database are made on one server, so
+/// whoever sends a job that is running gets what it did, and the work isn't done twice.
+async fn turn(fence: CatalogFence, table: String, job: String) -> OwnedMutexGuard<()> {
+    static TURNS: Mutex<Turns> = Mutex::new(BTreeMap::new());
+    let one = {
+        let mut turns = TURNS.lock().unwrap_or_else(|error| error.into_inner());
+        turns.retain(|_, one| one.strong_count() != 0);
+        let place = turns
+            .entry((fence.run_id, fence.scheduler_term, table, job))
+            .or_default();
+        place.upgrade().unwrap_or_else(|| {
+            let one = Arc::default();
+            *place = Arc::downgrade(&one);
+            one
+        })
+    };
+    one.lock_owned().await
+}
+
 fn settled(decision: Decision) -> EncodedResponse {
     EncodedResponse {
         status: decision.response_status,
@@ -146,6 +179,18 @@ impl<S> Save<'_, S> {
         S: Store<B>,
     {
         let storage = self.store.storage();
+        let _turn = match work {
+            Work::Save(SavePayload {
+                job: Some(job),
+                name,
+                ..
+            }) => Some(turn(self.fence, name.clone(), job.clone()).await),
+            Work::Save(_) => None,
+            // Two loads into one table would each read the files that the other has read already.
+            Work::Load(payload) => {
+                Some(turn(self.fence, payload.table_id.to_string(), String::new()).await)
+            }
+        };
         let to = To {
             target: self.target,
             commit: nabedra_rt::ids::uuid_v4(),
@@ -154,6 +199,9 @@ impl<S> Save<'_, S> {
         };
         let mut ready = None;
         let mut loading = None;
+        // Why nothing can be written. It was so while the request ran, and stays the answer whatever
+        // others do until it is noted.
+        let mut refused: Option<ProtocolError> = None;
         // The files of a write that takes longer than any should are removed.
         let last = nabedra_rt::time::now() + Duration::from_millis(KEPT_MS / 3 * 2);
         for attempt in 1..=ATTEMPTS {
@@ -166,7 +214,13 @@ impl<S> Save<'_, S> {
             }
             (self.guard)().await?;
             let base = self.base(binding).await?;
+            if let (None, Work::Save(payload)) = (&base, work)
+                && let Some(answer) = self.made_meanwhile(request, payload, binding).await?
+            {
+                return Ok(answer);
+            }
             let next = match work {
+                _ if refused.is_some() => Err(refused.clone().expect("it is there")),
                 Work::Save(payload) => self
                     .next(payload, binding, base.as_ref(), pins, &to, &mut ready)
                     .await
@@ -192,16 +246,85 @@ impl<S> Save<'_, S> {
                     "the write took longer than 12 hours",
                 ));
             }
+            refused = next.as_ref().err().filter(|error| is_final(error)).cloned();
             let next = next.map(|(snapshot, answer)| {
                 let encoded = response::encode_success(request.request_id, &answer, false);
                 (snapshot, encoded)
             });
+            let is_new = base.is_none();
             if let Some(answer) = self.publish(request, body, binding, base, next).await? {
+                if let (true, 409, Work::Save(payload)) = (is_new, answer.status, work)
+                    && let Some(answer) = self.made_meanwhile(request, payload, binding).await?
+                {
+                    return Ok(answer);
+                }
                 join::later(&self.store, self.pool, binding.table_id(), self.target);
                 return Ok(answer);
             }
         }
         Err(unknown())
+    }
+
+    /// The answer of a save to a name that had no table when it was asked for and has one now.
+    async fn made_meanwhile<B: ObjectStore + 'static>(
+        &self,
+        request: &Request,
+        payload: &SavePayload,
+        binding: &TableRequestBinding,
+    ) -> Result<Option<EncodedResponse>, ProtocolError>
+    where
+        S: Store<B>,
+    {
+        let storage = self.store.storage();
+        let (table, there) = named_table(storage, &payload.name, self.fence)
+            .await
+            .map_err(|_| unknown())?;
+        // An earlier try of this request can have made it.
+        let Some(there) = there.filter(|_| table != binding.table_id()) else {
+            return Ok(None);
+        };
+        let id = request.request_id;
+        Ok(Some(match self.finished(&there, payload).await? {
+            Some(saved) => response::encode_success(id, &saved, false),
+            None if payload.mode == SaveMode::Create => {
+                response::encode_error(Some(id), is_there(payload))
+            }
+            None => {
+                let error = failed(
+                    ErrorCode::Interrupted,
+                    format!(
+                        "another program made the table \"{}\" at the same moment. Nothing was changed, so \
+                         do it again",
+                        payload.name
+                    ),
+                );
+                response::encode_error(Some(id), error)
+            }
+        }))
+    }
+
+    /// What the job of a save did, if it is done.
+    async fn finished<B: ObjectStore + 'static>(
+        &self,
+        table: &LoadedTableHead,
+        payload: &SavePayload,
+    ) -> Result<Option<Saved>, ProtocolError>
+    where
+        S: Store<B>,
+    {
+        let Some(job) = &payload.job else {
+            return Ok(None);
+        };
+        let storage = self.store.storage();
+        let found = storage.finished_job(table, job, budget()?).await;
+        found
+            .map_err(storage_failure)?
+            .map(|decision| {
+                serde_json::from_str(&decision.response_body)
+                    .map(|answer: SuccessResponse<Saved>| answer.data)
+                    .map_err(|_| unknown())
+            })
+            .transpose()
     }
 
     /// The table as it is, if the request is about one.
@@ -322,26 +445,14 @@ impl<S> Save<'_, S> {
         S: Store<B>,
     {
         let storage = self.store.storage();
-        if let (Some(base), Some(job)) = (base, &payload.job) {
-            let found = storage.finished_job(base, job, budget()?).await;
-            if let Some(decision) = found.map_err(storage_failure)? {
-                let answer: SuccessResponse<Saved> =
-                    serde_json::from_str(&decision.response_body).map_err(|_| unknown())?;
-                return Ok((base.snapshot().clone(), answer.data));
-            }
+        if let Some(base) = base
+            && let Some(saved) = self.finished(base, payload).await?
+        {
+            return Ok((base.snapshot().clone(), saved));
         }
         let base = base.map(LoadedTableHead::snapshot);
         match (base, payload.mode) {
-            (Some(_), SaveMode::Create) => {
-                return Err(failed(
-                    ErrorCode::Conflict,
-                    format!(
-                        "table \"{}\" is there already. The modes \"replace\", \"append\" and \"merge\" \
-                         change it",
-                        payload.name
-                    ),
-                ));
-            }
+            (Some(_), SaveMode::Create) => return Err(is_there(payload)),
             (None, SaveMode::Merge) => {
                 return Err(failed(
                     ErrorCode::NotFound,
@@ -529,14 +640,15 @@ impl<S> Save<'_, S> {
             Made::Files { shards, .. } => {
                 return add_after(storage, self.pool, base, shards.clone()).await;
             }
-            Made::Sorted(sorted) => sorted.take(),
+            Made::Sorted { sorted, .. } => sorted,
         };
-        let sorted = sorted.ok_or_else(unknown)?;
         let (shards, _memory) = shards_of(storage, self.pool, base).await?;
-        let (sorted, changes) = sorted
+        let rows = sorted.take().ok_or_else(unknown)?;
+        let (rows, changes) = rows
             .meet(&self.store, self.pool, shards, equal, to.clone())
             .await?;
-        *made = Made::Sorted(Some(sorted));
+        *sorted = Some(rows);
+        let changes = changes?;
         let id = base.descriptor.id;
         let mut index = base.index.clone();
         // From the last one on, so that the places of the others stay as they are.

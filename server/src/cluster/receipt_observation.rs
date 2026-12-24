@@ -31,13 +31,21 @@ pub(super) trait QueueAccess {
     ) -> impl Future<Output = Result<Receipt>> + Send;
 }
 
-// The operation budget starts before submission and covers every observation.
-// Healthy pending receipts reset only the shorter mutation recovery window.
-pub(super) const OPERATION_TIMEOUT: Duration = Duration::from_secs(25);
-const MAX_MUTATION_TRANSIENT_FAILURES: usize = 3;
-const RECOVERY_WINDOW: Duration = Duration::from_secs(5);
+/// How long nobody may prove that the work is alive. Work itself takes as long as it takes: the machine that
+/// does it proves that it goes on, and the clock starts again.
+pub(super) const SILENCE: Duration = Duration::from_secs(25);
+/// Work that failed and is tried again only counts as alive once it runs for this long.
+const STEADY: Duration = Duration::from_secs(5);
+/// How often work may fail and be tried again while somebody waits for it.
+const MAX_TROUBLES: usize = 10;
 const MIN_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const MAX_POLL_INTERVAL: Duration = Duration::from_millis(400);
+
+/// How long to wait before the next look. Work that takes long is looked at less often.
+fn next_look(last: Duration, waited: Duration) -> Duration {
+    let slow = (waited / 50).min(Duration::from_secs(2));
+    (last * 2).min(MAX_POLL_INTERVAL.max(slow))
+}
 
 fn transient(code: protocol::ErrorCode) -> bool {
     matches!(
@@ -54,7 +62,7 @@ pub(super) fn unobserved(id: Uuid, mutation: bool) -> EncodedResponse {
     } else {
         protocol::ProtocolError::new(
             protocol::ErrorCode::StorageUnavailable,
-            "read result unavailable",
+            "the machine that did this doesn't answer. Nothing was changed, so ask again",
             protocol::Outcome::NotApplied,
         )
     };
@@ -72,7 +80,7 @@ pub(super) async fn route<Q: QueueAccess, S>(
     let id = parsed.request_id;
     let mutation = parsed.operation.is_mutation();
     drop(parsed);
-    let completion_end = time::now() + OPERATION_TIMEOUT;
+    let completion_end = time::now() + SILENCE;
     let gone = AtomicBool::new(false);
     let mut disconnect = std::pin::pin!(
         async {
@@ -121,7 +129,7 @@ pub(super) async fn route<Q: QueueAccess, S>(
     tokio::select! {
         biased;
         _ = disconnect => Ok(unobserved(id, mutation)),
-        response = observe(queue, id, mutation, run_id, request_id, context, completion_end) => response,
+        response = observe(queue, id, mutation, run_id, request_id, context) => response,
     }
 }
 
@@ -132,18 +140,16 @@ async fn observe(
     run_id: Uuid,
     request_id: Uuid,
     context: Option<RequestContext>,
-    completion_end: tokio::time::Instant,
 ) -> Result<EncodedResponse> {
-    let mut failures = 0usize;
-    let mut recovery_end = None;
+    let began = time::now();
+    let (mut heard, mut trouble) = (began, None);
+    let mut troubles = 0;
+    let mut failures = 0u32;
     let mut poll_interval = MIN_POLL_INTERVAL;
     loop {
         // QueueAccess::lookup reloads authority and signs a new exchange each
         // time. This helper has no path back to Submit after acceptance.
-        let end = recovery_end.unwrap_or(completion_end);
-        if time::now() >= end {
-            return Ok(unobserved(id, mutation));
-        }
+        let end = heard + SILENCE;
         let observation =
             match timeout_at(end, queue.lookup(run_id, request_id, context.clone())).await {
                 Ok(result) if time::now() < end => result,
@@ -151,47 +157,48 @@ async fn observe(
             };
         let receipt = match observation {
             Ok(receipt) => receipt,
-            Err(error) => {
-                if !transient(error.code) {
-                    return Ok(if mutation {
-                        route_failure(id, true, error)
-                    } else if error.code == protocol::ErrorCode::NotFound {
-                        encode_error(Some(id), error)
-                    } else {
-                        unobserved(id, false)
-                    });
-                }
+            // Another machine takes over when the one that did the work is gone, and answers then.
+            Err(error) if transient(error.code) => {
+                let backoff = Duration::from_millis(50 << failures.min(4));
                 failures += 1;
-                let end = if mutation {
-                    if failures >= MAX_MUTATION_TRANSIENT_FAILURES {
-                        return Ok(unobserved(id, true));
-                    }
-                    *recovery_end
-                        .get_or_insert_with(|| (time::now() + RECOVERY_WINDOW).min(completion_end))
-                } else {
-                    completion_end
-                };
-                let backoff = Duration::from_millis(50 << (failures - 1).min(3));
                 if time::now() + backoff >= end {
                     return Ok(unobserved(id, mutation));
                 }
                 time::sleep(backoff).await;
                 continue;
             }
+            Err(error) => {
+                return Ok(if mutation {
+                    route_failure(id, true, error)
+                } else if error.code == protocol::ErrorCode::NotFound {
+                    encode_error(Some(id), error)
+                } else {
+                    unobserved(id, false)
+                });
+            }
         };
         if receipt.run_id != run_id || receipt.request_id != request_id {
             return Ok(unobserved(id, mutation));
         }
         failures = 0;
-        recovery_end = None;
         if receipt.state == RequestState::Abandoned {
             return Ok(unobserved(id, mutation));
         }
         if receipt.state.terminal() {
             return Ok(encode_synchronous_receipt(receipt));
         }
-        time::sleep_until((time::now() + poll_interval).min(completion_end)).await;
-        poll_interval = (poll_interval * 2).min(MAX_POLL_INTERVAL);
+        let now = time::now();
+        if receipt.state == RequestState::Reconciling {
+            troubles += usize::from(trouble.is_none());
+            trouble = Some(now);
+            if troubles > MAX_TROUBLES {
+                return Ok(unobserved(id, mutation));
+            }
+        } else if trouble.is_none_or(|last| now - last >= STEADY) {
+            (heard, trouble) = (now, None);
+        }
+        time::sleep_until((now + poll_interval).min(heard + SILENCE)).await;
+        poll_interval = next_look(poll_interval, now - began);
     }
 }
 
@@ -375,7 +382,7 @@ mod tests {
         }
     }
     #[tokio::test(start_paused = true)]
-    async fn q04_transient_streak_has_exact_bound_backoff_and_unknown_exhaustion() {
+    async fn q04_a_queue_that_stays_silent_ends_in_unknown() {
         for code in [
             ErrorCode::StorageUnavailable,
             ErrorCode::Overloaded,
@@ -387,7 +394,7 @@ mod tests {
                 .replies
                 .lock()
                 .unwrap()
-                .extend((0..3).map(|_| (Duration::ZERO, Err(failure(code)))));
+                .extend((0..34).map(|_| (Duration::ZERO, Err(failure(code)))));
             let response = route(
                 &script,
                 body.clone(),
@@ -400,11 +407,10 @@ mod tests {
             let value: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
             assert_eq!(value["error"]["outcome"], "unknown");
             assert_eq!(value["request_id"], script.accepted.request_id.to_string());
-            assert_once(&script, &body, &context, 3);
-            let calls = script.observations.lock().unwrap();
-            assert_eq!(calls[0].3, began);
-            assert_eq!(calls[1].3 - began, Duration::from_millis(50));
-            assert_eq!(calls[2].3 - began, Duration::from_millis(150));
+            let calls = script.observations.lock().unwrap().len();
+            assert_once(&script, &body, &context, calls);
+            let waited = time::now() - began;
+            assert!(waited <= SILENCE && waited > SILENCE - Duration::from_secs(1));
         }
     }
     #[tokio::test(start_paused = true)]
@@ -457,11 +463,11 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(response.status, 503);
-        assert_eq!(time::now() - began, RECOVERY_WINDOW);
+        assert_eq!(time::now() - began, SILENCE);
         assert_once(&script, &body, &context, 2);
     }
     #[tokio::test(start_paused = true)]
-    async fn q04_reconciling_receipts_cannot_extend_the_operation_deadline() {
+    async fn q04_reconciling_receipts_do_not_prove_that_the_work_is_alive() {
         for mutation in [false, true] {
             let (script, body, context) = fixture_for(mutation);
             let mut pending = terminal(&script);
@@ -481,7 +487,7 @@ mod tests {
             )
             .await
             .unwrap();
-            assert_eq!(time::now() - began, Duration::from_secs(25));
+            assert_eq!(time::now() - began, SILENCE);
             assert_eq!(response.status, 503);
             let value: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
             assert_eq!(
@@ -498,6 +504,21 @@ mod tests {
             );
             assert_once(&script, &body, &context, 3);
         }
+    }
+    #[tokio::test(start_paused = true)]
+    async fn q04_work_that_runs_is_waited_for_as_long_as_it_takes() {
+        let (script, body, context) = fixture();
+        let mut running = terminal(&script);
+        running.state = RequestState::Running;
+        running.result = None;
+        {
+            let mut replies = script.replies.lock().unwrap();
+            replies.extend((0..60).map(|_| (Duration::from_secs(20), Ok(running.clone()))));
+            replies.push_back((Duration::ZERO, Ok(terminal(&script))));
+        }
+        let staging = IngressCharge(script.released.clone());
+        let response = route(&script, body, Some(context), staging).await.unwrap();
+        assert_eq!(response.status, 200);
     }
     #[tokio::test(start_paused = true)]
     async fn q04_read_losing_object_access_returns_storage_error() {
@@ -595,7 +616,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(response.status, 200);
-        assert!(time::now() - began > RECOVERY_WINDOW);
+        assert!(time::now() - began > Duration::from_secs(20));
         assert_once(&script, &body, &context, 5);
         let (script, body, context) = fixture();
         let mut failed = terminal(&script);
