@@ -1,0 +1,12 @@
+id = "olap-007"
+module = "olap"
+kinds = ["D", "R"]
+guarantees = []
+tiers = ["T2"]
+# Record OLAP-007 of 1.0, "Sums, counts and averages are exact or an error". It builds three servers, and
+# compares what clusters of 1, 2 and 3 machines answer with a calculation in Python's own exact numbers.
+command = ["bash", "docs/testing/1.0.0/olap/helpers/OLAP-007/run.sh"]
+cwd = "."
+timeout_s = 18000
+needs = ["docker", "node"]
+result_parser = "unittest"

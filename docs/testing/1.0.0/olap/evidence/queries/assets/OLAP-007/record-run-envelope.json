@@ -1,0 +1,38 @@
+{
+  "artifacts": [
+    {
+      "name": "olap007-e2bead7-142754--olap-007.log",
+      "sha256": "9d82758a5c7542167e07bec2400f8dd62802a082ff2d5816f4a9c92735e1446c"
+    }
+  ],
+  "assertions": {
+    "executed": 5,
+    "failed": 1,
+    "not_run": []
+  },
+  "build": {
+    "binary_sha256": null,
+    "features": [],
+    "profile": null
+  },
+  "check": "olap-007",
+  "duration_s": 5653.761,
+  "guarantees": [],
+  "kind": "D R",
+  "mode": null,
+  "result": "fail",
+  "run": {
+    "attempt": 1,
+    "date": "2026-12-23T14:28:44.302181+00:00",
+    "request_id": "olap007-e2bead7-142754",
+    "runner": "GitHub Actions 1000005840",
+    "url": "https://github.com/nabedra/database/actions/runs/51356077778"
+  },
+  "scenarios": [],
+  "schema": "nabedra.evidence/1",
+  "seeds": null,
+  "sha": "e2bead7431f667bdaf7c4a98ddba3aa8489557ad",
+  "sim_core_hours": null,
+  "tree_clean": false,
+  "virtual_hours": null
+}
