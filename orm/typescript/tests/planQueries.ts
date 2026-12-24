@@ -32,7 +32,9 @@ export const Visit = model("visits", {
   body: bytes(),
 }, { key: "id" })
 
-export const Reading = model("readings", { id: int(), place: int(16), level: int(32), heat: float(32) }, { key: "id" })
+export const Reading = model("readings", {
+  id: int(), place: int(16), level: int(32), heat: float(32), near: list(int(8)), marks: list(int(8).optional()),
+}, { key: "id" })
 
 const Sales = shape({
   country: Order.country,
@@ -184,6 +186,50 @@ export const queries = {
       warm: heat.mul(0.5), warmer: heat.add(1), cold: heat.div(2),
     })
   },
+  "rounding a decimal": (db: Database) => db.table(Order).select({
+    whole: Order.price.round(), tens: Order.price.round(-1), same: Order.price.round(5), mean: Order.price.round().avg().over(),
+    up: Order.price.round().gt(Order.price), either: when(Order.quantity.gt(1), Order.price.round()).otherwise(Order.price),
+  }),
+  "lists of small numbers": (db: Database) => {
+    const { near, marks } = Reading
+    return db.table(Reading).select({
+      has: marks.listContains(7), never: marks.listContains(300), first: near.listGet(0), same: near.eq(marks), alike: marks.sameAs(near),
+      either: when(Reading.place.gt(0), near).otherwise(marks), other: when(Reading.place.gt(0), marks).otherwise(near),
+      before: near.listGet(0).previous(1, 0).over({ orderBy: Reading.id }),
+    })
+  },
+  "union of lists": (db: Database) => db.table(Reading).select({ id: Reading.id, seen: Reading.near })
+    .union(db.table(Reading).select({ id: Reading.id, seen: Reading.marks })),
+  "not a number as a value": (db: Database) => db.table(Visit).select({
+    odd: Visit.seconds.isIn([NaN]), visits: count(), most: when(Visit.paid, NaN).otherwise(0).max(),
+  }),
+  "infinities in totals": (db: Database) => {
+    const paid = (yes: number) => when(Visit.paid, yes)
+    return db.table(Visit).select({
+      up: paid(Infinity).otherwise(Visit.seconds).percentile(0.5).optional(), down: paid(-Infinity).otherwise(Visit.seconds).percentile(0.5).optional(),
+      both: paid(Infinity).otherwise(-Infinity).percentile(0.3).optional(), all: paid(Infinity).percentile(0.25).optional(),
+      still: Visit.id.sub(Visit.id).correlation(paid(Infinity).otherwise(Visit.seconds)).optional(),
+      moves: Visit.id.correlation(paid(Infinity).otherwise(Visit.seconds)).optional(),
+    })
+  },
+  "a filter after what fails": (db: Database) => db.table(Visit)
+    .withColumns({ share: Visit.id.div(Visit.id.sub(1)), place: rowNumber().over({ orderBy: Visit.id }) })
+    .explode(s => s.tags).where(Visit.id.toFloat().ceil().gt(1)).select(s => ({ share: s.share, place: s.place })),
+  "an empty condition before what fails": (db: Database) => db.table(Order).where(Order.coupon.ne("X"))
+    .where(Order.quantity.div(Order.coupon.fillNull("").length()).gt(1)).select({ id: Order.id }),
+  "a filter on one side of a full join": (db: Database) => db.table(Order)
+    .withColumns({ share: Order.quantity.div(Order.quantity.sub(1)) })
+    .join(db.table(Customer), Order.customer_id.eq(Customer.id), "full")
+    .where(Order.quantity.toFloat().gt(1), Order.quantity.fillNull(0).gt(1)).select(s => ({ id: Order.id.optional(), share: s.share.optional() })),
+  "a full join that asks one side only": (db: Database) => db.table(Order)
+    .join(db.table(Customer), Order.coupon.eq(Order.country), "full")
+    .select({ name: Customer.name.optional(), either: Order.coupon.fillNull(Order.country).optional() }),
+  "a value next to a total": (db: Database) => db.table(Order).where(Order.quantity.gt(1000))
+    .select({ label: concat("all ", "orders"), revenue: Order.price.sum().optional(), orders: count() }),
+  "windows over values": (db: Database) => db.table(Visit).select({
+    id: Visit.id, place: rowNumber().over({ orderBy: [Visit.seconds.eq(NaN), Visit.id] }),
+    total: Visit.weight.fillNull(NaN).sum().over({ per: Visit.page }),
+  }),
   "math on floats": (db: Database) => {
     const x = Visit.seconds
     return db.table(Visit).select({

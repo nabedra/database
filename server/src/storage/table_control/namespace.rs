@@ -845,7 +845,12 @@ impl<B: ObjectStore> Storage<B> {
                 existing.validate(binding, name)?;
                 // The rows of a save are other files each time. Those of the first intent are all there.
                 let save = !intent.snapshot.index.is_empty() || !existing.snapshot.index.is_empty();
-                if existing.snapshot != intent.snapshot && !save {
+                // So is the page of an empty index.
+                let same = TableSnapshot {
+                    index: existing.snapshot.index.clone(),
+                    ..intent.snapshot
+                };
+                if existing.snapshot != same && !save {
                     return Err(StorageError::Conflict);
                 }
                 Ok(existing)

@@ -195,7 +195,10 @@ async fn concurrent_writes_release_endpoint_dependencies_before_retrying() {
         let key = state
             .objects
             .iter()
-            .filter(|(key, (bytes, _))| key.starts_with(&prefix) && bytes.ends_with(b"d"))
+            // The bytes of the key come before the 16 that make each object the only one of its kind.
+            .filter(|(key, (bytes, _))| {
+                key.starts_with(&prefix) && bytes[..bytes.len() - 16].ends_with(b"d")
+            })
             .min_by_key(|(_, (bytes, _))| bytes.len())
             .map(|(key, _)| key.clone())
             .expect("external right fence");

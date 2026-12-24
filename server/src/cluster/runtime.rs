@@ -479,20 +479,15 @@ impl Api {
         }) {
             drop(parsed);
             staging = None;
-            let end = time::now() + receipt_observation::OPERATION_TIMEOUT;
             let answer = tokio::select! {
                 biased;
                 _ = &mut disconnected => return Ok(receipt_observation::unobserved(request, false)),
-                answer = time::timeout_at(end, reader.answer(request, &bytes, end)) => answer,
+                answer = reader.answer(request, &bytes, receipt_observation::SILENCE) => answer,
             };
-            match answer {
-                Ok(Some(answer)) => {
-                    // Its pins leave records behind.
-                    self.lead.owes_clean_up();
-                    return Ok(answer);
-                }
-                Ok(None) => {}
-                Err(_) => return Ok(receipt_observation::unobserved(request, false)),
+            if let Some(answer) = answer {
+                // Its pins leave records behind.
+                self.lead.owes_clean_up();
+                return Ok(answer);
             }
         }
         receipt_observation::route(self, bytes, context, staging, disconnected).await
@@ -712,7 +707,8 @@ fn route_failure(id: Uuid, accepted: bool, error: protocol::ProtocolError) -> En
 fn unknown() -> protocol::ProtocolError {
     protocol::ProtocolError::new(
         ErrorCode::OutcomeUnknown,
-        "logical request outcome unavailable",
+        "the machine that did this doesn't answer, so nobody knows whether it was done. A save() with the same \
+         job is safe to repeat. Look at the table before you repeat another change",
         protocol::Outcome::Unknown,
     )
 }
@@ -742,7 +738,7 @@ async fn operations(State(api): State<Arc<Api>>, request: Request) -> Response {
         Err(error) => return response(encode_error(None, error)),
     };
     // Signal disconnect to the admission wait and receipt observation.
-    let (_client, disconnected) = oneshot::channel::<()>();
+    let (client, disconnected) = oneshot::channel::<()>();
     let work = admitted.spawn(move || async move {
         let result = async {
             let _staging = api.pool.scheduler().charge_memory(
@@ -761,16 +757,16 @@ async fn operations(State(api): State<Arc<Api>>, request: Request) -> Response {
             crate::api::result::answer(&*api, bytes, context, submit).await
         }
         .await;
-        Ok(match result {
-            Ok(answer) => answer.respond(),
-            Err(error) => response(encode_error(None, error)),
-        })
+        Ok(result.unwrap_or_else(|error| encode_error(None, error).into()))
     });
     match work {
-        Ok(work) => work
-            .receive()
-            .await
-            .unwrap_or_else(|e| response(encode_error(None, e))),
+        Ok(work) => {
+            let answer = async {
+                let answer = work.receive().await;
+                answer.unwrap_or_else(|error| encode_error(None, error).into())
+            };
+            crate::api::late::respond(answer, client).await
+        }
         Err(e) => response(encode_error(None, e)),
     }
 }
@@ -2010,15 +2006,18 @@ mod queue_response_tests {
         let mut receipt_submit = request(Body::from(read.clone()), read.len());
         *receipt_submit.uri_mut() = "/v1/requests".parse().unwrap();
         let lost_receipt = error(submit_request(State(api.clone()), receipt_submit).await).await;
-        let rejected_read = (
-            503,
-            json!(id),
-            json!("storage_unavailable"),
-            json!("not_applied"),
-        );
+        // A read is tried again for a while, so its answer has begun by then.
+        let rejected_read = |status: u16| {
+            (
+                status,
+                json!(id),
+                json!("storage_unavailable"),
+                json!("not_applied"),
+            )
+        };
         assert_eq!(
             (lost_read, lost_receipt),
-            (rejected_read.clone(), rejected_read)
+            (rejected_read(200), rejected_read(503))
         );
         let lost_reply = error(
             operations(

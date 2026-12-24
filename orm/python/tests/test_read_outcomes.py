@@ -181,13 +181,10 @@ class ReadOutcomeTests(unittest.TestCase):
         # Only transient failures are retried. A refused question looks once whether the table changed.
         self.assertEqual([request['operation'] for _, request in self.peer.seen], ['query.count', 'table.describe'])
 
-    def test_read_retries_share_one_deadline(self):
+    def test_a_retry_waits_for_a_sign_as_long_as_the_first_read(self):
         _, users = self.table(read_retries=1, timeout=0.5)
         self.peer.replies.extend([(*UNKNOWN, 0.3), (200, 7, 0.35)])
-        started = time.monotonic()
-        with self.assertRaises(TransportError):
-            users.count()
-        self.assertLess(time.monotonic() - started, 0.65)  # Not 0.3 + a fresh 0.5 s socket timeout.
+        self.assertEqual(users.count(), 7)
         self.assertEqual(len(self.peer.seen), 2)
 
     def test_a_backoff_that_wakes_after_the_deadline_stops_with_the_last_error(self):

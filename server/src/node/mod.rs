@@ -17,6 +17,7 @@ pub(crate) use payload_owner::LocalOutput;
 mod initialization;
 
 mod coordinator;
+pub(crate) use coordinator::interrupted;
 pub(crate) mod http;
 pub(crate) mod reading;
 pub mod runtime;

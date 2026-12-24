@@ -98,10 +98,7 @@ pub(crate) async fn readmit<B: ObjectStore>(
     }
     // Everything stopped since then, and whoever asked was told that the change was given up.
     if (binding.admitted_fence()).is_none_or(|admitted| admitted.run_id != fence.run_id) {
-        return Err(crate::node::http::operation_error(
-            ErrorCode::NotFound,
-            "mutation was fenced before publication",
-        ));
+        return Err(crate::node::interrupted());
     }
     let binding = storage
         .readmit_table_request(binding.request_id(), fence)

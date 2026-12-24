@@ -12,7 +12,7 @@ use super::{
     away::Given,
     budget::{Files, StepSpace},
     crew::{Crew, Task},
-    expression::{both, engine},
+    expression::{both, engine, in_turn},
     meter::Step,
     scan::{self, Bucket, Condition, Scan, Stop, Table, named},
     tree::{Node, Tree, bind, schema},
@@ -784,7 +784,7 @@ fn condition(rest: &[Expr], pairs: &[Column]) -> Result<Option<operators::Condit
         return Ok(None);
     };
     let name = super::expression::describe(&all, pairs);
-    let bound = engine(&all).bind(&schema(pairs))?;
+    let bound = engine(&in_turn(rest).unwrap_or(all)).bind(&schema(pairs))?;
     Ok(Some(Arc::new(move |batch: &RecordBatch| {
         let met = bound.matches(batch).map_err(|error| named(error, &name))?;
         Ok(BooleanArray::new(met, None))

@@ -43,6 +43,9 @@ use std::{
 use tokio::{sync::Semaphore, time::Instant};
 use uuid::Uuid;
 
+/// Work ends by itself after this. Until then only what doesn't answer any more is given up.
+pub(super) const LONGEST_WORK: Duration = Duration::from_millis(crate::storage::KEPT_MS / 3 * 2);
+
 pub(super) struct Worker {
     #[cfg(test)]
     test_job_barrier: Mutex<Option<(Arc<Semaphore>, Arc<Semaphore>)>>,
@@ -258,6 +261,7 @@ impl Worker {
             .extensions_mut()
             .remove::<Arc<super::reading::Here>>();
         let deadline = nabedra_rt::time::now() + Duration::from_secs(30);
+        let work_end = nabedra_rt::time::now() + LONGEST_WORK;
         let path = request.uri().path().to_owned();
         if request.uri().query().is_some() {
             return Err(invalid());
@@ -334,13 +338,13 @@ impl Worker {
         let mut prepared = match response_auth.route() {
             Route::Operations => PreparedRoute::Operation(
                 self.owners
-                    .prepare_pair(Role::Operation, transport, Some(deadline))
+                    .prepare_pair(Role::Operation, transport, Some(work_end))
                     .map_err(|_| http::failure(ErrorCode::Overloaded))?,
                 admission::OperationCandidates::new(),
             ),
             Route::Jobs => PreparedRoute::Job(
                 self.owners
-                    .prepare_pair(Role::Dependency, transport, Some(deadline))
+                    .prepare_pair(Role::Dependency, transport, Some(work_end))
                     .map_err(|_| http::failure(ErrorCode::Overloaded))?,
             ),
             _ => PreparedRoute::Control(
@@ -426,12 +430,14 @@ impl Worker {
                 if let Some(account) = &mut account {
                     account.ready().await.map_err(|_| unavailable())?;
                 }
-                let accepted = super::payload_stream::receive_checked_request(
+                let request = super::payload_stream::receive_checked_request(
                     reader.ok_or_else(invalid)?,
                     work.owners.stream,
-                )
-                .await
-                .map_err(|_| invalid())?;
+                );
+                let accepted = nabedra_rt::time::timeout_at(deadline, request)
+                    .await
+                    .map_err(|_| unavailable())?
+                    .map_err(|_| invalid())?;
                 let job = accepted.envelope;
                 let mut lease = accepted.lease;
                 let root = self.root().await?;

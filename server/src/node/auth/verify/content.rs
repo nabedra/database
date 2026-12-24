@@ -135,6 +135,7 @@ impl ReplyStatuses {
                 ErrorCode::Unauthorized,
                 ErrorCode::NotFound,
                 ErrorCode::Conflict,
+                ErrorCode::Interrupted,
                 ErrorCode::LimitExceeded,
                 ErrorCode::Overloaded,
                 ErrorCode::StorageUnavailable,

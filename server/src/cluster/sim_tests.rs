@@ -982,7 +982,9 @@ impl Machine {
         let root = root.root();
         let capture = match capture_request(&self.storage, fence, &body).await {
             Ok(capture) => capture,
-            Err(error) if error.code == ErrorCode::NotFound => return Ok(Answer::Refused),
+            Err(error) if matches!(error.code, ErrorCode::NotFound | ErrorCode::Interrupted) => {
+                return Ok(Answer::Refused);
+            }
             Err(error) => return Err(error),
         };
         match capture {
@@ -2375,9 +2377,7 @@ async fn unnamed_files(cluster: &Cluster, direct: &Storage<Bucket>) -> Vec<Strin
     for key in cluster.store.list(&prefix) {
         let table = key[prefix.len()..].split('/').next().unwrap();
         let file = &key[NAMESPACE.len()..];
-        if let Ok(table) = Uuid::parse_str(table)
-            && ObjectKey::parse_partition(file, table).is_ok()
-        {
+        if let Ok(table) = Uuid::parse_str(table) {
             files.entry(table).or_default().insert(file.to_owned());
         }
     }
@@ -2385,17 +2385,17 @@ async fn unnamed_files(cluster: &Cluster, direct: &Storage<Bucket>) -> Vec<Strin
         let Ok(head) = direct.load_table_head(*table).await else {
             continue;
         };
-        if head.state() != TableHeadState::Live || head.snapshot().index.is_empty() {
+        if head.state() != TableHeadState::Live {
             continue;
         }
-        let index = direct
-            .open_range_index(*table, &head.snapshot().index, KeyType::Int64)
-            .await
-            .unwrap();
-        let mut cursor = index.cursor(&EVERYTHING).unwrap();
-        while let Some(found) = cursor.next().await.unwrap() {
-            files.remove(&found.shard.file.object.to_string());
-        }
+        // All that the index needs is there.
+        let index = &head.snapshot().index;
+        let open = direct.open_range_index(*table, index, KeyType::Int64);
+        open.await.unwrap().verify_metadata().await.unwrap();
+        let mut names = std::collections::HashSet::new();
+        let named = direct.name_index_objects(*table, index, &mut names);
+        named.await.unwrap();
+        files.retain(|file| !names.contains(file));
     }
     files.into_values().flatten().collect()
 }

@@ -4,13 +4,14 @@ use super::{
     RangeIndexTotals, StorageError, StoredCount, StoredRangeIndexTotals,
     count::PageCount,
     keys::{Endpoint, ExternalKey, INLINE_KEY_BYTES, MAX_KEY_BYTES},
+    never_again, without_mark,
 };
 use crate::{partition_size::MAX_PARTITION_BYTES, protocol::KeyType};
 use std::cmp::Ordering;
 use uuid::Uuid;
 
 const PAGE_MAGIC: &[u8; 4] = b"NBRI";
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
 const INTERNAL: u8 = 0;
 const LEAF: u8 = 1;
 const LOWER_UNBOUNDED: u8 = 0;
@@ -235,6 +236,7 @@ impl Page {
                 }
             }
         }
+        never_again(&mut bytes);
         if bytes.len() > MAX_RANGE_INDEX_PAGE_BYTES {
             return Err(StorageError::LimitExceeded);
         }
@@ -249,7 +251,7 @@ impl Page {
         if bytes.len() > MAX_RANGE_INDEX_PAGE_BYTES {
             return Err(INVALID);
         }
-        let mut input = Input(bytes);
+        let mut input = Input(without_mark(bytes)?);
         if input.take(4)? != PAGE_MAGIC || input.byte()? != VERSION {
             return Err(INVALID);
         }

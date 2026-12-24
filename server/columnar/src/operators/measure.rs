@@ -748,15 +748,22 @@ impl Measure for Correlation {
             let cell = to.at(row);
             cell.count += sign(remove);
             let signed = |value: i256| if remove { value.wrapping_neg() } else { value };
-            match (xs.at(row), ys.at(row)) {
-                (Number::Finite(a, p), Number::Finite(b, q)) => {
-                    allocated += cell.a.add(if remove { -a } else { a }, p)
-                        + cell.b.add(if remove { -b } else { b }, q)
-                        + cell.aa.add(signed(product(a, a)), 2 * p)
-                        + cell.bb.add(signed(product(b, b)), 2 * q)
-                        + cell.ab.add(signed(product(a, b)), p + q);
-                }
-                _ => allocated += cell.a.special(f64::NAN, remove),
+            // Each side by itself, because one that never changes decides alone.
+            let (x, y) = (xs.at(row), ys.at(row));
+            for (side, sum, squares) in [
+                (&x, &mut cell.a, &mut cell.aa),
+                (&y, &mut cell.b, &mut cell.bb),
+            ] {
+                allocated += match *side {
+                    Number::Finite(value, scale) => {
+                        sum.add(if remove { -value } else { value }, scale)
+                            + squares.add(signed(product(value, value)), 2 * scale)
+                    }
+                    _ => sum.special(f64::NAN, remove),
+                };
+            }
+            if let (Number::Finite(a, p), Number::Finite(b, q)) = (x, y) {
+                allocated += cell.ab.add(signed(product(a, b)), p + q);
             }
         });
         Ok(allocated)
@@ -781,24 +788,25 @@ impl Measure for Correlation {
     }
 
     fn finish(&self, cell: &CorrelationCell, times: usize, out: &mut Self::Out) -> Result<()> {
-        let value = if cell.count < 2 {
+        // None for a side with a value that isn't finite: that one does change, or isn't a number.
+        let side = |sum: &Exact<i128>, squares: &Exact<i256>| {
+            let finite = sum.not_finite().is_none();
+            finite.then(|| spread(cell.count, squares, sum, sum))
+        };
+        let (a, b) = (side(&cell.a, &cell.aa), side(&cell.b, &cell.bb));
+        let still = |side: &Option<(BigInt, _)>| matches!(side, Some((spread, _)) if *spread == BigInt::ZERO);
+        let value = if cell.count < 2 || still(&a) || still(&b) {
+            // One of the two never changes, so there is nothing to compare.
             None
-        } else if cell.a.not_finite().is_some() {
-            Some(f64::NAN)
-        } else {
-            let (aa, p) = spread(cell.count, &cell.aa, &cell.a, &cell.a);
-            let (bb, q) = spread(cell.count, &cell.bb, &cell.b, &cell.b);
+        } else if let (Some((aa, p)), Some((bb, q))) = (a, b) {
             let (ab, r) = spread(cell.count, &cell.ab, &cell.a, &cell.b);
             let below = aa.magnitude() * bb.magnitude();
-            if below == BigUint::ZERO {
-                // One of the two never changes, so there is nothing to compare.
-                None
-            } else {
-                let above = ab.magnitude() * ab.magnitude();
-                let size = root(&above, &below, 2 * r - p - q);
-                let size = size.ok_or(Error::Overflow("correlation"))?;
-                Some(if ab < BigInt::ZERO { -size } else { size })
-            }
+            let above = ab.magnitude() * ab.magnitude();
+            let size = root(&above, &below, 2 * r - p - q);
+            let size = size.ok_or(Error::Overflow("correlation"))?;
+            Some(if ab < BigInt::ZERO { -size } else { size })
+        } else {
+            Some(f64::NAN)
         };
         out.resize(out.len() + times, value);
         Ok(())

@@ -84,15 +84,17 @@ class Bucket:
 
 
 class Proxy:
-    """Stands between the server and the bucket. `after` sees each request that was answered, and can keep the answer."""
+    """Stands between the server and the bucket. `after` sees each request that was answered, and can keep the answer.
+    The answers to the requests that `slow` names wait as long as it names them."""
 
-    def __init__(self, port: int) -> None:
-        self.to = port
+    def __init__(self, port: int, to: str = "127.0.0.1", listen: str = "127.0.0.1") -> None:
+        self.to = to, port
         self.after: Callable[[str, str], bool] | None = None
+        self.slow: Callable[[str, str], bool] = lambda method, target: False
         ready = threading.Event()
 
         async def serve() -> None:
-            server = await asyncio.start_server(self.one, "127.0.0.1", 0, limit=1 << 20)
+            server = await asyncio.start_server(self.one, listen, 0, limit=1 << 20)
             self.port = server.sockets[0].getsockname()[1]
             ready.set()
             await server.serve_forever()
@@ -127,7 +129,7 @@ class Proxy:
     async def one(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         above = None
         try:
-            answers, above = await asyncio.open_connection("127.0.0.1", self.to, limit=1 << 20)
+            answers, above = await asyncio.open_connection(*self.to, limit=1 << 20)
             while True:
                 raw, first, heads = await self.head(reader)
                 method, target, _ = first.split(" ")
@@ -139,6 +141,8 @@ class Proxy:
                 raw, first, heads = await self.head(answers)
                 if self.after and self.after(method, target):
                     return
+                while self.slow(method, target):
+                    await asyncio.sleep(0.02)
                 writer.write(raw)
                 if method != "HEAD" and first.split(" ")[1] not in ("204", "304"):
                     await self.body(answers, writer, heads)

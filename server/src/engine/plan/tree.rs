@@ -418,17 +418,21 @@ pub(super) fn count(from: Tree) -> Tree {
 /// A `select` without totals. Values over other rows are calculated first, those with the same groups
 /// and order together.
 fn select(tree: Tree, exprs: &[Expr], columns: &[Column]) -> Tree {
-    let mut overs: Vec<&Expr> = Vec::new();
-    exprs.iter().for_each(|expr| find_overs(expr, &mut overs));
+    // Each `over` once, with the name of the first column that shows it.
+    let mut overs: Vec<(&Expr, &str)> = Vec::new();
+    for (expr, column) in exprs.iter().zip(columns) {
+        find_overs(expr, &column.name, &mut overs);
+    }
     if overs.is_empty() {
         return tree.project(exprs.iter().cloned().zip(columns.to_vec()).collect());
     }
     let mut wider = Wider::new(tree);
-    let mut windows: Vec<(Vec<usize>, Vec<By>, Vec<Ranked>)> = Vec::new();
+    // The groups and the order of each window, its functions and the columns they give.
+    type Window = (Vec<usize>, Vec<By>, Vec<Ranked>, Vec<Column>);
+    let mut windows: Vec<Window> = Vec::new();
     // For each `over`, its window and its place there.
     let mut found = Vec::new();
-    let mut names = Vec::new();
-    for over in &overs {
+    for (over, shown) in &overs {
         let Kind::Over {
             total: one,
             per,
@@ -436,20 +440,17 @@ fn select(tree: Tree, exprs: &[Expr], columns: &[Column]) -> Tree {
             last,
         } = &over.kind
         else {
-            unreachable!("only these were collected");
+            continue;
         };
         let per: Vec<usize> = per.iter().map(|one| wider.place(one)).collect();
         let order = wider.orders(order);
-        names.push(describe(over, &wider.from.columns));
-        let shows = exprs.iter().position(|expr| {
-            let mut within = Vec::new();
-            find_overs(expr, &mut within);
-            within.contains(over)
-        });
+        let gives = Column {
+            name: describe(over, &wider.from.columns),
+            ty: over.ty.clone(),
+            nullable: over.nullable,
+        };
         let ranked = Ranked {
-            name: columns[shows.expect("each came from a column")]
-                .name
-                .clone(),
+            name: (*shown).into(),
             function: ranked(one, &mut wider),
             last: last.map(|last| match last {
                 Last::Rows(rows) => Frame::Rows(usize::try_from(rows).unwrap_or(usize::MAX)),
@@ -462,28 +463,19 @@ fn select(tree: Tree, exprs: &[Expr], columns: &[Column]) -> Tree {
             .iter()
             .position(|window| window.0 == per && window.1 == order)
             .unwrap_or_else(|| {
-                windows.push((per, order, Vec::new()));
+                windows.push((per, order, Vec::new(), Vec::new()));
                 windows.len() - 1
             });
+        found.push((*over, at, windows[at].2.len()));
         windows[at].2.push(ranked);
-        found.push((at, windows[at].2.len() - 1));
+        windows[at].3.push(gives);
     }
     let mut tree = wider.finish();
     let mut starts = Vec::new();
-    for (at, (per, order, functions)) in windows.into_iter().enumerate() {
+    for (per, order, functions, gives) in windows {
         starts.push(tree.columns.len());
         let mut given = tree.columns.clone();
-        given.extend((0..functions.len()).map(|index| {
-            let over = found
-                .iter()
-                .position(|place| *place == (at, index))
-                .expect("each came from an over");
-            Column {
-                name: names[over].clone(),
-                ty: overs[over].ty.clone(),
-                nullable: overs[over].nullable,
-            }
-        }));
+        given.extend(gives);
         tree = Tree {
             node: Node::Window {
                 from: Box::new(tree),
@@ -495,9 +487,8 @@ fn select(tree: Tree, exprs: &[Expr], columns: &[Column]) -> Tree {
         };
     }
     let placed = |part: &Expr| {
-        let over = overs.iter().position(|over| *over == part)?;
-        let (window, index) = found[over];
-        let at = starts[window] + index;
+        let (_, window, index) = found.iter().find(|(over, ..)| *over == part)?;
+        let at = starts[*window] + index;
         Some(column(at, &tree.columns[at]))
     };
     let exprs: Vec<_> = exprs
@@ -507,11 +498,16 @@ fn select(tree: Tree, exprs: &[Expr], columns: &[Column]) -> Tree {
     tree.project(exprs.into_iter().zip(columns.to_vec()).collect())
 }
 
-fn find_overs<'a>(expr: &'a Expr, found: &mut Vec<&'a Expr>) {
+fn find_overs<'a>(expr: &'a Expr, shown: &'a str, found: &mut Vec<(&'a Expr, &'a str)>) {
     match &expr.kind {
-        Kind::Over { .. } if !found.contains(&expr) => found.push(expr),
-        Kind::Cast(value) => find_overs(value, found),
-        Kind::Call { arguments, .. } => arguments.iter().for_each(|one| find_overs(one, found)),
+        Kind::Over { .. } if !found.iter().any(|(known, _)| *known == expr) => {
+            found.push((expr, shown));
+        }
+        Kind::Cast(value) => find_overs(value, shown, found),
+        Kind::Call { arguments, .. } => {
+            let each = arguments.iter();
+            each.for_each(|one| find_overs(one, shown, found));
+        }
         _ => {}
     }
 }

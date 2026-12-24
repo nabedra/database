@@ -106,7 +106,7 @@ def outcome(values, request_id):
             if receipt.state == 'failed' and receipt.error['outcome'] == 'not_applied':
                 return 'refused', receipt.error['message']
         except Exception as failure:
-            if getattr(failure, 'outcome', None) == 'not_applied' and type(failure).__name__ == 'NotFoundError':
+            if getattr(failure, 'code', None) == 'interrupted':
                 return 'refused', str(failure)
         time.sleep(0.2)
     return 'unknown', 'no outcome within 30 s'

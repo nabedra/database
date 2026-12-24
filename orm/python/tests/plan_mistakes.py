@@ -194,6 +194,17 @@ def a_list_that_has_other_items(db):
     db.table(Visit).where(Visit.tags.list_contains(3))
 
 
+
+@wrong('The type of "amount" isn\'t possible. A decimal has 1 to 38 digits, and its scale is part of them. 39 and 0 don\'t fit. '
+       "Write {0}.", ("column(digits=12, scale=2)", "decimal(12, 2)"))
+def a_column_with_too_many_digits(db):
+    class Price(Model, table="prices", key="id"):
+        id: Column[int]
+        amount: Column[Decimal] = column(digits=39, scale=0)
+
+    db.create_table(Price)
+
+
 @wrong('{0}() needs a list, and "page" is text. Write .split(",") first.', ("list_length", "listLength"))
 def the_length_of_a_list_that_is_a_text(db):
     db.table(Visit).select(many=Visit.page.list_length())

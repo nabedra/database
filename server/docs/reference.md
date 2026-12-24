@@ -21,14 +21,16 @@ returns its state, result, and protocol error. Both interfaces use the data bear
 token. A 202 response confirms replication to all ready workers, never successful
 mutation publication.
 
-In supervised deployments, the synchronous endpoint allows 25 seconds after
-the request body is read. The machine that gets an OLAP read answers it itself and
+The synchronous endpoint waits as long as the work goes on. When there is no answer after
+5 seconds, the response begins with HTTP 200 and a space each 5 seconds, and the JSON envelope
+follows with `data` or `error`. When nobody has proved for 25 seconds that the work is
+alive, the endpoint gives up. The machine that gets an OLAP read answers it itself and
 keeps no receipt; a change is submitted and its receipt observed. A read
-that cannot finish within the server's observation budget can return HTTP 503
-`storage_unavailable` with outcome `not_applied`. Persistent partition read
+whose machine stops answering returns `storage_unavailable` with outcome `not_applied`. Persistent partition read
 failures settle with a storage error. A mutation whose result cannot be
-confirmed may return `outcome_unknown`. For work that can outlast the synchronous deadline, submit
-through `POST /v1/requests` and retain the receipt identifiers.
+confirmed may return `outcome_unknown`. A mutation whose machine stopped before anything was
+changed returns `interrupted` with HTTP 410, and can be sent again with a new request ID. To follow
+work from another connection, submit through `POST /v1/requests` and retain the receipt identifiers.
 
 Requests and read snapshots live in replicated worker RAM. Individual failures
 retain accepted work while another complete copy survives. Joining workers copy

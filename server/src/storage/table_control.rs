@@ -35,6 +35,8 @@ pub use pins::{ReaderPin, SweepOutcome};
 const CONTROL_FORMAT: u32 = 1;
 const TABLE_HEAD_FORMAT: u32 = 2;
 const SMALL_CONTROL_BYTES: usize = 4096;
+/// How long a head is written again while readers come and go.
+const HEAD_WRITE: std::time::Duration = std::time::Duration::from_secs(30);
 const MAX_REQUEST_BINDING_BYTES: usize = 64 * 1024;
 /// The largest answer that a binding keeps for a change that was refused.
 const MAX_REFUSAL_BYTES: usize = 16 * 1024;
@@ -186,6 +188,17 @@ impl TableHead {
 
     fn index_root(&self) -> Result<PageHash, StorageError> {
         parse_hex(&self.decision_index).ok_or(StorageError::InvalidCatalog)
+    }
+
+    /// Whether only readers came and went between the two.
+    fn same_but_pins(&self, other: &Self) -> bool {
+        let without = |head: &Self| Self {
+            revision: 0,
+            publication_nonce: Uuid::nil(),
+            pins: BTreeSet::new(),
+            ..head.clone()
+        };
+        without(self) == without(other)
     }
 
     fn advance(&mut self) {
@@ -412,9 +425,44 @@ impl<B: ObjectStore> Storage<B> {
         head.advance();
         head.snapshot.index = index;
         head.validate(base.table_id())?;
-        self.write_table_head(&head, WriteCondition::Match(&base.etag))
-            .await
-            .map(drop)
+        let deadline = nabedra_rt::time::now() + HEAD_WRITE;
+        self.write_over_pins(base, head, deadline).await
+    }
+
+    /// Writes the head that was made from `base`. Readers put their pins into the head and take them out all
+    /// the time, and that changes nothing of the table, so the next head gets their pins and is written again.
+    /// Without this, somebody who asks for `count()` over and over keeps every write out.
+    async fn write_over_pins(
+        &self,
+        base: &LoadedTableHead,
+        mut head: TableHead,
+        deadline: Instant,
+    ) -> Result<(), StorageError> {
+        let mut etag = base.etag.clone();
+        for attempt in 1.. {
+            let wrote = timeout_at(
+                deadline,
+                self.write_table_head(&head, WriteCondition::Match(&etag)),
+            );
+            match wrote.await.map_err(|_| StorageError::Ambiguous)? {
+                Err(StorageError::Conflict) => {}
+                done => return done.map(drop),
+            }
+            let now = match deadline_read(deadline, self.load_table_head(base.table_id())).await {
+                Ok(now) if now.head.same_but_pins(&base.head) => now,
+                // Nothing of this was written, so the caller looks at the table again.
+                _ => return Err(StorageError::Conflict),
+            };
+            head.pins = now.head.pins;
+            head.revision = now.head.revision;
+            head.advance();
+            etag = now.etag;
+            if attempt > 2 {
+                // The readers don't wait either, so this doesn't get slower and slower.
+                nabedra_rt::time::sleep(super::cas_retry_delay(1)).await;
+            }
+        }
+        unreachable!("it ends with the deadline")
     }
 
     pub async fn load_table_head(&self, table: Uuid) -> Result<LoadedTableHead, StorageError> {
@@ -1011,15 +1059,10 @@ impl PreparedTablePublication {
         )
         .await?;
         budget.check_deadline()?;
-        let result = timeout_at(
-            deadline,
-            storage.write_table_head(&head, WriteCondition::Match(&self.base.etag)),
-        )
-        .await;
+        let result = storage.write_over_pins(&self.base, head, deadline).await;
         let conflict = match result {
-            Ok(Ok(_)) => return Ok(PublicationOutcome::Terminal(self.decision)),
-            Ok(Err(StorageError::Conflict)) => true,
-            _ => false,
+            Ok(()) => return Ok(PublicationOutcome::Terminal(self.decision)),
+            Err(error) => error == StorageError::Conflict,
         };
         let recovered = async {
             let fresh = deadline_read(deadline, storage.load_table_head(table)).await?;
