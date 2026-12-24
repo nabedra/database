@@ -10,7 +10,7 @@ use nabedra_columnar::{
 };
 use std::{
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -178,31 +178,7 @@ impl Memory for Budget {
     }
 
     fn need(&self, bytes: usize) -> Result<()> {
-        let bytes = bytes as u64;
-        let started = nabedra_rt::time::now_std();
-        loop {
-            let Err(refused) = self.ask(bytes, true) else {
-                return Ok(());
-            };
-            let needed = self.state().used.saturating_add(bytes);
-            if matches!(refused, Refused::Limit) {
-                return Err(Error::Resources {
-                    what: Resource::Memory,
-                    needed,
-                    had: self.limit,
-                });
-            }
-            if !waits() || nabedra_rt::time::elapsed(started) > WAIT {
-                return Err(Error::Source(Box::new(ProtocolError::new(
-                    ErrorCode::Overloaded,
-                    "other queries hold the memory of this worker. Run it again, run fewer at once, or \
-                     give the worker more memory (memory_limit_bytes)",
-                    Outcome::NotApplied,
-                ))));
-            }
-            // Other queries write to the disk or end meanwhile, because nothing is left for them either.
-            super::meter::idle(|| std::thread::sleep(Duration::from_millis(5)));
-        }
+        self.wait_for(bytes as u64, false)
     }
 
     fn shrink(&self, bytes: usize) {
@@ -214,6 +190,38 @@ impl Memory for Budget {
                 break;
             }
             state.more.pop();
+        }
+    }
+}
+
+impl Budget {
+    /// Takes memory that the query can't go on without. With `others` it also waits for what other
+    /// threads of the same query have.
+    fn wait_for(&self, bytes: u64, others: bool) -> Result<()> {
+        let started = nabedra_rt::time::now_std();
+        loop {
+            let Err(refused) = self.ask(bytes, true) else {
+                return Ok(());
+            };
+            let needed = self.state().used.saturating_add(bytes);
+            let late = !waits() || nabedra_rt::time::elapsed(started) > WAIT;
+            if matches!(refused, Refused::Limit) && (late || !others || bytes > self.limit) {
+                return Err(Error::Resources {
+                    what: Resource::Memory,
+                    needed,
+                    had: self.limit,
+                });
+            }
+            if late {
+                return Err(Error::Source(Box::new(ProtocolError::new(
+                    ErrorCode::Overloaded,
+                    "other queries hold the memory of this worker. Run it again, run fewer at once, or \
+                     give the worker more memory (memory_limit_bytes)",
+                    Outcome::NotApplied,
+                ))));
+            }
+            // Other queries write to the disk or end meanwhile, because nothing is left for them either.
+            super::meter::idle(|| std::thread::sleep(Duration::from_millis(5)));
         }
     }
 }
@@ -295,31 +303,36 @@ impl StepSpace {
     }
 }
 
-/// Files that were read, in memory. When the budget has no room for one more, one at a time still
-/// goes on, so that a query with little memory is slow and not stuck.
+/// Files that were read, in memory.
+///
+/// A reader never waits for another reader: one that has its bytes can itself wait for the rows of the
+/// other, as the two sides of a join do. So each has a part that is small enough for all threads to have
+/// one at once out of what is left for those who need it.
 pub(super) struct Files {
     memory: Arc<Budget>,
-    alone: Mutex<bool>,
-    free: Condvar,
 }
 
 /// The memory of one file, given back when it is dropped.
 pub(super) struct FileSpace {
-    files: Arc<Files>,
+    memory: Arc<Budget>,
     granted: usize,
-    /// The one that goes on when there is no room for two.
-    alone: bool,
 }
 
 impl FileSpace {
     /// Makes it as large as the bytes that came to be needed, if there is memory for that.
     pub fn fits(&mut self, bytes: usize) -> bool {
-        if self.alone || bytes > self.granted && !self.files.memory.grow(bytes - self.granted) {
+        if bytes > self.granted && !self.memory.grow(bytes - self.granted) {
             return false;
         }
-        self.files.memory.shrink(self.granted.saturating_sub(bytes));
+        self.memory.shrink(self.granted.saturating_sub(bytes));
         self.granted = bytes;
         true
+    }
+}
+
+impl Drop for FileSpace {
+    fn drop(&mut self) {
+        self.memory.shrink(self.granted);
     }
 }
 
@@ -329,44 +342,24 @@ const AT_ONCE: u64 = 256 << 20;
 impl Files {
     /// The most bytes of one file to have at once.
     pub fn at_once(&self) -> u64 {
-        (self.memory.limit / 8).min(AT_ONCE)
+        (self.memory.limit / 16).min(AT_ONCE)
     }
 
     pub fn new(memory: Arc<Budget>) -> Arc<Self> {
-        Arc::new(Self {
-            memory,
-            alone: Mutex::new(false),
-            free: Condvar::new(),
-        })
+        Arc::new(Self { memory })
     }
 
     pub fn space(self: &Arc<Self>, bytes: usize) -> Result<FileSpace> {
-        let mut alone = self.alone.lock().unwrap_or_else(PoisonError::into_inner);
-        while !self.memory.grow(bytes) {
-            if !*alone {
-                *alone = true;
-                drop(alone);
-                // Dropped after a refusal, it lets the next one go on.
-                let mut space = self.granted(0);
-                space.alone = true;
-                self.memory.need(bytes)?;
-                space.granted = bytes;
-                return Ok(space);
-            }
-            alone = self
-                .free
-                .wait(alone)
-                .unwrap_or_else(PoisonError::into_inner);
+        if !self.memory.grow(bytes) {
+            self.memory.wait_for(bytes as u64, true)?;
         }
-        drop(alone);
         Ok(self.granted(bytes))
     }
 
-    fn granted(self: &Arc<Self>, bytes: usize) -> FileSpace {
+    fn granted(&self, bytes: usize) -> FileSpace {
         FileSpace {
-            files: Arc::clone(self),
+            memory: Arc::clone(&self.memory),
             granted: bytes,
-            alone: false,
         }
     }
 
@@ -412,22 +405,5 @@ impl Memory for Capped {
     fn shrink(&self, bytes: usize) {
         self.used.fetch_sub(bytes, Ordering::Relaxed);
         self.whole.shrink(bytes);
-    }
-}
-
-impl Drop for FileSpace {
-    fn drop(&mut self) {
-        self.files.memory.shrink(self.granted);
-        // Whoever waits holds this while it looks, so it can't miss that there is room.
-        let mut alone = self
-            .files
-            .alone
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if self.alone {
-            *alone = false;
-        }
-        drop(alone);
-        self.files.free.notify_all();
     }
 }
