@@ -7,4 +7,4 @@ mod error;
 pub mod functions;
 pub mod operators;
 
-pub use error::{Error, Result};
+pub use error::{Error, Resource, Result};

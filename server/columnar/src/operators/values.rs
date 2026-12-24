@@ -23,7 +23,7 @@ use super::exact::decode;
 use super::key::{By, Encoder, Keys, canonical};
 use super::memory::{Held, Space};
 use super::order::{Gather, order};
-use super::rows::{batch, bytes_of, concat, take};
+use super::rows::{batch, bytes_of, compact_columns, concat, take};
 use super::run::{Merge, Orders, Picks, Run, RunWriter};
 use super::table::Table;
 use crate::{Error, Result};
@@ -148,6 +148,7 @@ impl Values {
             }
         }
         if !ids.is_empty() {
+            let values = compact_columns(values)?;
             self.bytes += values
                 .iter()
                 .map(|array| bytes_of(array, 0..array.len()))
@@ -222,7 +223,7 @@ impl Values {
         if self.ids.is_empty() {
             return Ok(());
         }
-        let mut writer = RunWriter::new(&self.schema, &space.disk)?;
+        let mut writer = RunWriter::new(&self.schema, space)?;
         let mut pieces = self.pieces(rank)?;
         while let Some((groups, values)) = pieces.next()? {
             let rows = groups.len();
@@ -424,10 +425,14 @@ pub(super) struct Reduced {
     none: ArrayRef,
     /// Bytes it holds and will need.
     pub bytes: usize,
+    held: Held,
 }
 
+/// Bytes of values that are read before their memory is asked for.
+const UNASKED: usize = 64 << 10;
+
 impl Reduced {
-    pub fn new(values: &Values) -> Self {
+    pub fn new(values: &Values, held: Held) -> Self {
         Self {
             kind: values.kind,
             of: values.kinds[0].clone(),
@@ -439,7 +444,22 @@ impl Reduced {
             offsets: vec![0],
             none: arrow_array::new_null_array(&values.kinds[0], 1),
             bytes: 0,
+            held,
         }
+    }
+
+    /// Asks for the values it has, a copy of them side by side and their places. One list can't be
+    /// divided, so when it is too large the query ends here, before the list is in memory.
+    fn ask(&mut self) -> Result<()> {
+        let bytes = 2 * self.bytes + 24 * self.low.rows.len();
+        if bytes > self.held.bytes() + UNASKED {
+            self.held.need(bytes + bytes / 4)?;
+        }
+        if self.bytes > i32::MAX as usize {
+            // The items of an array are addressed with 32 bits.
+            return Err(Error::Overflow("to_list"));
+        }
+        Ok(())
     }
 
     /// Adds the group at `place`, whose key is there in `keys` too when it reads from files.
@@ -485,6 +505,7 @@ impl Reduced {
                         self.bytes += bytes_of(values, *row as usize..*row as usize + 1);
                         self.low.push(values, *row as usize, 1);
                     }
+                    self.ask()?;
                 }
             }
             Source::Files(files) => {
@@ -520,7 +541,9 @@ impl Reduced {
                         }
                     } else {
                         self.bytes += bytes_of(values, start..end);
-                        (start..end).for_each(|row| self.low.push(values, row, 1));
+                        let values = Arc::clone(values);
+                        self.ask()?;
+                        (start..end).for_each(|row| self.low.push(&values, row, 1));
                     }
                     seen += end - start;
                 }
@@ -537,8 +560,9 @@ impl Reduced {
         Ok(())
     }
 
-    pub fn finish(mut self, held: &mut Held) -> Result<ArrayRef> {
-        Ok(match self.kind {
+    /// The results, and the memory that lists of them hold.
+    pub fn finish(mut self) -> Result<(ArrayRef, Held)> {
+        let made: ArrayRef = match self.kind {
             Kind::Distinct => Arc::new(Int64Array::from(self.counts)),
             Kind::Percentile(_) => interpolate(
                 &self.low.take(&self.of)?,
@@ -546,10 +570,6 @@ impl Reduced {
                 &self.parts,
             )?,
             Kind::List => {
-                if self.bytes > 2 * super::BATCH_BYTES {
-                    // One list larger than a batch. It has to be in memory to leave.
-                    held.need(2 * self.bytes)?;
-                }
                 let items = self.low.take(&self.of)?;
                 let DataType::List(item) = self.list else {
                     unreachable!("a list")
@@ -557,7 +577,9 @@ impl Reduced {
                 let offsets = OffsetBuffer::new(self.offsets.into());
                 Arc::new(ListArray::try_new(item, offsets, items, None)?)
             }
-        })
+        };
+        self.held.set(self.bytes);
+        Ok((made, self.held))
     }
 }
 

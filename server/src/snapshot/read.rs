@@ -595,6 +595,66 @@ impl ColumnFile {
         self.rows
     }
 
+    /// Rows and bytes of the batches that `batches` gives, at most, unless one row is larger.
+    pub(crate) fn batch_size(&self, columns: &[usize], rows: &[Range<usize>]) -> (usize, usize) {
+        const ROWS: usize = 8192;
+        const BYTES: usize = 4 << 20;
+        let row = self.row_bytes(columns, rows).max(1);
+        let most = rows.iter().map(Range::len).sum::<usize>().min(ROWS);
+        let batch = (BYTES / row).clamp(1, ROWS);
+        (batch, row * batch.min(most))
+    }
+
+    /// The most bytes of one row in a page of these columns, decoded. Pages have about as many bytes, so
+    /// where rows are large they have few.
+    fn row_bytes(&self, columns: &[usize], rows: &[Range<usize>]) -> usize {
+        let descriptor = self.metadata.parquet_schema();
+        let metadata = self.metadata.metadata();
+        let physical = columns
+            .iter()
+            .filter_map(|at| self.logical_to_physical[*at]);
+        let roots: BTreeSet<_> = physical.collect();
+        let leaves = (0..descriptor.num_columns())
+            .filter(|leaf| roots.contains(&descriptor.get_column_root_idx(*leaf)));
+        let mut bytes = 0;
+        for leaf in leaves {
+            let width = width(&descriptor.column(leaf));
+            let (mut first, mut most) = (0, 0);
+            for (at, group) in metadata.row_groups().iter().enumerate() {
+                let own = first..first + group.num_rows() as usize;
+                first = own.end;
+                if own.is_empty() || !meet(&own, rows) {
+                    continue;
+                }
+                let index = metadata.page_index();
+                let Some(pages) = index.and_then(|index| index.offset_index(at, leaf)) else {
+                    let size = group.column(leaf).uncompressed_size().max(0) as usize;
+                    most = most.max(size.div_ceil(own.len()));
+                    continue;
+                };
+                // What the texts of each page take when they are decoded. One that repeats itself is
+                // stored in a hundredth of that.
+                let texts = pages.unencoded_byte_array_data_bytes();
+                let pages = pages.page_locations();
+                for (place, page) in pages.iter().enumerate() {
+                    let next = pages
+                        .get(place + 1)
+                        .map(|next| next.first_row_index as usize);
+                    let from = page.first_row_index as usize;
+                    let to = next.unwrap_or(own.len());
+                    if from < to && meet(&(own.start + from..own.start + to), rows) {
+                        let text = texts.and_then(|texts| texts.get(place)).copied();
+                        let text = text.unwrap_or(0).max(0) as usize;
+                        let size = text.max(page.compressed_page_size.max(0) as usize);
+                        most = most.max(size.div_ceil(to - from) + width);
+                    }
+                }
+            }
+            bytes += most;
+        }
+        bytes
+    }
+
     /// Some columns, in ascending order, of some rows, whose bytes have come.
     pub(crate) fn batches(
         self,
@@ -602,7 +662,7 @@ impl ColumnFile {
         columns: &[usize],
         rows: &[Range<usize>],
     ) -> Result<ShardBatches, ProtocolError> {
-        const BATCH_ROWS: usize = 8192;
+        let (batch_rows, _) = self.batch_size(columns, rows);
         let physical: BTreeSet<_> = columns
             .iter()
             .filter_map(|column| self.logical_to_physical[*column])
@@ -625,7 +685,7 @@ impl ColumnFile {
                 self.logical_to_physical[*column].map(|index| physical.range(..index).count())
             })
             .collect();
-        let mut builder = builder.with_projection(mask).with_batch_size(BATCH_ROWS);
+        let mut builder = builder.with_projection(mask).with_batch_size(batch_rows);
         if rows != std::slice::from_ref(&(0..self.rows)) {
             builder = builder.with_row_selection(RowSelection::from_consecutive_ranges(
                 rows.iter().filter(|range| !range.is_empty()).cloned(),
@@ -642,6 +702,16 @@ impl ColumnFile {
 
 /// The rows of each page, and the smallest and largest value of each column in it.
 pub(crate) type PageBounds = (Vec<Range<usize>>, Vec<(ArrayRef, ArrayRef)>);
+
+/// Bytes of each value of a column beside its text.
+fn width(column: &parquet::schema::types::ColumnDescriptor) -> usize {
+    match column.physical_type() {
+        Type::BOOLEAN => 1,
+        Type::INT32 | Type::FLOAT | Type::BYTE_ARRAY => 4,
+        Type::INT64 | Type::DOUBLE => 8,
+        Type::INT96 | Type::FIXED_LEN_BYTE_ARRAY => 16,
+    }
+}
 
 /// Whether some of the rows are in one of the ranges.
 fn meet(own: &Range<usize>, ranges: &[Range<usize>]) -> bool {

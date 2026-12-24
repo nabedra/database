@@ -2,13 +2,25 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::{Error, Result};
+use crate::{Error, Resource, Result};
 
 /// The memory of a query. Operators ask before they grow.
+///
+/// There are three questions, so that a query with little memory is slow and doesn't stop. What can go to
+/// the disk asks with `grow`. What can't, such as the batches in work, asks with `need`: it gets what
+/// `grow` leaves free, and a refusal ends the query. An operator that was refused asks for `little`, so
+/// that it doesn't write each batch to a file of its own. There can be many of them, so that leaves a part
+/// for `need` as well.
 pub trait Memory: Send + Sync {
     /// Whether the operator can hold this many bytes more. After `false` it uses temporary disk.
     fn grow(&self, bytes: usize) -> bool;
-    /// Gives back bytes that `grow` granted.
+    /// Holds this many bytes more, or says with [`Error::Resources`] what the query had.
+    fn need(&self, bytes: usize) -> Result<()>;
+    /// Whether an operator that has next to nothing can hold this many bytes more.
+    fn little(&self, bytes: usize) -> bool {
+        self.need(bytes).is_ok()
+    }
+    /// Gives back bytes that were granted.
     fn shrink(&self, bytes: usize);
 }
 
@@ -56,7 +68,11 @@ impl Disk {
         let needed = self.used.fetch_add(bytes, Ordering::Relaxed) + bytes;
         if needed > self.limit {
             self.used.fetch_sub(bytes, Ordering::Relaxed);
-            return Err(Error::Resources { needed });
+            return Err(Error::Resources {
+                what: Resource::Disk,
+                needed,
+                had: self.limit,
+            });
         }
         if let Some(whole) = &self.whole {
             whole.take(bytes).inspect_err(|_| {
@@ -87,7 +103,8 @@ impl Space {
         Self { memory, disk }
     }
 
-    pub(super) fn hold(&self) -> Held {
+    /// Memory that is given back when dropped. It has nothing yet.
+    pub fn hold(&self) -> Held {
         Held {
             memory: Arc::clone(&self.memory),
             bytes: 0,
@@ -95,8 +112,11 @@ impl Space {
     }
 }
 
+/// Bytes that an operator gathers before it writes a file.
+const LEAST: usize = 8 << 20;
+
 /// Granted bytes, given back when dropped.
-pub(super) struct Held {
+pub struct Held {
     memory: Arc<dyn Memory>,
     bytes: usize,
 }
@@ -119,15 +139,32 @@ impl Held {
         self.set(self.bytes + bytes)
     }
 
-    /// Bytes for something that can't be written to disk and read in parts.
+    /// Holds exactly `bytes`, for something that can't be written to disk and read in parts.
     pub fn need(&mut self, bytes: usize) -> Result<()> {
-        if self.set(bytes) {
-            Ok(())
+        if bytes > self.bytes {
+            self.memory.need(bytes - self.bytes)?;
+            self.bytes = bytes;
         } else {
-            Err(Error::Resources {
-                needed: bytes as u64,
-            })
+            self.set(bytes);
         }
+        Ok(())
+    }
+
+    /// As `set`, but a little can be taken even when nothing is left for `grow`. Reading thousands of files
+    /// with a batch in each takes longer.
+    pub(super) fn reach(&mut self, bytes: usize) -> bool {
+        if self.set(bytes) {
+            return true;
+        }
+        let little = bytes <= LEAST && self.memory.little(bytes - self.bytes);
+        if little {
+            self.bytes = bytes;
+        }
+        little
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
     }
 }
 

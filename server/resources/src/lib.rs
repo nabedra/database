@@ -7,5 +7,6 @@ pub mod decode_budget;
 #[doc(hidden)]
 pub mod memory;
 pub mod partition_size;
+pub mod process;
 pub mod scheduling;
 pub mod stage_timing;

@@ -9,7 +9,7 @@ use crate::{
     protocol::{ErrorCode, Outcome, ProtocolError, ResultFormat},
 };
 use arrow_array::RecordBatch;
-use nabedra_columnar::operators::divide;
+use nabedra_columnar::operators::{Held, divide, held_bytes};
 use nabedra_protocol::check::Column;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -86,6 +86,9 @@ pub(crate) struct Reader {
     ready: VecDeque<(u64, RecordBatch)>,
     count: usize,
     ended: bool,
+    /// The memory of the rows that are ready.
+    held: Held,
+    bytes: usize,
 }
 
 impl Reader {
@@ -107,8 +110,11 @@ impl Reader {
                 Outcome::NotApplied,
             ));
         }
+        let running = query.start_at(site, away, place)?;
         let mut reader = Self {
-            running: query.start_at(site, away, place)?,
+            held: running.steps[0].space.space.hold(),
+            bytes: 0,
+            running,
             columns: query.columns().to_vec(),
             place: Place::start(place.shard, place.shards),
             ready: VecDeque::new(),
@@ -121,7 +127,7 @@ impl Reader {
             reader.place.rows = 0;
             reader.place.files = files;
             while left > 0 {
-                if !reader.fill(1)? {
+                if !reader.fill(1, usize::MAX)? {
                     return Err(changed());
                 }
                 let (file, batch) = reader.ready.front().expect("filled above");
@@ -151,6 +157,16 @@ impl Reader {
         Ok(reader)
     }
 
+    /// What stops it from outside, while a job has it.
+    pub(super) fn stop(&self) -> super::Stop {
+        self.running.stop.clone()
+    }
+
+    /// Whether it runs among the short reads.
+    pub(super) fn is_short(&self) -> bool {
+        self.running.short
+    }
+
     pub(crate) fn at(&self, place: &Place) -> bool {
         self.place == *place
     }
@@ -169,9 +185,10 @@ impl Reader {
         (self.ended && self.count == 0).then(|| self.running.report())
     }
 
-    /// Reads until there are this many rows, or all there are.
-    fn fill(&mut self, rows: usize) -> Result<bool, ProtocolError> {
-        while self.count < rows && !self.ended {
+    /// Reads until there are this many rows or bytes, or all there are. It says whether there are enough
+    /// rows.
+    fn fill(&mut self, rows: usize, bytes: usize) -> Result<bool, ProtocolError> {
+        while self.count < rows && self.bytes < bytes && !self.ended {
             let Some((file, mut batch)) = self.running.next()? else {
                 self.ended = true;
                 break;
@@ -185,6 +202,8 @@ impl Reader {
             }
             if batch.num_rows() > 0 {
                 self.count += batch.num_rows();
+                self.bytes += held_bytes(&batch);
+                self.held.need(self.bytes).map_err(super::told)?;
                 self.ready.push_back((file, batch));
             }
         }
@@ -216,11 +235,15 @@ impl Reader {
             self.place.rows += some as u64;
             rows -= some;
             if some == batch.num_rows() {
+                self.bytes = self.bytes.saturating_sub(held_bytes(batch));
                 self.ready.pop_front();
             } else {
-                *batch = batch.slice(some, batch.num_rows() - some);
+                let rest = batch.slice(some, batch.num_rows() - some);
+                self.bytes = self.bytes.saturating_sub(held_bytes(batch)) + held_bytes(&rest);
+                *batch = rest;
             }
         }
+        self.held.set(self.bytes);
     }
 
     pub(crate) fn part(&mut self, parts: &Parts) -> Result<Part, ProtocolError> {
@@ -229,8 +252,23 @@ impl Reader {
             size if !parts.exact => parts.rows.min(size as usize),
             _ => parts.rows,
         };
+        // How many rows a part has must not depend on the batches they come in, because the query can run
+        // again to go on after it. So it is `wanted`, or that halved until it fits.
+        let mut wanted = wanted;
+        let mut enough = 2 * parts.row_bytes.max(parts.bytes);
         // One more, to know whether this part is the last.
-        self.fill(wanted + 1)?;
+        while !self.fill(wanted + 1, enough)? && !self.ended {
+            // These are many bytes already. When they don't fit, those with more rows don't either.
+            match self.encode(self.count, parts) {
+                Ok(_) => enough = 2 * self.bytes,
+                Err(error)
+                    if error.code == ErrorCode::LimitExceeded && !parts.exact && wanted > 1 =>
+                {
+                    wanted = wanted.div_ceil(2);
+                }
+                Err(error) => return Err(error),
+            }
+        }
         let mut rows = wanted.min(self.count);
         let nothing = rows == 0 && (parts.exact || self.place.given != [0; 32]);
         if nothing || parts.drop_last && rows < parts.rows {
@@ -245,7 +283,10 @@ impl Reader {
                 Err(error)
                     if error.code == ErrorCode::LimitExceeded && !parts.exact && rows > 1 =>
                 {
-                    rows = rows.div_ceil(2);
+                    while wanted >= rows {
+                        wanted = wanted.div_ceil(2);
+                    }
+                    rows = wanted;
                 }
                 other => break other?,
             }

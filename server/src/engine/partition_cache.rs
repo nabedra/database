@@ -327,6 +327,7 @@ where
     let job = ChargedWork { work, fill, task };
     // These are precharged standalone tasks. Ask only for a CPU grant. The
     // normal task limit applies to the established cold/query path.
+    let pool = pool.short().unwrap_or(pool);
     pool.submit_request(request, 1, 0, move |_, _| job.run())
         .await
 }

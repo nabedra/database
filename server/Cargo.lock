@@ -1884,12 +1884,14 @@ version = "0.5.1"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
+ "arrow-data",
  "arrow-ipc",
  "arrow-schema",
  "arrow-select",
  "chrono",
  "chrono-tz",
  "hashbrown",
+ "libc",
  "num-bigint",
  "parquet",
  "regex",
@@ -2052,6 +2054,7 @@ dependencies = [
 name = "nabedra-resources"
 version = "0.5.1"
 dependencies = [
+ "libc",
  "nabedra-check",
  "nabedra-protocol",
  "nabedra-rt",

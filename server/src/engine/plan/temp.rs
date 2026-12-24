@@ -1,8 +1,9 @@
 //! Where temporary files of queries go.
 //!
 //! The engine deletes the name of each file as soon as it is open, so the system frees it when the
-//! query ends, also when the process is killed. Only a kill between those two calls leaves an empty
-//! file, and the next start deletes it.
+//! query ends, also when the process is killed. What a living server uses has no name, then, and a server
+//! that starts deletes all that it finds there: a kill between those two calls left it. Process numbers
+//! don't say who is alive, because in containers every server has the same one.
 use crate::protocol::{ErrorCode, Outcome, ProtocolError};
 use nabedra_columnar::operators::Disk;
 use std::{
@@ -46,13 +47,13 @@ impl Temp {
             .recursive(true)
             .mode(0o700)
             .create(&dir)
+            .and_then(|()| clear(&dir))
             .map_err(|error| {
                 wrong(format!(
                     "{DIRECTORY}: temporary files can't be written to {}: {error}",
                     parent.display()
                 ))
             })?;
-        clear(&dir);
         Ok(Self { dir, limit })
     }
 
@@ -68,28 +69,16 @@ impl Temp {
     }
 }
 
-fn clear(dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let owner = name.to_str().and_then(|name| {
-            name.strip_prefix("columnar-")?
-                .split('-')
-                .next()?
-                .parse()
-                .ok()
-        });
-        // Another server of the same user can be running.
-        let alive = |process: i32| {
-            // SAFETY: signal 0 sends nothing. It only asks whether the process is there.
-            process == std::process::id() as i32 || unsafe { libc::kill(process, 0) } == 0
+fn clear(dir: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)?.flatten() {
+        // Another server that starts now can have deleted it already, and what can't be deleted only
+        // takes room.
+        let _ = match entry.file_type() {
+            Ok(kind) if kind.is_dir() => std::fs::remove_dir_all(entry.path()),
+            _ => std::fs::remove_file(entry.path()),
         };
-        if owner.is_some_and(|process| !alive(process)) {
-            let _ = std::fs::remove_file(entry.path());
-        }
     }
+    Ok(())
 }
 
 fn free_bytes(dir: &Path) -> Option<u64> {

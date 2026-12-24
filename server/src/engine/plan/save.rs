@@ -374,16 +374,13 @@ fn check_keys(
 fn keep(running: &mut Running, fit: &Fit, pool: &WorkerPool) -> Result<Kept, ProtocolError> {
     let schema = Arc::new(columns::table_schema(&fit.table));
     let budget = Budget::of_job(pool, 0, pool.resources().max_threads);
-    let (space, temp) = (
-        StepSpace::new(&budget, &running.disk),
-        Arc::clone(&running.temp),
-    );
+    let space = StepSpace::new(&budget, &running.disk);
     let mut keeper = Keeper::new(&schema, &space.space);
     for batch in checked_rows(running, fit) {
         let kept = keeper.push(batch?);
-        kept.map_err(|error| super::told(error, &temp))?;
+        kept.map_err(super::told)?;
     }
-    keeper.finish().map_err(|error| super::told(error, &temp))
+    keeper.finish().map_err(super::told)
 }
 
 /// Writes files and sends them to the bucket while the next ones are made.
@@ -413,8 +410,8 @@ impl<B: ObjectStore + 'static, S: Store<B>> Sender<B, S> {
     ) -> Result<Self, ProtocolError> {
         let mut target = to.target.bytes();
         let held = loop {
-            // A file is made in twice its size.
-            let bytes = (2 + UPLOADS) * target + WORKING_BYTES + taken;
+            // A file is made in twice its size, and a request that sends one has a copy of it.
+            let bytes = (2 + 2 * UPLOADS) * target + WORKING_BYTES + taken;
             if budget.grow(bytes) {
                 break bytes;
             }
@@ -629,7 +626,7 @@ impl Sorted {
         equal: Equal,
         to: To,
     ) -> Result<(Self, Result<Vec<Change>, ProtocolError>), ProtocolError> {
-        let (request, bytes) = (pool.request_id(), pool.resources().task_memory_limit_bytes);
+        let (request, bytes) = (pool.request_id(), super::serve::first_grant(pool));
         let (store, handle) = (store.clone(), tokio::runtime::Handle::current());
         // The rows have memory of their own, so the files are written in that of this job.
         let budget = Budget::of_job(pool, bytes, pool.resources().max_threads);
@@ -654,7 +651,7 @@ impl Sorted {
         to: To,
     ) -> Result<Vec<Change>, ProtocolError> {
         let table = &*self.fit.table;
-        let told = |error| super::told(error, &self.running.temp);
+        let told = super::told;
         let largest = shards.iter().map(|shard| shard.file.byte_size).max();
         let taken = largest.unwrap_or(0) as usize;
         let mut sender = Sender::new(store, handle, table.id, to, budget, taken)?;

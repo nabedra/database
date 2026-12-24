@@ -3,6 +3,7 @@
 mod control;
 pub mod health;
 pub(crate) mod late;
+mod pins;
 mod queue;
 pub mod response;
 pub(crate) mod result;
@@ -167,9 +168,11 @@ async fn operations<B: ObjectStore + 'static>(
     };
     // No body extractor or preconstructed body future: even construction of work
     // is deferred until the executor has acquired an execution permit.
-    let operation = match admission
-        .spawn(move || async move { Ok(execute_request(state, request, started).await) })
-    {
+    let caller = request.extensions().get().cloned();
+    let operation = match admission.spawn(move || async move {
+        let work = execute_request(state, request, started);
+        Ok(crate::callers::Callers::with(caller, work).await)
+    }) {
         Ok(operation) => operation,
         Err(error) => return failure(None, None, started, error),
     };
@@ -256,6 +259,7 @@ async fn execute_request<B: ObjectStore + 'static>(
     drop(parsed);
     let submit = |bytes, _| async {
         let mut record = state.queue.submit(state.engine.clone(), bytes).await?;
+        state.queue.is_waited_for(record.request_id);
         record.body = Vec::new();
         record.pinned_catalog = None;
         record.response_body = None;

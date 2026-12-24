@@ -48,7 +48,7 @@ use budget::{Budget, Capped, Files, StepSpace};
 use crew::Crew;
 use meter::Step;
 use nabedra_columnar::{
-    Error,
+    Error, Resource,
     operators::{Disk, Rows, Space},
 };
 use nabedra_protocol::{
@@ -69,6 +69,10 @@ use uuid::Uuid;
 /// Files and bytes that a small query has at most, all fetched before it takes a thread.
 const FIRST_FILES: usize = 8;
 const FIRST_BYTES: u64 = 16 << 20;
+
+/// Files and bytes that a query reads at most to run among the short ones.
+const SHORT_FILES: usize = 32;
+const SHORT_BYTES: u64 = 64 << 20;
 
 /// The tables of a query, all as they were at one moment.
 #[derive(Clone, Default)]
@@ -131,6 +135,8 @@ pub(crate) struct Site {
     pub temp: Arc<Temp>,
     pub bucket: Arc<dyn Bucket>,
     pub stop: Stop,
+    /// It runs on the threads of short reads.
+    pub short: bool,
 }
 
 impl Site {
@@ -148,17 +154,24 @@ impl Site {
             temp: Arc::clone(serve::temp()?),
             bucket: Arc::new(source::Remote::new(store)),
             stop: Stop::default(),
+            short: false,
         })
     }
 
     /// What the threads of this worker may use for one query.
     fn budget(&self, crew: &Crew) -> Arc<Budget> {
-        Budget::of_job(&self.pool, self.granted, crew.threads() as u64)
+        match self.short {
+            true => Budget::of_short(&self.pool, self.granted),
+            false => Budget::of_job(&self.pool, self.granted, crew.threads() as u64),
+        }
     }
 
     fn crew(&self) -> Crew {
         let task = self.pool.resources().task_memory_limit_bytes;
-        Crew::new(&self.pool, self.request, task)
+        match self.short {
+            true => Crew::alone(self.request, task),
+            false => Crew::new(&self.pool, self.request, task),
+        }
     }
 }
 
@@ -253,6 +266,31 @@ impl Query {
         self.tree.row_by_row()
     }
 
+    /// Whether it reads so little that it should take some milliseconds. It can still be wrong: a join of
+    /// small tables can have many rows.
+    fn is_short(&self) -> bool {
+        fn walk(tree: &Tree, tables: &Tables) -> Option<(usize, u64)> {
+            let mut all = match &tree.node {
+                tree::Node::Scan {
+                    table, read, all, ..
+                } => {
+                    let table = &tables.0[table];
+                    let every = table.columns();
+                    let columns: Vec<_> = read.iter().map(|at| every[*at].clone()).collect();
+                    scan::reads(table, read, &columns, all)?
+                }
+                _ => (0, 0),
+            };
+            for from in tree.inputs() {
+                let (files, bytes) = walk(from, tables)?;
+                all = (all.0 + files, all.1 + bytes);
+            }
+            Some(all)
+        }
+        walk(&self.tree, &self.tables)
+            .is_some_and(|(files, bytes)| files <= SHORT_FILES && bytes <= SHORT_BYTES)
+    }
+
     /// The files to have before the query takes a thread: all of them when they are few and small, and
     /// otherwise the first of each table.
     fn first_files(&self, place: Option<&Place>) -> Vec<(Uuid, IndexedShard)> {
@@ -342,21 +380,20 @@ impl Query {
             given: Given::new(away, &steps),
         };
         let started = nabedra_rt::time::now_std();
-        let temp = Arc::clone(&site.temp);
         let rows = if by_file {
             runner.rows_by_file(&self.tree).map(Answer::Files)
         } else {
             runner.rows(&self.tree).map(Answer::Rows)
         };
         Ok(Running {
-            rows: rows.map_err(|error| told(error, &temp))?,
+            rows: rows.map_err(|error| told_of(error, &steps))?,
             stop: site.stop.clone(),
             took: None,
             steps,
             budget,
             disk,
-            temp,
             started,
+            short: site.short,
         })
     }
 }
@@ -412,8 +449,8 @@ pub(crate) struct Running {
     steps: Vec<Arc<Step>>,
     budget: Arc<Budget>,
     disk: Arc<Disk>,
-    temp: Arc<Temp>,
     started: Instant,
+    short: bool,
 }
 
 enum Answer {
@@ -432,7 +469,7 @@ impl Running {
             Answer::Files(rows) => rows.next(),
         }
         .transpose()
-        .map_err(|error| told(error, &self.temp))
+        .map_err(|error| told_of(error, &self.steps))
     }
 
     /// Runs to the end and keeps the rows, so that everything else is given back.
@@ -452,7 +489,7 @@ impl Running {
         };
         let rows = std::mem::replace(rows, Rows::new(Arc::clone(rows.schema()), None));
         let kept = run::keep(rows, &space, &self.stop).and_then(|kept| kept.read());
-        self.rows = Answer::Rows(kept.map_err(|error| told(error, &self.temp))?);
+        self.rows = Answer::Rows(kept.map_err(|error| told_of(error, &self.steps))?);
         self.took = Some(nabedra_rt::time::elapsed(self.started));
         Ok(())
     }
@@ -513,8 +550,66 @@ fn internal(error: &dyn std::fmt::Display) -> ProtocolError {
     )
 }
 
+/// Says what ran out, how much there was, and what gives the query more. `more` is about the need.
+fn short(what: Resource, needed: u64, had: u64, more: &str) -> String {
+    let had_text = explain::size(had);
+    // Two sizes that read the same would say that nothing is missing.
+    let mut needed = needed.max(had);
+    let mut needed_text = explain::size(needed);
+    while needed_text == had_text {
+        needed += needed / 200 + 1;
+        needed_text = explain::size(needed);
+    }
+    match what {
+        Resource::Memory => format!(
+            "the query needs at least {needed_text} of memory and this worker gives it {had_text}. It is for \
+             something that can't go to temporary disk in parts, such as one list, one row or the frame \
+             of a window.{more} Give each thread more with task_memory_limit_bytes and the worker more \
+             with memory_limit_bytes, or make it smaller. More workers don't change it"
+        ),
+        Resource::Disk => format!(
+            "the query needs at least {needed_text} of temporary disk and this worker gives it \
+             {had_text}.{more} Raise NABEDRA_TEMP_BYTES, put NABEDRA_TEMP_DIR on a larger disk, give each \
+             thread more memory with task_memory_limit_bytes, or read fewer rows or columns"
+        ),
+    }
+}
+
+/// As [`told`], and for the disk also how much all the rows may take, from those that were read.
+fn told_of(error: Error, steps: &[Arc<Step>]) -> ProtocolError {
+    let Error::Resources {
+        what: what @ Resource::Disk,
+        needed,
+        had,
+    } = error
+    else {
+        return told(error);
+    };
+    let scans = || steps.iter().filter(|step| step.from.is_empty());
+    let read = scans().map(|step| step.seen.rows_in.load(std::sync::atomic::Ordering::Relaxed));
+    let read: u64 = read.sum();
+    // Every table has to have started, and files of other systems don't say how many rows they have.
+    let all: Option<u64> = scans().map(|step| step.seen.all.get().copied()).sum();
+    let all = all.unwrap_or(0);
+    let part = read as f64 / all.max(1) as f64;
+    let more = if read > 0 && part < 0.95 {
+        format!(
+            " It had read {:.0}% of its rows, so all of them may take {}.",
+            (100.0 * part).max(1.0),
+            explain::size((needed as f64 / part) as u64)
+        )
+    } else {
+        String::new()
+    };
+    ProtocolError::new(
+        ErrorCode::LimitExceeded,
+        short(what, needed, had, &more),
+        Outcome::NotApplied,
+    )
+}
+
 /// An error of the engine as the user reads it.
-fn told(error: Error, temp: &Temp) -> ProtocolError {
+fn told(error: Error) -> ProtocolError {
     let wrong =
         |message| ProtocolError::new(ErrorCode::ValidationError, message, Outcome::NotApplied);
     // The query is fine, and a number in the answer passed the limit of its type.
@@ -525,16 +620,7 @@ fn told(error: Error, temp: &Temp) -> ProtocolError {
             Ok(error) => *error,
             Err(error) => internal(&error),
         },
-        Error::Resources { needed } => ProtocolError::new(
-            ErrorCode::LimitExceeded,
-            format!(
-                "the query needs at least {} of temporary disk and this worker gives it {}. Read fewer \
-                 rows or columns, or give the worker more memory or disk",
-                explain::size(needed),
-                explain::size(temp.limit()),
-            ),
-            Outcome::NotApplied,
-        ),
+        Error::Resources { what, needed, had } => too_large(short(what, needed, had, "")),
         Error::Io(error) => {
             eprintln!("nabedra-db: a temporary file failed ({error})");
             ProtocolError::new(
@@ -548,7 +634,7 @@ fn told(error: Error, temp: &Temp) -> ProtocolError {
             Error::DivisionByZero | Error::Invalid { .. } => {
                 wrong(format!("column \"{column}\": {error}"))
             }
-            other => told(other, temp),
+            other => told(other),
         },
         Error::Overflow(_) => too_large(error.to_string()),
         Error::DivisionByZero | Error::Invalid { .. } | Error::Type(_) => wrong(error.to_string()),

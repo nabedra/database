@@ -16,9 +16,11 @@ pub enum Error {
     },
     /// The plan gave types that this function or operator does not take.
     Type(String),
-    /// Neither memory nor temporary disk is enough. Holds the bytes that were needed.
+    /// The query had `had` bytes of this and needs at least `needed`.
     Resources {
+        what: Resource,
         needed: u64,
+        had: u64,
     },
     /// An error in making one column of the result.
     Column {
@@ -31,6 +33,14 @@ pub enum Error {
     Source(Box<dyn std::error::Error + Send + Sync>),
 }
 
+/// What a query can run out of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Resource {
+    /// Something that can't be divided, such as one list, is larger than the memory it can have.
+    Memory,
+    Disk,
+}
+
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -38,7 +48,13 @@ impl std::fmt::Display for Error {
             Self::DivisionByZero => f.write_str("division by zero"),
             Self::Invalid { value, to } => write!(f, "'{value}' is not a {to}"),
             Self::Type(message) => f.write_str(message),
-            Self::Resources { needed } => write!(f, "needs {needed} bytes of temporary disk"),
+            Self::Resources { what, needed, had } => {
+                let what = match what {
+                    Resource::Memory => "memory",
+                    Resource::Disk => "temporary disk",
+                };
+                write!(f, "needs {needed} bytes of {what} and has {had}")
+            }
             Self::Column { column, error } => write!(f, "'{column}': {error}"),
             Self::Io(error) => error.fmt(f),
             Self::Arrow(error) => error.fmt(f),

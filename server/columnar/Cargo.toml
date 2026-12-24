@@ -12,6 +12,7 @@ publish = true
 [dependencies]
 arrow-array = "=60.1.0"
 arrow-buffer = "=60.1.0"
+arrow-data = "=60.1.0"
 arrow-ipc = { version = "=60.1.0", default-features = false }
 arrow-schema = "=60.1.0"
 arrow-select = "=60.1.0"
@@ -22,6 +23,10 @@ num-bigint = { version = "=0.5.1", default-features = false }
 regex = { version = "=1.13.1", default-features = false, features = ["std", "perf", "unicode-bool", "unicode-gencat", "unicode-perl", "unicode-script"] }
 serde = { version = "=1.0.229", default-features = false, features = ["derive", "std"] }
 sha2 = { version = "=0.11.1", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Sending temporary files to the disk as they are written.
+libc = "=0.2.191"
 
 [dev-dependencies]
 # The examples exchange tables with DuckDB and expressions with PySpark.

@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchOptions, UInt32Array};
+use arrow_data::ArrayData;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 
 use super::key::{By, Encoder, text};
@@ -109,13 +110,6 @@ pub(super) fn batch(
     )?)
 }
 
-/// A copy of some columns. Those of a batch from a file keep all of it in memory.
-pub(super) fn alone(rows: &RecordBatch, columns: &[usize]) -> Result<Vec<ArrayRef>> {
-    let columns: Vec<ArrayRef> = columns.iter().map(|at| rows.column(*at).clone()).collect();
-    let all = (0..rows.num_rows() as u32).collect::<Vec<_>>();
-    take(&columns, &UInt32Array::from(all))
-}
-
 pub(super) fn take(columns: &[ArrayRef], rows: &UInt32Array) -> Result<Vec<ArrayRef>> {
     columns
         .iter()
@@ -190,6 +184,66 @@ pub(super) fn batch_bytes(batch: &RecordBatch) -> usize {
         .iter()
         .map(|array| bytes_of(array, 0..batch.num_rows()))
         .sum()
+}
+
+/// Bytes of arrays and their schema beside the values, for each column of a small batch.
+const EACH_COLUMN: usize = 256;
+
+/// What a [`compact`] batch takes from memory.
+pub fn held_bytes(batch: &RecordBatch) -> usize {
+    batch_bytes(batch) + EACH_COLUMN * batch.num_columns()
+}
+
+/// All that these arrays keep in memory, each piece of it once.
+fn kept_bytes(columns: &[ArrayRef]) -> usize {
+    fn walk(data: &ArrayData, found: &mut Vec<(usize, usize)>) {
+        let nulls = data.nulls().map(|nulls| nulls.buffer());
+        let buffers = data.buffers().iter().chain(nulls);
+        found.extend(buffers.map(|one| (one.data_ptr().as_ptr() as usize, one.capacity())));
+        data.child_data()
+            .iter()
+            .for_each(|child| walk(child, found));
+    }
+    let mut found = Vec::with_capacity(3 * columns.len());
+    columns
+        .iter()
+        .for_each(|array| walk(&array.to_data(), &mut found));
+    found.sort_unstable();
+    found.dedup_by_key(|(start, _)| *start);
+    found.into_iter().map(|(_, bytes)| bytes).sum()
+}
+
+/// The same values without much else. A slice keeps all it was cut from, a column of a temporary file
+/// the others it was read with, and a decoder the room it did not use. Whoever keeps a batch asks for
+/// the bytes of its values, so those are what it can keep.
+pub(super) fn compact_columns(columns: Vec<ArrayRef>) -> Result<Vec<ArrayRef>> {
+    let rows = columns.first().map_or(0, |array| array.len());
+    let values: usize = columns.iter().map(|array| bytes_of(array, 0..rows)).sum();
+    if kept_bytes(&columns) <= values + values / 4 + EACH_COLUMN * columns.len() {
+        return Ok(columns);
+    }
+    take(&columns, &UInt32Array::from_iter_values(0..rows as u32))
+}
+
+pub(super) fn compact(rows: RecordBatch) -> Result<RecordBatch> {
+    let count = rows.num_rows();
+    let (schema, columns, _) = rows.into_parts();
+    batch(&schema, compact_columns(columns)?, count)
+}
+
+/// The rows of several batches in one.
+pub(super) fn joined(schema: &SchemaRef, batches: Vec<RecordBatch>) -> Result<RecordBatch> {
+    let kinds: Vec<DataType> = schema
+        .fields()
+        .iter()
+        .map(|f| f.data_type().clone())
+        .collect();
+    let rows = batches.iter().map(RecordBatch::num_rows).sum();
+    let parts = batches
+        .into_iter()
+        .map(|batch| batch.columns().to_vec())
+        .collect();
+    batch(schema, concat(&kinds, parts)?, rows)
 }
 
 /// Cuts a batch until each part has at most `rows` rows, and `bytes` bytes or one row.

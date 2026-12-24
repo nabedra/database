@@ -21,12 +21,12 @@ use super::measure::{
 };
 use super::memory::{Held, Space};
 use super::order::{even, fit, order};
-use super::rows::{Rows, batch, bytes_of, concat, kind, take};
+use super::rows::{Rows, batch, batch_bytes, bytes_of, concat, kind, split, take};
 use super::run::{Merge, Orders, Run, RunWriter};
 use super::sketch::{ApproxDistinct, ApproxPercentile, check_error};
 use super::table::Table;
 use super::values::{Kind, Pieces, Reduced, Source, Values};
-use super::{BATCH, BATCH_BYTES, TEXT_LIMIT};
+use super::{BATCH, BATCH_BYTES, PIECE_BYTES, TEXT_LIMIT};
 use crate::{Error, Result};
 
 /// A total of the columns at these positions. Empty values are left out of all but `CountRows`.
@@ -147,6 +147,7 @@ impl Total {
                     rows,
                     work,
                     leaving: None,
+                    next: None,
                     ended: false,
                 })
             }));
@@ -543,7 +544,8 @@ impl Plan {
 
 impl Groups {
     fn size(&self) -> usize {
-        self.table.size()
+        // Putting them in order takes a copy of the keys and what they are compared by, without the table.
+        self.table.size().max(2 * self.key_bytes)
             + self.key_bytes
             // The order in which they leave.
             + 40 * self.count
@@ -554,7 +556,8 @@ impl Groups {
     /// The most it could take with one more batch.
     fn size_with(&self, rows: usize, bytes: usize) -> usize {
         let groups = self.count + rows;
-        self.table.size_with(rows, bytes + 16 * rows)
+        let table = self.table.size_with(rows, bytes + 16 * rows);
+        table.max(2 * (self.key_bytes + bytes))
             + self.key_bytes
             + bytes
             + 40 * groups
@@ -736,18 +739,19 @@ impl Work {
     }
 
     pub fn push(&mut self, next: &RecordBatch) -> Result<()> {
-        for start in (0..next.num_rows()).step_by(BATCH) {
-            let part = next.slice(start, BATCH.min(next.num_rows() - start));
-            if !self.fits(&part) && self.groups.can_leave() {
-                self.spill()?;
-                self.fits(&part);
+        let mut parts = Vec::new();
+        split(next.clone(), BATCH, 4 * PIECE_BYTES, &mut parts);
+        for part in parts {
+            if !self.fits(&part) {
+                if self.groups.can_leave() {
+                    self.spill()?;
+                }
+                self.must_fit(&part)?;
             }
             let rows = part.num_rows();
             self.groups
                 .absorb(&self.plan, part.columns(), rows, self.from_states)?;
-            if !self.held.set(self.groups.size()) && self.groups.can_leave() {
-                self.spill()?;
-            }
+            self.settle()?;
         }
         Ok(())
     }
@@ -756,15 +760,28 @@ impl Work {
         Finish::new(self)
     }
 
+    fn size_with(&self, part: &RecordBatch) -> usize {
+        self.groups.size_with(part.num_rows(), batch_bytes(part))
+    }
+
     fn fits(&mut self, part: &RecordBatch) -> bool {
-        let bytes = super::rows::batch_bytes(part);
-        self.held.set(self.groups.size_with(part.num_rows(), bytes)) && !self.groups.full()
+        self.held.reach(self.size_with(part)) && !self.groups.full()
+    }
+
+    /// For groups that have to take this part, because they are empty or can't leave.
+    fn must_fit(&mut self, part: &RecordBatch) -> Result<()> {
+        self.held.need(self.size_with(part))
+    }
+
+    /// Holds what the groups came to take, which is less than what `fits` asked for.
+    fn settle(&mut self) -> Result<()> {
+        self.held.need(self.groups.size())
     }
 
     /// Writes the groups in the order of their keys, and their values apart.
     fn spill(&mut self) -> Result<()> {
         let (keys, order) = self.groups.sorted(&self.plan)?;
-        let mut writer = RunWriter::new(&self.plan.main, &self.space.disk)?;
+        let mut writer = RunWriter::new(&self.plan.main, &self.space)?;
         let mut left = order.as_slice();
         while !left.is_empty() {
             let (now, rest) = left.split_at(self.groups.fit(&keys, left));
@@ -782,10 +799,10 @@ impl Work {
         }
         (self.groups.key_bytes, self.groups.rows) = (0, 0);
         self.groups.count = usize::from(self.plan.keys.is_empty());
-        self.held.set(0);
         for values in &mut self.groups.values {
             values.spill(&ranks, &keys, &self.space)?;
         }
+        self.held.set(0);
         let orders = self.plan.orders();
         super::run::add(&mut self.runs, run, &self.plan.main, &orders, &self.space)
     }
@@ -804,15 +821,16 @@ pub(super) struct Finish {
     codes: Option<Keys>,
     /// Functions that need every value, for their types.
     shapes: Vec<Values>,
-    /// The memory of the groups, and of a list larger than a batch.
-    _held: Held,
-    list: Held,
+    /// The memory of the groups.
+    held: Held,
+    space: Space,
+    /// The memory of the values in the last batch, until the next one is asked for.
+    lists: Vec<Held>,
 }
 
 impl Finish {
     fn new(mut work: Work) -> Result<Self> {
         let shapes = work.plan.groups()?.values;
-        let list = work.space.hold();
         if work.runs.is_empty() {
             let (keys, order) = work.groups.sorted(&work.plan)?;
             let sources = std::mem::take(&mut work.groups.values)
@@ -829,8 +847,9 @@ impl Finish {
                 files: None,
                 codes: None,
                 shapes,
-                _held: work.held,
-                list,
+                held: work.held,
+                space: work.space,
+                lists: Vec::new(),
             });
         }
         if work.groups.rows > 0 {
@@ -859,8 +878,9 @@ impl Finish {
             sources,
             codes: None,
             shapes,
-            _held: work.held,
-            list,
+            held: work.held,
+            space: work.space,
+            lists: Vec::new(),
         })
     }
 
@@ -889,7 +909,10 @@ impl Finish {
         while !ended && groups.count.max(1) == 1 {
             match files.next().transpose()? {
                 Some(next) => {
-                    groups.absorb(&self.plan, next.columns(), next.num_rows(), true)?;
+                    let (rows, bytes) = (next.num_rows(), batch_bytes(&next));
+                    self.held
+                        .need(self.groups.size() + groups.size_with(rows, bytes))?;
+                    groups.absorb(&self.plan, next.columns(), rows, true)?;
                 }
                 None => ended = true,
             }
@@ -904,6 +927,7 @@ impl Finish {
         self.order = (0..complete as u32).collect();
         self.at = 0;
         self.groups = groups;
+        self.held.need(self.groups.size())?;
         if ended {
             self.files = None;
         }
@@ -917,6 +941,7 @@ impl Finish {
             }
             self.read()?;
         }
+        self.lists.clear();
         let left = &self.order[self.at..];
         let mut rows = self.groups.fit(&self.keys, left);
         let mut reduced: Vec<Option<ArrayRef>> = Vec::new();
@@ -930,7 +955,10 @@ impl Finish {
                     });
                 }
             }
-            let mut made: Vec<Reduced> = self.shapes.iter().map(Reduced::new).collect();
+            let shapes = self.shapes.iter();
+            let mut made: Vec<Reduced> = shapes
+                .map(|values| Reduced::new(values, self.space.hold()))
+                .collect();
             for (at, group) in left[..rows].iter().enumerate() {
                 let place = if self.codes.is_some() {
                     *group as usize
@@ -950,7 +978,9 @@ impl Finish {
                 }
             }
             for made in made {
-                reduced.push(Some(made.finish(&mut self.list)?));
+                let (array, held) = made.finish()?;
+                reduced.push(Some(array));
+                self.lists.push(held);
             }
         }
         let now = &left[..rows];
@@ -981,6 +1011,8 @@ struct Partial {
     rows: Rows,
     work: Work,
     leaving: Option<Leaving>,
+    /// A batch that did not fit beside the groups that leave.
+    next: Option<RecordBatch>,
     ended: bool,
 }
 
@@ -1055,29 +1087,29 @@ impl Partial {
             if self.ended {
                 return Ok(None);
             }
-            match self.rows.next().transpose()? {
-                None => {
-                    self.ended = true;
+            let next = match self.next.take() {
+                Some(next) => Some(next),
+                None => self.rows.next().transpose()?,
+            };
+            let Some(next) = next else {
+                self.ended = true;
+                self.leave()?;
+                continue;
+            };
+            let work = &mut self.work;
+            if !work.fits(&next) {
+                if work.groups.can_leave() {
+                    // It waits for the next groups, which start empty.
+                    self.next = Some(next);
                     self.leave()?;
+                    continue;
                 }
-                Some(next) => {
-                    // What does not fit stays for the next groups, which start empty.
-                    let work = &mut self.work;
-                    if !work.fits(&next) && work.groups.can_leave() {
-                        self.leave()?;
-                    }
-                    let work = &mut self.work;
-                    let rows = next.num_rows();
-                    work.groups
-                        .absorb(&work.plan, next.columns(), rows, work.from_states)?;
-                    if self.leaving.is_none()
-                        && !work.held.set(work.groups.size())
-                        && work.groups.can_leave()
-                    {
-                        self.leave()?;
-                    }
-                }
+                work.must_fit(&next)?;
             }
+            let rows = next.num_rows();
+            work.groups
+                .absorb(&work.plan, next.columns(), rows, work.from_states)?;
+            work.settle()?;
         }
     }
 

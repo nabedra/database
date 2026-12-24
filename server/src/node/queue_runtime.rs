@@ -1251,19 +1251,23 @@ pub(crate) async fn capture_request<B: ObjectStore>(
             storage.pin_table_reader(table, fence, nabedra_rt::ids::uuid_v4())
         })
         .await?;
-        let tables = pins.iter().map(|pin| {
-            Ok(ReadCapture {
-                table: pin.snapshot().descriptor.id,
-                pin: pin.pin_id(),
-                ends_at: pin.expires_at().ok_or_else(unavailable)?,
-                index: pin.snapshot().index.clone(),
-            })
-        });
-        return Ok(QueueCapture::Reader {
-            tables: tables.collect::<Result<_>>()?,
-        });
+        return reader_capture(&pins);
     }
     Ok(QueueCapture::NoSnapshot)
+}
+
+pub(crate) fn reader_capture(pins: &[ReaderPin]) -> Result<QueueCapture> {
+    let tables = pins.iter().map(|pin| {
+        Ok(ReadCapture {
+            table: pin.snapshot().descriptor.id,
+            pin: pin.pin_id(),
+            ends_at: pin.expires_at().ok_or_else(unavailable)?,
+            index: pin.snapshot().index.clone(),
+        })
+    });
+    Ok(QueueCapture::Reader {
+        tables: tables.collect::<Result<_>>()?,
+    })
 }
 
 async fn authorize_retained_read(

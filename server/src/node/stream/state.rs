@@ -4,6 +4,7 @@ use super::{
     wire::{self, Error, Format, Opened, SnapshotOpened},
 };
 use crate::{
+    callers::Callers,
     engine::plan::{Parts, PinnedPlan, Place, Reader},
     protocol::{ErrorCode, ProtocolError},
     scheduling::{MemoryCharge, ResourceScheduler},
@@ -21,8 +22,12 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
+    time::Duration,
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore},
+    time::Instant,
+};
 use uuid::Uuid;
 
 pub(super) const MAX_RECORD_BYTES: usize = 2 * 1024 * 1024;
@@ -396,6 +401,8 @@ pub(super) struct Stored {
     _identity: Arc<MemoryCharge>,
     retained: Option<Arc<MemoryCharge>>,
 }
+/// The longest that a client takes between two parts of a collected result.
+const PARTS_APART: Duration = Duration::from_secs(8);
 #[derive(Default)]
 pub(super) struct Activity {
     delivering: AtomicBool,
@@ -405,6 +412,8 @@ pub(super) struct Activity {
     pub reader: Mutex<Option<Reader>>,
     /// Whether another reader would have to run its whole query again.
     pub costly: AtomicBool,
+    /// Who asked last, and when.
+    asked: Mutex<Option<(Arc<Callers>, Instant)>>,
 }
 pub(super) struct Delivery(pub Arc<Activity>);
 impl Drop for Delivery {
@@ -434,6 +443,34 @@ impl Activity {
     fn clear(&self) {
         self.cache.lock().unwrap().clear();
         self.reader.lock().unwrap().take();
+    }
+
+    pub(super) fn is_asked(&self) {
+        *self.asked.lock().unwrap() = Some((Callers::current(), nabedra_rt::time::now()));
+    }
+
+    /// Whether nobody seems to want the next batch. If somebody still does, the query runs again.
+    fn is_left(&self, continued: bool) -> bool {
+        let asked = self.asked.lock().unwrap().clone();
+        asked.is_some_and(|(callers, at)| match continued {
+            // Each part comes over a connection of its own, and is asked for as soon as the last is here.
+            true => {
+                !self.delivering.load(Ordering::Acquire)
+                    && nabedra_rt::time::now() - at >= PARTS_APART
+            }
+            false => callers.are_gone(),
+        })
+    }
+
+    /// Ends when who asked last closes the connection and doesn't come back.
+    pub(super) async fn leave(&self) {
+        loop {
+            let asked = self.asked.lock().unwrap().clone();
+            if asked.is_some_and(|(callers, _)| callers.are_gone()) {
+                return;
+            }
+            nabedra_rt::time::sleep(Duration::from_millis(500)).await;
+        }
     }
 }
 
@@ -575,6 +612,24 @@ impl Registry {
 
     pub(in crate::node) fn reap(&self, now: u64) {
         self.state.lock().unwrap().reap(now);
+    }
+
+    /// Stops the queries of streams that nobody reads any more. They stay open until they expire.
+    pub(super) fn stop_left(&self) {
+        let left: Vec<_> = {
+            let state = self.state.lock().unwrap();
+            let streams = state.entries.values().filter(|record| {
+                let Kind::Stream(stream) = &record.entry.kind else {
+                    return false;
+                };
+                record.activity.is_left(stream.continued)
+            });
+            streams.map(|record| record.activity.clone()).collect()
+        };
+        for activity in left {
+            let reader = activity.reader.lock().unwrap().take();
+            drop(reader);
+        }
     }
 
     pub(super) fn hold_delivery(

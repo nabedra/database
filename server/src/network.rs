@@ -167,6 +167,9 @@ struct Connection<I> {
     write_deadline: StreamWriteDeadline,
     #[cfg(feature = "olap")]
     write_timer: Option<Pin<Box<Sleep>>>,
+    /// Tells the reads of this connection when its client closes it.
+    #[cfg(feature = "olap")]
+    line: crate::callers::Line,
 }
 
 #[cfg(feature = "olap")]
@@ -205,10 +208,21 @@ impl<I: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Connection<I> {
         buffer: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<io::Result<()>> {
         let this = &mut *self;
-        match &mut this.idle {
+        #[cfg(feature = "olap")]
+        let (had, room) = (buffer.filled().len(), buffer.remaining());
+        let read = match &mut this.idle {
             Some(idle) => idle.poll_read(std::pin::Pin::new(&mut this.io), cx, buffer),
             None => std::pin::Pin::new(&mut this.io).poll_read(cx, buffer),
+        };
+        #[cfg(feature = "olap")]
+        match &read {
+            std::task::Poll::Ready(Ok(())) if room > 0 && buffer.filled().len() == had => {
+                this.line.closed_by_client();
+            }
+            std::task::Poll::Ready(Err(_)) => this.line.closed_by_client(),
+            _ => {}
         }
+        read
     }
 }
 impl<I: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Connection<I> {
@@ -576,6 +590,10 @@ where
             #[cfg(feature = "olap")]
             let service = service.layer(axum::Extension(write_deadline.clone()));
             #[cfg(feature = "olap")]
+            let line = crate::callers::Line::default();
+            #[cfg(feature = "olap")]
+            let service = service.layer(axum::Extension(line.caller()));
+            #[cfg(feature = "olap")]
             let service = match stream.peer() {
                 Some(peer) => service.layer(axum::Extension(peer)),
                 None => service,
@@ -600,6 +618,8 @@ where
                     write_deadline,
                     #[cfg(feature = "olap")]
                     write_timer: None,
+                    #[cfg(feature = "olap")]
+                    line,
                 },
                 service,
             ))
@@ -625,13 +645,17 @@ impl hyper::body::Body for NetworkBody {
     }
 }
 
+/// Requests that one listener answers at once. Each OLAP read holds one until it has its answer, and a
+/// long query must not leave the short ones without a place.
+pub(crate) const DATA_REQUESTS: usize = if cfg!(feature = "olap") { 256 } else { 64 };
+
 pub(crate) async fn serve_router(
     listener: impl Into<ApiListener>,
     app: axum::Router,
     tls: Option<RustlsConfig>,
     shutdown: impl Future<Output = ()>,
 ) -> io::Result<()> {
-    serve_router_with_budget(listener, app, tls, 64, shutdown).await
+    serve_router_with_budget(listener, app, tls, DATA_REQUESTS, shutdown).await
 }
 
 /// The client-facing OLTP API listener: like [`serve_router`], but a
@@ -950,6 +974,7 @@ mod tests {
             idle: None,
             write_deadline,
             write_timer: None,
+            line: Default::default(),
         }
     }
 

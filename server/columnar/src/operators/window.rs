@@ -16,14 +16,14 @@ use arrow_array::types::{
 use arrow_array::{Array, ArrayRef, BooleanArray, Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 
-use super::frame::{Edge, Slide, slide};
+use super::BATCH;
+use super::frame::{Edge, Neighbours, Slide, slide};
 use super::key::{By, Encoder, Keys};
 use super::memory::{Held, Space};
-use super::rows::{Rows, alone, batch, kind};
+use super::rows::{Rows, batch, kind};
 use super::run::{Picks, Run, RunReader, Spool};
 use super::sort::Sorter;
 use super::total::{Finish, Function, Total};
-use super::{BATCH, BATCH_BYTES};
 use crate::{Error, Result};
 
 /// What a window gives next to each row. All but `Total` need an order.
@@ -296,6 +296,9 @@ trait Column: Send {
     fn next(&mut self, rows: usize) -> Result<ArrayRef>;
 }
 
+/// Bytes of a frame that nobody asks for.
+const UNASKED: usize = 64 << 10;
+
 /// The total of a frame for each row.
 struct Framed {
     slide: Box<dyn Slide>,
@@ -317,7 +320,7 @@ struct Framed {
     given: u64,
 }
 
-/// What a running `count_distinct` is made from again when its values don't fit in memory.
+/// What a `count_distinct` is made from again when the values of its frame don't fit in memory.
 struct Distinct {
     columns: Vec<usize>,
     input: SchemaRef,
@@ -326,18 +329,22 @@ struct Distinct {
 }
 
 impl Distinct {
-    /// The same rows with one column, that has a value where one of the group is there for the
-    /// first time. Counting it gives the different values so far, and holds none of them.
-    fn firsts(&self) -> Result<(Framed, Held)> {
+    /// The same rows, each with the numbers of the rows of its group that have the same value just
+    /// before and just after it. They say whether a row that enters or leaves a frame changes how many
+    /// values are there, and nothing of the frame has to stay in memory.
+    fn neighbours(&self, last: Option<Last>, order: Option<By>) -> Result<(Framed, Held)> {
         let width = self.input.fields().len();
-        let number = |name: &str| Field::new(name, DataType::Int64, false);
+        let number = |name: &str| Field::new(name, DataType::Int64, true);
         let mut fields = vec![number("group"), number("at")];
         fields.extend(self.columns.iter().map(|at| self.input.field(*at).clone()));
         let schema = Arc::new(Schema::new(fields));
-        let values = || (2..schema.fields().len()).map(By::asc);
-        let by: Vec<By> = [By::asc(0)].into_iter().chain(values()).collect();
-        let by = [by, vec![By::asc(1)]].concat();
-        let mut sorter = Sorter::new(&schema, &by, false, None, &self.space)?;
+        let by: Vec<By> = [0]
+            .into_iter()
+            .chain(2..schema.fields().len())
+            .map(By::asc)
+            .collect();
+        let all = [by.clone(), vec![By::asc(1)]].concat();
+        let mut sorter = Sorter::new(&schema, &all, false, None, &self.space)?;
         let (mut group, mut at) = (0, 0);
         for rows in self.run.read()? {
             let rows = rows?;
@@ -350,63 +357,125 @@ impl Distinct {
             let places = Int64Array::from_iter_values(at..at + rows.num_rows() as i64);
             at += rows.num_rows() as i64;
             let mut columns: Vec<ArrayRef> = vec![Arc::new(groups), Arc::new(places)];
-            columns.extend(alone(&rows, &self.columns)?);
+            columns.extend(self.columns.iter().map(|at| Arc::clone(rows.column(*at))));
             sorter.push(batch(&schema, columns, rows.num_rows())?)?;
         }
 
-        let of = |column: usize| schema.field(column).data_type();
-        let mut marks = Marks {
-            groups: Encoder::new(of, [By::asc(0)].into_iter())?,
-            order: Encoder::new(of, values())?,
-            last: None,
-        };
-        let place = Arc::new(Schema::new(vec![number("at")]));
+        // The places of equal values come one after the other.
+        let same = Encoder::new(|column| schema.field(column).data_type(), by.into_iter())?;
+        let place = Arc::new(Schema::new(vec![
+            number("at"),
+            number("before"),
+            number("after"),
+        ]));
         let mut places = Sorter::new(&place, &[By::asc(0)], false, None, &self.space)?;
+        let mut last_key: Option<Keys> = None;
+        // A row waits for the next one, which can be its neighbour.
+        let mut waiting: Option<(i64, Option<i64>)> = None;
         for rows in sorter.finish()? {
             let rows = rows?;
-            let (_, new) = marks.add(&rows)?;
-            let there = |row: &usize| {
-                new.value(*row) && rows.columns()[2..].iter().all(|value| value.is_valid(*row))
-            };
+            let count = rows.num_rows();
+            let keys = same.encode(rows.columns(), count)?;
             let at = rows.column(1).as_primitive::<Int64Type>();
-            let firsts = (0..rows.num_rows()).filter(there).map(|row| at.value(row));
-            let firsts = Int64Array::from_iter_values(firsts);
-            let count = firsts.len();
-            if count > 0 {
-                places.push(batch(&place, vec![Arc::new(firsts)], count)?)?;
+            let mut made: [Vec<Option<i64>>; 3] = Default::default();
+            let mut leave = |(at, before): (i64, Option<i64>), after: Option<i64>| {
+                let row = [Some(at), before, after];
+                made.iter_mut().zip(row).for_each(|(to, one)| to.push(one));
+            };
+            for row in 0..count {
+                if !rows.columns()[2..].iter().all(|value| value.is_valid(row)) {
+                    continue;
+                }
+                let equal = match row {
+                    0 => last_key.as_ref().is_some_and(|last| keys.same(0, last, 0)),
+                    _ => keys.same(row, &keys, row - 1),
+                };
+                let here = at.value(row);
+                let before = waiting.map(|(at, _)| at).filter(|_| equal);
+                if let Some(waited) = waiting.replace((here, before)) {
+                    leave(waited, equal.then_some(here));
+                }
             }
+            last_key = Some(keys.only(count - 1));
+            push_places(&mut places, &place, made)?;
+        }
+        if let Some((at, before)) = waiting {
+            push_places(
+                &mut places,
+                &place,
+                [vec![Some(at)], vec![before], vec![None]],
+            )?;
         }
 
-        let marked = Arc::new(Schema::new(vec![
-            Field::new("first", DataType::Boolean, true),
+        // The rows in their order again, with only what the frame needs.
+        let mut fields = vec![number("before"), number("after")];
+        fields.extend([
+            Field::new("counts", DataType::Boolean, false),
             Field::new("group", DataType::Boolean, false),
             Field::new("peer", DataType::Boolean, false),
-        ]));
+        ]);
+        let order = order.filter(|_| matches!(last, Some(Last::Seconds(_))));
+        if let Some(by) = order {
+            fields.insert(3, self.input.field(by.column).clone());
+        }
+        let marked = Arc::new(Schema::new(fields));
         let mut spool = Spool::new(&marked, &self.space);
-        let mut places = places.finish()?.fuse();
-        let (mut these, mut row, mut at) = (Int64Array::from(Vec::<i64>::new()), 0, 0);
+        let mut places = places.finish()?;
+        let mut these = RecordBatch::new_empty(Arc::clone(&place));
+        let (mut row, mut at) = (0, 0);
         for rows in self.run.read()? {
             let rows = rows?;
-            let mut firsts = Vec::with_capacity(rows.num_rows());
-            for _ in 0..rows.num_rows() {
-                if row == these.len()
+            let count = rows.num_rows();
+            let (mut before, mut after) = (Vec::with_capacity(count), Vec::with_capacity(count));
+            let mut counts = Vec::with_capacity(count);
+            for _ in 0..count {
+                if row == these.num_rows()
                     && let Some(next) = places.next().transpose()?
                 {
-                    (these, row) = (next.column(0).as_primitive().clone(), 0);
+                    (these, row) = (next, 0);
                 }
-                let first = row < these.len() && these.value(row) == at;
-                firsts.push(first.then_some(true));
-                row += usize::from(first);
+                let number = |column: usize| {
+                    let numbers = these.column(column).as_primitive::<Int64Type>();
+                    numbers.is_valid(row).then(|| numbers.value(row))
+                };
+                let there = row < these.num_rows() && number(0) == Some(at);
+                before.push(if there { number(1) } else { None });
+                after.push(if there { number(2) } else { None });
+                counts.push(there);
+                row += usize::from(there);
                 at += 1;
             }
-            let mut columns: Vec<ArrayRef> = vec![Arc::new(BooleanArray::from(firsts))];
-            columns.extend(alone(&rows, &[width, width + 1])?);
-            spool.push(batch(&marked, columns, rows.num_rows())?)?;
+            let mut columns: Vec<ArrayRef> = vec![
+                Arc::new(Int64Array::from(before)),
+                Arc::new(Int64Array::from(after)),
+                Arc::new(BooleanArray::from(counts)),
+            ];
+            columns.extend(order.map(|by| Arc::clone(rows.column(by.column))));
+            columns.extend([width, width + 1].map(|at| Arc::clone(rows.column(at))));
+            spool.push(batch(&marked, columns, count)?)?;
         }
         let (run, held) = spool.finish()?;
-        let count = slide(&Function::Count(0), &marked, false)?;
-        Ok((Framed::new(count, &run, 1, None, None, &self.space)?, held))
+        let width = marked.fields().len() - 2;
+        let order = order.map(|by| By { column: 3, ..by });
+        let slide = Box::new(Neighbours::default());
+        Ok((
+            Framed::new(slide, &run, width, last, order, &self.space)?,
+            held,
+        ))
     }
+}
+
+fn push_places(
+    places: &mut Sorter,
+    schema: &SchemaRef,
+    [at, before, after]: [Vec<Option<i64>>; 3],
+) -> Result<()> {
+    if at.is_empty() {
+        return Ok(());
+    }
+    let count = at.len();
+    let columns = [at, before, after].map(|one| Arc::new(Int64Array::from(one)) as ArrayRef);
+    places.push(batch(schema, columns.to_vec(), count)?)
 }
 
 impl Framed {
@@ -438,7 +507,7 @@ impl Framed {
         self.slide = slide(&Function::CountRows, &distinct.input, false)?;
         self.held.set(0);
         let given = self.given;
-        (*self, self.held) = distinct.firsts()?;
+        (*self, self.held) = distinct.neighbours(self.last, self.order)?;
         while self.given < given {
             self.next((given - self.given).min(BATCH as u64) as usize)?;
         }
@@ -567,13 +636,12 @@ impl Column for Framed {
             self.owed -= times;
             self.known = self.owed > 0;
             left -= times;
-            // A frame that has to be in memory asks once it is larger than a batch.
+            // A frame has to be in memory. It asks before it is half as large again.
             let size = self.slide.size();
-            if size > BATCH_BYTES && !self.held.set(size) {
+            if size > self.held.bytes() && size > UNASKED && !self.held.set(size + size / 2) {
                 let Some(distinct) = self.distinct.take() else {
-                    return Err(Error::Resources {
-                        needed: size as u64,
-                    });
+                    self.held.need(size)?;
+                    continue;
                 };
                 self.restart(&distinct)?;
                 return self.next(rows);
@@ -729,7 +797,6 @@ impl Windowed {
                 let mut framed = Framed::new(slide, run, width, over.last, order, space)?;
                 if let WindowFunction::Total(Function::CountDistinct { columns, .. }) =
                     &over.function
-                    && over.last.is_none()
                 {
                     framed.distinct = Some(Distinct {
                         columns: columns.clone(),

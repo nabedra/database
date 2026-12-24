@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
 
+use arrow_array::cast::AsArray;
 use arrow_array::types::{
     ArrowPrimitiveType, Decimal128Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
     Int64Type,
@@ -168,6 +169,8 @@ struct Best {
     sliding: bool,
     batch: Option<Arc<Compared>>,
     rows: VecDeque<(u64, Arc<Compared>, usize)>,
+    /// Bytes of the batches that `rows` keep. A batch stays whole while one of its rows does.
+    bytes: usize,
     ends: Ends,
     out: Picks,
     none: ArrayRef,
@@ -178,6 +181,37 @@ struct Compared {
     from: ArrayRef,
     columns: Vec<ArrayRef>,
     keys: Keys,
+    bytes: usize,
+}
+
+impl Best {
+    fn push(&mut self, number: u64, batch: &Arc<Compared>, row: usize) {
+        let known = self
+            .rows
+            .back()
+            .is_some_and(|(_, last, _)| Arc::ptr_eq(last, batch));
+        self.bytes += if known { 0 } else { batch.bytes };
+        self.rows.push_back((number, Arc::clone(batch), row));
+    }
+
+    /// Takes a row from one end. Rows of a batch are next to each other.
+    fn drop_row(&mut self, first: bool) {
+        let gone = if first {
+            self.rows.pop_front()
+        } else {
+            self.rows.pop_back()
+        };
+        let next = if first {
+            self.rows.front()
+        } else {
+            self.rows.back()
+        };
+        if let Some((_, batch, _)) = gone
+            && !next.is_some_and(|(_, next, _)| Arc::ptr_eq(next, &batch))
+        {
+            self.bytes -= batch.bytes;
+        }
+    }
 }
 
 impl Best {
@@ -198,6 +232,7 @@ impl Best {
             sliding,
             batch: None,
             rows: VecDeque::new(),
+            bytes: 0,
             ends: Ends::default(),
             out: Picks::default(),
         }))
@@ -207,6 +242,7 @@ impl Best {
 impl Slide for Best {
     fn clear(&mut self) {
         self.rows.clear();
+        self.bytes = 0;
         self.ends.first = self.ends.next;
     }
 
@@ -217,7 +253,9 @@ impl Slide for Best {
             _ => {
                 let used = least_columns(columns, &self.columns)?;
                 let keys = self.encoder.encode(&used, from.len())?;
+                let values = used.iter().map(|c| bytes_of(c, 0..c.len()));
                 let made = Compared {
+                    bytes: keys.size() + values.sum::<usize>(),
                     from: Arc::clone(from),
                     columns: used,
                     keys,
@@ -234,10 +272,10 @@ impl Slide for Best {
             while let Some((_, other, at)) = self.rows.back()
                 && other.keys.compare(*at, &batch.keys, row).is_gt()
             {
-                self.rows.pop_back();
+                self.drop_row(false);
             }
             if self.sliding || self.rows.is_empty() {
-                self.rows.push_back((number, Arc::clone(&batch), row));
+                self.push(number, &batch, row);
             }
         }
         Ok(())
@@ -250,7 +288,7 @@ impl Slide for Best {
             .front()
             .is_some_and(|(number, _, _)| *number < self.ends.first)
         {
-            self.rows.pop_front();
+            self.drop_row(true);
         }
         Ok(())
     }
@@ -271,21 +309,7 @@ impl Slide for Best {
     }
 
     fn size(&self) -> usize {
-        // A batch stays whole while one of its rows does.
-        let mut bytes = self.rows.capacity() * size_of::<(u64, Arc<Compared>, usize)>();
-        let mut last = std::ptr::null();
-        for (_, batch, _) in &self.rows {
-            if Arc::as_ptr(batch) != last {
-                last = Arc::as_ptr(batch);
-                bytes += batch.keys.size();
-                bytes += batch
-                    .columns
-                    .iter()
-                    .map(|c| bytes_of(c, 0..c.len()))
-                    .sum::<usize>();
-            }
-        }
-        bytes
+        self.bytes + self.rows.capacity() * size_of::<(u64, Arc<Compared>, usize)>()
     }
 }
 
@@ -388,6 +412,59 @@ impl Slide for Distinct {
 
     fn size(&self) -> usize {
         self.table.size() + 16 * self.counts.capacity()
+    }
+}
+
+/// `count_distinct` without the values: the columns are the numbers of the rows with the same value
+/// before and after each one, and whether it counts.
+#[derive(Default)]
+pub(super) struct Neighbours {
+    ends: Ends,
+    different: i64,
+    out: Vec<i64>,
+}
+
+impl Neighbours {
+    /// Where a neighbour is, if there is one.
+    fn number(column: &ArrayRef, row: usize) -> Option<u64> {
+        let numbers = column.as_primitive::<Int64Type>();
+        numbers.is_valid(row).then(|| numbers.value(row) as u64)
+    }
+}
+
+impl Slide for Neighbours {
+    fn clear(&mut self) {
+        self.ends.first = self.ends.next;
+        self.different = 0;
+    }
+
+    fn add(&mut self, columns: &[ArrayRef], rows: Range<usize>) -> Result<()> {
+        let counts = columns[2].as_boolean();
+        for row in rows {
+            let there = Self::number(&columns[0], row).is_some_and(|at| at >= self.ends.first);
+            self.different += i64::from(counts.value(row) && !there);
+            self.ends.next += 1;
+        }
+        Ok(())
+    }
+
+    fn remove(&mut self, columns: &[ArrayRef], rows: Range<usize>) -> Result<()> {
+        let counts = columns[2].as_boolean();
+        for row in rows {
+            let stays = Self::number(&columns[1], row).is_some_and(|at| at < self.ends.next);
+            self.different -= i64::from(counts.value(row) && !stays);
+            self.ends.first += 1;
+        }
+        Ok(())
+    }
+
+    fn emit(&mut self, times: usize) -> Result<()> {
+        self.out.resize(self.out.len() + times, self.different);
+        Ok(())
+    }
+
+    fn take(&mut self) -> Result<ArrayRef> {
+        Ok(Arc::new(Int64Array::from(std::mem::take(&mut self.out))))
     }
 }
 

@@ -126,6 +126,7 @@ pub async fn serve_configured<B: ObjectStore + 'static>(
     queue_tasks.stop_accepting();
     queue_tasks.drain().await;
     stream_frontend.drain().await;
+    queue.release_pins::<B>().await;
     let signal = signal_result.lock().unwrap().take().unwrap_or(Ok(()));
     signal.and(result)
 }

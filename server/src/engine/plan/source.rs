@@ -242,12 +242,35 @@ pub(crate) async fn one_row<B: ObjectStore, S: Store<B>>(
     shard: &IndexedShard,
     key: Key,
 ) -> Result<Option<Row>, ProtocolError> {
-    let request = pool.request_id();
     let task = pool.resources().task_memory_limit_bytes;
-    let charge = pool
-        .scheduler()
-        .reserve_dependent_memory(request, 0, ROW_BYTES.min(task))
-        .await?;
+    // Most rows are small, and asking for what the largest ones take would make each wait for memory.
+    let little = row_of(
+        store,
+        pool,
+        table,
+        shard,
+        key.clone(),
+        LITTLE_ROW_BYTES.min(task),
+    )
+    .await;
+    match little {
+        Err(error) if error.code == ErrorCode::LimitExceeded && task > LITTLE_ROW_BYTES => {
+            row_of(store, pool, table, shard, key, ROW_BYTES.min(task)).await
+        }
+        done => done,
+    }
+}
+
+async fn row_of<B: ObjectStore, S: Store<B>>(
+    store: &S,
+    pool: &WorkerPool,
+    table: &TableDescriptor,
+    shard: &IndexedShard,
+    key: Key,
+    bytes: u64,
+) -> Result<Option<Row>, ProtocolError> {
+    let request = pool.request_id();
+    let charge = pool.soon(bytes).await?;
     let opened = Arc::new(Mutex::new(None));
     let more = {
         let (table, key, count) = (table.clone(), key.clone(), shard.file.row_count);
@@ -281,7 +304,7 @@ pub(crate) async fn one_row<B: ObjectStore, S: Store<B>>(
     let opened = opened.lock().unwrap_or_else(PoisonError::into_inner).take();
     let (table, shard, kept) = (table.clone(), shard.clone(), store.kept().cloned());
     let bytes = charge.bytes();
-    pool.submit_buffered(request, 1, vec![charge], bytes, move |_, _| {
+    pool.submit_short(request, charge, bytes, move |_, _| {
         let file = match opened {
             Some(file) => file.with(&came.pieces)?,
             None => {
@@ -305,6 +328,7 @@ pub(crate) async fn one_row<B: ObjectStore, S: Store<B>>(
 
 /// What reading one row of a large file can take: some pages of every column.
 const ROW_BYTES: u64 = 256 << 20;
+const LITTLE_ROW_BYTES: u64 = 32 << 20;
 
 fn too_large() -> ProtocolError {
     ProtocolError::new(

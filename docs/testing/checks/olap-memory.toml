@@ -1,0 +1,15 @@
+id = "olap-memory"
+module = "olap"
+kinds = ["R"]
+guarantees = ["OLAP-G07"]
+scenarios = ["C05", "M01", "M02", "M03"]
+tiers = ["T2"]
+# Queries larger than memory finish on temporary disk or fail alone on a server of 4 GiB, and small ones
+# beside them keep working. The request id names the part: -f request_id=memory-nine-<sha7>-<time>, or
+# sort, group, join, window (4 at once) and little (64 MiB for each task) in the place of nine.
+command = ["bash", "scripts/testing/olap_memory.sh"]
+cwd = "."
+timeout_s = 19800
+needs = ["docker"]
+result_parser = "exit-code"
+env = { CARGO_PROFILE_RELEASE_LTO = "off", CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "16" }

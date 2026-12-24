@@ -9,12 +9,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch, UInt32Array};
 use arrow_buffer::NullBuffer;
-use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use arrow_schema::{Field, Schema, SchemaRef};
 
 use super::key::{By, Encoder};
 use super::memory::{Held, Space};
 use super::order::{Gather, even, fit};
-use super::rows::{Rows, batch, batch_bytes, concat, parts, placement, take};
+use super::rows::{Rows, batch, batch_bytes, compact, held_bytes, joined, parts, placement, take};
 use super::run::{Run, RunReader, RunWriter};
 use super::table::{NONE, Table};
 use super::{BATCH, PIECE_BYTES, TEXT_LIMIT};
@@ -97,6 +97,7 @@ impl Join {
         }
         let track = plan.tracks(side);
         let table = Arc::new(InTable::new(&plan, side, batches, track)?);
+        held.set(table.size().min(held.bytes()));
         Ok(Ok(Lookup {
             plan: Arc::new(plan),
             side,
@@ -278,8 +279,8 @@ fn complete(rows: &RecordBatch, keys: &[usize]) -> Option<NullBuffer> {
 
 enum Side {
     Rows(Rows),
-    /// Batches that were already read, and the rest.
-    Begun(std::vec::IntoIter<RecordBatch>, Box<Side>),
+    /// Batches that were already read with their memory, and the rest.
+    Begun(std::vec::IntoIter<RecordBatch>, Held, Box<Side>),
     Run(Run, RunReader),
 }
 
@@ -289,7 +290,10 @@ impl Iterator for Side {
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             Self::Rows(rows) => rows.next(),
-            Self::Begun(first, rest) => first.next().map(Ok).or_else(|| rest.next()),
+            Self::Begun(first, held, rest) => first.next().map(Ok).or_else(|| {
+                held.set(0);
+                rest.next()
+            }),
             Self::Run(_, reader) => reader.next(),
         }
     }
@@ -362,7 +366,7 @@ impl Joined {
 
     /// Reads both sides in turn until one ends. That is the smaller one, and it goes in a table.
     fn begin(&mut self, mut sides: [Side; 2], level: u64, before: usize) -> Result<()> {
-        let mut held = self.plan.space.hold();
+        let mut held = [self.plan.space.hold(), self.plan.space.hold()];
         let mut read: [Vec<RecordBatch>; 2] = [Vec::new(), Vec::new()];
         let mut bytes = [0usize; 2];
         let mut text = 0;
@@ -375,9 +379,15 @@ impl Joined {
             let Some(next) = sides[side].next().transpose()? else {
                 break Some(side);
             };
+            let next = compact(next)?;
             let size = batch_bytes(&next);
             text += size;
-            let fits = held.add(table_cost(&next)) && text <= TEXT_LIMIT;
+            let cost = held[side].bytes() + table_cost(&next);
+            let fits = held[side].reach(cost) && text <= TEXT_LIMIT;
+            if !fits {
+                // It is in memory until it is written.
+                held[side].need(cost)?;
+            }
             bytes[side] += size + 1;
             read[side].push(next);
             // One batch is always taken.
@@ -387,24 +397,24 @@ impl Joined {
         };
         let [left, right] = sides;
         let [a, b] = read;
-        let mut sides = [
-            Side::Begun(a.into_iter(), Box::new(left)),
-            Side::Begun(b.into_iter(), Box::new(right)),
-        ];
+        let [mine, others] = held;
         if let Some(side) = ended {
-            let mut rows = Vec::new();
-            if let Side::Begun(first, _) = &mut sides[side] {
-                rows.extend(first);
-            }
-            let [left, right] = sides;
-            let other = if side == 0 { right } else { left };
+            let (rows, held, other) = if side == 0 {
+                (a, mine, Side::Begun(b.into_iter(), others, Box::new(right)))
+            } else {
+                (b, others, Side::Begun(a.into_iter(), mine, Box::new(left)))
+            };
             self.now = Some(Probe::table(&self.plan, side, rows, other, held)?);
             return Ok(());
         }
+        let sides = [
+            Side::Begun(a.into_iter(), mine, Box::new(left)),
+            Side::Begun(b.into_iter(), others, Box::new(right)),
+        ];
         // Once a division barely helps, one key has most of the rows.
         let smaller = |sides: &[Side; 2]| {
             let size = |side: &Side| match side {
-                Side::Begun(_, rest) => match rest.as_ref() {
+                Side::Begun(_, _, rest) => match rest.as_ref() {
                     Side::Run(run, _) => run.size,
                     _ => usize::MAX,
                 },
@@ -413,19 +423,18 @@ impl Joined {
             size(&sides[0]).min(size(&sides[1]))
         };
         let now = smaller(&sides);
-        drop(held);
         if self.plan.keys[0].is_empty() || level > 0 && now > before / 2 {
             let mut runs = Vec::new();
             for (side, rows) in sides.into_iter().enumerate() {
                 // What was divided before is in a file that can be read again.
-                if let Side::Begun(_, rest) = &rows
+                if let Side::Begun(_, _, rest) = &rows
                     && let Side::Run(run, _) = rest.as_ref()
                 {
                     runs.push(run.clone());
                     continue;
                 }
                 let schema = &self.plan.schemas[side];
-                let mut writer = RunWriter::new(schema, &self.plan.space.disk)?;
+                let mut writer = RunWriter::new(schema, &self.plan.space)?;
                 for next in rows {
                     writer.write(next?)?;
                 }
@@ -444,11 +453,12 @@ impl Joined {
         let mut runs: Vec<Vec<Run>> = Vec::new();
         for (side, rows) in sides.into_iter().enumerate() {
             let schema = &self.plan.schemas[side];
-            let disk = &self.plan.space.disk;
+            let space = &self.plan.space;
             let mut files = (0..PARTS)
-                .map(|_| Ok((RunWriter::new(schema, disk)?, Vec::new(), 0)))
+                .map(|_| Ok((RunWriter::new(schema, space)?, Vec::new(), 0)))
                 .collect::<Result<Vec<_>>>()?;
-            let mut alone = RunWriter::new(schema, disk)?;
+            let mut alone = RunWriter::new(schema, space)?;
+            let (mut held, mut waits) = (space.hold(), 0);
             for next in rows {
                 let next = next?;
                 let hashes = placement(&next, &self.plan.keys[side], 1 + level)?;
@@ -469,13 +479,15 @@ impl Joined {
                     let part = take(next.columns(), &UInt32Array::from(matching))?;
                     let part = batch(schema, part, count)?;
                     let (writer, waiting, size) = file;
-                    *size += batch_bytes(&part);
+                    *size += held_bytes(&part);
+                    waits += held_bytes(&part);
                     waiting.push(part);
                     if *size > PIECE_BYTES / 2 {
                         writer.write(joined(schema, std::mem::take(waiting))?)?;
-                        *size = 0;
+                        waits -= std::mem::take(size);
                     }
                 }
+                held.need(waits)?;
                 if self.plan.keeps(side) && !lonely.is_empty() {
                     let count = lonely.len();
                     let rows = take(next.columns(), &UInt32Array::from(lonely))?;
@@ -512,20 +524,6 @@ impl Joined {
     }
 }
 
-fn joined(schema: &SchemaRef, batches: Vec<RecordBatch>) -> Result<RecordBatch> {
-    let kinds: Vec<DataType> = schema
-        .fields()
-        .iter()
-        .map(|f| f.data_type().clone())
-        .collect();
-    let rows = batches.iter().map(RecordBatch::num_rows).sum();
-    let parts = batches
-        .into_iter()
-        .map(|batch| batch.columns().to_vec())
-        .collect();
-    batch(schema, concat(&kinds, parts)?, rows)
-}
-
 impl Iterator for Joined {
     type Item = Result<RecordBatch>;
 
@@ -547,6 +545,14 @@ struct InTable {
 }
 
 impl InTable {
+    /// What it takes once it is made.
+    fn size(&self) -> usize {
+        batch_bytes(&self.rows)
+            + self.table.size()
+            + 4 * (self.starts.capacity() + self.order.capacity())
+            + self.matched.capacity()
+    }
+
     /// The rows that found a match.
     fn found(&self) -> Vec<bool> {
         let found = self.matched.iter();
@@ -646,9 +652,10 @@ impl Probe {
         side: usize,
         rows: Vec<RecordBatch>,
         other: Side,
-        held: Held,
+        mut held: Held,
     ) -> Result<Self> {
         let built = Arc::new(InTable::new(plan, side, rows, plan.tracks(side))?);
+        held.set(built.size().min(held.bytes()));
         Self::new(plan, side, built, other, held)
     }
 
@@ -703,11 +710,15 @@ impl Probe {
                 None => blocks.build.next().transpose()?,
             };
             let Some(next) = next else { break };
+            let next = compact(next)?;
             text += batch_bytes(&next);
-            let fits = self.held.add(table_cost(&next)) && text <= TEXT_LIMIT;
-            if !fits && !rows.is_empty() {
-                blocks.next = Some(next);
-                break;
+            let cost = self.held.bytes() + table_cost(&next);
+            if !self.held.reach(cost) || text > TEXT_LIMIT {
+                if !rows.is_empty() {
+                    blocks.next = Some(next);
+                    break;
+                }
+                self.held.need(cost)?;
             }
             rows.push(next);
         }
@@ -715,6 +726,7 @@ impl Probe {
             return Ok(false);
         }
         self.built = Arc::new(InTable::new(plan, self.side, rows, plan.tracks(self.side))?);
+        self.held.set(self.built.size().min(self.held.bytes()));
         self.rows = Side::Run(blocks.probe.clone(), blocks.probe.read()?);
         self.before = 0;
         Ok(true)

@@ -79,6 +79,16 @@ impl Crew {
         }
     }
 
+    /// One thread, for a query that is over before others would come to help.
+    pub fn alone(request: u64, task_bytes: u64) -> Self {
+        Self {
+            pool: None,
+            request,
+            threads: 1,
+            task_bytes,
+        }
+    }
+
     pub fn threads(&self) -> usize {
         self.threads
     }

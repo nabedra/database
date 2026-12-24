@@ -6,12 +6,12 @@ use std::sync::Arc;
 use arrow_array::{Array, ArrayRef, UInt32Array};
 use arrow_schema::DataType;
 
-use super::BATCH;
 use super::key::{By, Encoder, Keys, canonical};
 use super::measure::State;
 use super::rows::{bytes_of, take};
 use super::run::gather;
 use super::table::NONE;
+use super::{BATCH, BATCH_BYTES};
 use crate::Result;
 
 /// The order of a `Least` over its own columns: the first decides, the others settle ties.
@@ -46,6 +46,8 @@ pub(super) struct Least {
     parts: Vec<Vec<ArrayRef>>,
     part_rows: usize,
     part_bytes: usize,
+    /// Bytes of the parts when only rows in use were in them.
+    live_bytes: usize,
     /// The best row of this batch for each group, or `NONE`.
     now: Vec<u32>,
 }
@@ -134,6 +136,7 @@ impl Least {
             parts: Vec::new(),
             part_rows: 0,
             part_bytes: 0,
+            live_bytes: 0,
             now: Vec::new(),
         })
     }
@@ -179,7 +182,10 @@ impl Least {
             .sum::<usize>();
         self.parts.push(made);
         // Rows that were replaced go when they are more than the ones in use.
-        if self.part_rows > 2 * self.places.len() + 4 * BATCH || self.parts.len() > 4096 {
+        if self.part_rows > 2 * self.places.len() + 4 * BATCH
+            || self.part_bytes > 2 * self.live_bytes + 2 * BATCH_BYTES
+            || self.parts.len() > 4096
+        {
             let groups: Vec<u32> = (0..self.places.len() as u32).collect();
             let live = self.gathered(&groups)?;
             self.part_rows = groups.len();
@@ -187,6 +193,7 @@ impl Least {
                 .iter()
                 .map(|array| bytes_of(array, 0..array.len()))
                 .sum();
+            self.live_bytes = self.part_bytes;
             self.parts = vec![live];
             for (group, place) in self.places.iter_mut().enumerate() {
                 if place.0 != NONE {
@@ -250,11 +257,16 @@ impl State for Least {
         self.places = Vec::new();
         self.now = Vec::new();
         self.parts = Vec::new();
-        (self.part_rows, self.part_bytes) = (0, 0);
+        (self.part_rows, self.part_bytes, self.live_bytes) = (0, 0, 0);
     }
 
+    /// The rows, and a copy of those in use, which is made to forget the others.
     fn size(&self) -> usize {
-        self.best.size() + self.places.capacity() * 8 + self.now.capacity() * 4 + self.part_bytes
+        self.best.size()
+            + self.places.capacity() * 8
+            + self.now.capacity() * 4
+            + self.part_bytes
+            + self.live_bytes
     }
 
     fn size_with(&self, groups: usize) -> usize {

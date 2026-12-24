@@ -597,7 +597,7 @@ def seed(job):
             STATS[f"operator {case.what}"] += turn == 0
             for name in getattr(case, "names", []) if turn == 0 else []:
                 STATS[f"{case.what} {name}"] += 1
-            if "disk=" in options and (short := re.fullmatch(r"error needs (\d+) bytes of temporary disk", answer)):
+            if "disk=" in options and (short := re.fullmatch(r"error needs (\d+) bytes of temporary disk and has \d+", answer)):
                 STATS["disk limits"] += 1
                 if int(short[1]) <= int(options.split("disk=")[1]):
                     failures.append(("it needed less than it had", line, answer))

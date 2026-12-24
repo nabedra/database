@@ -18,9 +18,14 @@ use crate::{
 };
 use arrow_array::{BooleanArray, RecordBatch, RecordBatchOptions};
 use arrow_schema::SchemaRef;
-use nabedra_columnar::{Error, Result, functions::Bound, operators::Rows};
+use nabedra_columnar::{
+    Error, Result,
+    functions::Bound,
+    operators::{Rows, held_bytes},
+};
 use nabedra_protocol::check::{Column, Expr};
 use std::{
+    cell::Cell,
     collections::BTreeMap,
     ops::Range,
     sync::{
@@ -41,6 +46,8 @@ const END_BYTES: u64 = 128 << 10;
 const AHEAD: usize = 8;
 /// Rows that passed a condition are put together until there are this many.
 const FULL_BATCH: usize = 4096;
+/// Bytes of the columns of one part.
+const PART_BYTES: u64 = 64 << 20;
 
 /// A table as it was at the moment of the query.
 #[derive(Clone)]
@@ -189,8 +196,44 @@ impl Stop {
                 Outcome::NotApplied,
             )));
         }
+        if UNTIL.get().is_some_and(|until| worked() > until) {
+            return Err(failed(ProtocolError::new(
+                ErrorCode::LimitExceeded,
+                "the query is longer than a short one",
+                Outcome::NotApplied,
+            )));
+        }
         Ok(())
     }
+}
+
+thread_local! {
+    /// The processor time of this thread at which its query stops.
+    static UNTIL: Cell<Option<Duration>> = const { Cell::new(None) };
+}
+
+/// Runs a query on this thread, and stops it when it has used the processor for longer than `limit`.
+pub(super) fn work_at_most<T>(limit: Duration, work: impl FnOnce() -> T) -> T {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            UNTIL.set(None);
+        }
+    }
+    let _clear = Clear;
+    UNTIL.set(Some(worked() + limit));
+    work()
+}
+
+/// How long this thread has used a processor.
+fn worked() -> Duration {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: it writes one timespec, which is ours.
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
+    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
 }
 
 pub(super) fn failed(error: ProtocolError) -> Error {
@@ -367,14 +410,18 @@ pub(super) fn parts(
     numbers.retain(|number| !read(*number));
     let ranges = scan.table.ranges();
     let rows: usize = numbers.iter().map(|number| ranges[*number].len()).sum();
+    let _ = step.seen.all.set(rows as u64);
     let part = rows.div_ceil(4 * threads.max(1)).max(PART_ROWS);
+    // A part that has to be read alone can be in memory whole.
+    let most = (files.at_once() / 2).min(PART_BYTES);
     let work = Work {
         condition: Condition::new(&scan.all, &scan.columns)?,
         skip: Skip::new(&scan.all, &scan.columns, |_| true),
         scan,
     };
+    let work = Arc::new(work);
     let reader = Arc::new(Reader {
-        work: Arc::new(work),
+        work: Arc::clone(&work),
         files: Arc::clone(files),
         bucket: Arc::clone(bucket),
         stop: stop.clone(),
@@ -389,10 +436,14 @@ pub(super) fn parts(
     for number in numbers {
         let all = ranges[number].clone();
         let rows = all.len();
-        let count = if threads > 1 {
-            rows.div_ceil(part).max(1)
-        } else {
-            1
+        let shard = &work.scan.table.shards[number];
+        let count = match shard.file.byte_size <= WHOLE_BYTES {
+            true => 1,
+            false => (work.expected(shard).div_ceil(most) as usize).min(rows.max(1)),
+        };
+        let count = match threads > 1 {
+            true => count.max(rows.div_ceil(part)),
+            false => count,
         };
         let shared = Shared::default();
         for index in 0..count {
@@ -436,13 +487,17 @@ impl Reader {
             return Ok(Rows::new(schema, None));
         }
         let scan = &self.work.scan;
+        // One batch as it was read, those that wait to be joined, and what they are joined to.
+        let (_, bytes) = window.file.batch_size(&scan.read, &rows);
+        let mut held = self.step.space.space.hold();
+        held.need(3 * bytes)?;
         let batches = window
             .file
             .clone()
             .batches(&scan.table.descriptor, &scan.read, &rows)
             .map_err(failed)?;
         let mut batches = batches.map(|batch| batch.map_err(failed));
-        let (mut ready, mut count) = (Vec::new(), 0);
+        let (mut ready, mut count, mut size) = (Vec::new(), 0, 0);
         let mut ended = false;
         let same = Arc::clone(&schema);
         Ok(Rows::new(
@@ -463,13 +518,19 @@ impl Reader {
                             .seen
                             .rows_in
                             .fetch_add(batch.num_rows() as u64, Ordering::Relaxed);
+                        // Some rows can be larger than their page said.
+                        let now = 3 * held_bytes(&batch);
+                        if now > held.bytes() {
+                            held.need(now)?;
+                        }
                         self.met(&batch)
                     });
                     match next {
                         Ok(Some(batch)) => {
                             count += batch.num_rows();
+                            size += held_bytes(&batch);
                             ready.push(batch);
-                            if count >= FULL_BATCH {
+                            if count >= FULL_BATCH || 2 * size >= bytes {
                                 break;
                             }
                         }
@@ -480,7 +541,7 @@ impl Reader {
                         }
                     }
                 }
-                count = 0;
+                (count, size) = (0, 0);
                 match ready.len() {
                     0 => None,
                     1 => ready.pop().map(Ok),
@@ -540,7 +601,7 @@ impl Reader {
             }
         } else {
             if shard.file.byte_size <= WHOLE_BYTES {
-                space = Some(self.files.space(shard.file.byte_size as usize));
+                space = Some(self.files.space(shard.file.byte_size as usize)?);
             }
             self.ask_ahead(number);
         }
@@ -571,7 +632,10 @@ impl Reader {
         let Some(file) = &one.file else {
             // It is small, or it has no checksums for its parts.
             let size = shard.file.byte_size;
-            let space = space.unwrap_or_else(|| self.files.space(size as usize));
+            let space = match space {
+                Some(space) => space,
+                None => self.files.space(size as usize)?,
+            };
             let all = std::iter::once(0..size).collect();
             let coming = self.bucket.ask(table.descriptor.id, shard, all, None);
             let (pieces, kept) = self.wait(coming)?;
@@ -583,16 +647,20 @@ impl Reader {
         } else {
             rows.start..every.end
         };
-        let (chosen, requests, bytes) = loop {
+        let (chosen, requests, space) = loop {
             let chosen = work.chosen(file, &window);
             let requests = file.requests(&work.scan.read, &chosen);
             let bytes: u64 = requests.iter().map(|range| range.end - range.start).sum();
-            if window.end == rows.end || bytes <= self.files.at_once() {
-                break (chosen, requests, bytes);
+            if window.end == rows.end {
+                break (chosen, requests, self.files.space(bytes as usize)?);
+            }
+            if bytes <= self.files.at_once()
+                && let Some(space) = self.files.space_at_once(bytes as usize)
+            {
+                break (chosen, requests, space);
             }
             window.end = rows.end.max(window.start + window.len() / 2);
         };
-        let space = self.files.space(bytes as usize);
         let file = if requests.is_empty() {
             file.clone()
         } else {
@@ -757,24 +825,8 @@ impl Work {
         meeting(&chosen, rows)
     }
 
-    /// About how many bytes of a file the columns take that are read of it.
     fn expected(&self, shard: &IndexedShard) -> u64 {
-        let size = shard.file.byte_size;
-        if size <= WHOLE_BYTES {
-            return size;
-        }
-        let schema = &self.scan.table.descriptor.schema;
-        let rows = shard.file.row_count;
-        let fixed: Vec<_> = schema.values().map(fixed_width).collect();
-        let known: u64 = fixed.iter().flatten().map(|width| width * rows).sum();
-        let others = fixed.iter().filter(|width| width.is_none()).count() as u64;
-        let other = size.saturating_sub(known) / others.max(1);
-        let read = self.scan.read.iter();
-        let bytes: u64 = read
-            .map(|at| fixed[*at].map_or(other, |width| width * rows))
-            .sum();
-        // The levels of columns that can be empty, and blocks that are read whole.
-        (bytes + bytes / 16 + (1 << 20)).min(size)
+        expected(&self.scan.table.descriptor, &self.scan.read, shard)
     }
 
     /// Asks for all that the scan needs of a file once its end came, if its space has room for that.
@@ -810,6 +862,49 @@ impl Work {
             Ok(wanted)
         })
     }
+}
+
+/// About how many bytes of a file the columns take that are read of it.
+fn expected(table: &TableDescriptor, read: &[usize], shard: &IndexedShard) -> u64 {
+    let size = shard.file.byte_size;
+    if size <= WHOLE_BYTES {
+        return size;
+    }
+    let rows = shard.file.row_count;
+    let fixed: Vec<_> = table.schema.values().map(fixed_width).collect();
+    let known: u64 = fixed.iter().flatten().map(|width| width * rows).sum();
+    let others = fixed.iter().filter(|width| width.is_none()).count() as u64;
+    let other = size.saturating_sub(known) / others.max(1);
+    let bytes: u64 = read
+        .iter()
+        .map(|at| fixed[*at].map_or(other, |width| width * rows))
+        .sum();
+    // The levels of columns that can be empty, and blocks that are read whole.
+    (bytes + bytes / 16 + (1 << 20)).min(size)
+}
+
+/// Files and bytes that a scan reads, or nothing for files of other systems, which don't say. Of files
+/// that are chosen by their keys only some pages are read.
+pub(super) fn reads(
+    table: &Table,
+    read: &[usize],
+    columns: &[Column],
+    all: &[Expr],
+) -> Option<(usize, u64)> {
+    if table.outside.is_some() {
+        return None;
+    }
+    let numbers = chosen(table, read, columns, all);
+    let by_key = numbers.len() < table.shards.len();
+    let bytes = numbers.iter().map(|number| {
+        let bytes = expected(&table.descriptor, read, &table.shards[*number]);
+        if by_key {
+            bytes.min(WHOLE_BYTES)
+        } else {
+            bytes
+        }
+    });
+    Some((numbers.len(), bytes.sum()))
 }
 
 /// The last bytes of a file, which mostly have its whole footer.

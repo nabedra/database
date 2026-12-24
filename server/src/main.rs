@@ -30,6 +30,11 @@ use std::process::ExitCode;
 #[cfg(not(feature = "cache"))]
 use tracing_subscriber::{filter::Targets, prelude::*};
 
+#[cfg(feature = "olap")]
+#[global_allocator]
+static ALLOCATOR: nabedra_database_server::process::Counted =
+    nabedra_database_server::process::Counted;
+
 #[cfg(not(feature = "cache"))]
 fn main() -> ExitCode {
     #[cfg(feature = "oltp")]
@@ -284,9 +289,12 @@ async fn run(options: nabedra_database_server::config::ServeOptions) -> Result<(
     }
     let executor = Executor::new(coordination_slots, config.options().queue_size)
         .map_err(|_| "executor initialization failed")?;
-    let (pool, workers) =
-        WorkerPool::start_with_resources(config.resources(), tokio::runtime::Handle::current())
-            .map_err(|_| "worker initialization failed")?;
+    #[cfg(feature = "olap")]
+    let start = WorkerPool::start_with_short_reads;
+    #[cfg(not(feature = "olap"))]
+    let start = WorkerPool::start_with_resources;
+    let (pool, workers) = start(config.resources(), tokio::runtime::Handle::current())
+        .map_err(|_| "worker initialization failed")?;
     // Keep the owner and coordinator runtime alive through every serve exit.
     // Errors inside this block cannot bypass the awaited worker shutdown below.
     let result = async {

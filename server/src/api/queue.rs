@@ -1,22 +1,34 @@
 //! Single-worker composition of the same replicated request state machine.
-use super::response::EncodedResponse;
+use super::{
+    pins::{Pins, SharedPins},
+    response::EncodedResponse,
+};
 use crate::{
+    callers::Callers,
     config::{STANDALONE_EXECUTION_WORKING_BYTES, StandaloneQueueBudget},
     engine::Engine,
     executor::Executor,
     node::queue_runtime::{
-        QueueCapture, ReadCapture, capture_request, queue_capture, release_capture,
+        QueueCapture, ReadCapture, capture_request, queue_capture, reader_capture, reader_tables,
     },
     protocol::{ErrorCode, Operation, Outcome, ProtocolError},
     request_queue::{QueueError, QueueLimits, Receipt, RequestQueue, RequestRecord, RequestState},
-    storage::{CatalogFence, ObjectStore, StorageError},
+    storage::{CatalogFence, ObjectStore, ReaderPin, StorageError},
 };
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore};
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 use uuid::Uuid;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Read,
+    /// It reads as long as a large query, and writes files.
+    Export,
+    Mutation,
+}
 
 pub(crate) struct LocalQueue {
     state: Mutex<Option<RequestQueue>>,
@@ -28,9 +40,9 @@ pub(crate) struct LocalQueue {
     changed: Notify,
     member: Uuid,
     fence: Mutex<Option<CatalogFence>>,
-    active: Mutex<std::collections::BTreeSet<Uuid>>,
+    active: Mutex<std::collections::BTreeMap<Uuid, Arc<Callers>>>,
     tasks: Executor,
-    read_slots: Semaphore,
+    pins: SharedPins,
     pub(super) streams: crate::node::stream::Local,
     config: crate::config::ExecutionConfig,
     cold_start: bool,
@@ -54,10 +66,12 @@ impl LocalQueue {
                     Outcome::NotApplied,
                 )
             })?;
+        engine.worker_pool().limit_long(read_slots);
         let charge = engine
             .worker_pool()
             .scheduler()
             .charge_memory(0, budget.queue_bytes)?;
+        engine.worker_pool().keep(budget.queue_bytes);
         Ok(Arc::new(Self {
             state: Mutex::new(None),
             initialization: AsyncMutex::new(()),
@@ -71,9 +85,9 @@ impl LocalQueue {
             changed: Notify::new(),
             member: nabedra_rt::ids::uuid_v4(),
             fence: Mutex::new(None),
-            active: Mutex::new(std::collections::BTreeSet::new()),
+            active: Mutex::default(),
             tasks: Executor::new(config.max_pending_requests as usize, 0)?,
-            read_slots: Semaphore::new(read_slots),
+            pins: SharedPins::default(),
             streams: crate::node::stream::Local::new(),
             config,
             cold_start,
@@ -165,27 +179,32 @@ impl LocalQueue {
             })?;
         let parsed = crate::protocol::parse_request(&body)?;
         let id = parsed.request_id;
-        let mutation = parsed.operation.is_mutation();
+        let kind = match &parsed.operation {
+            Operation::Export(_) => Kind::Export,
+            operation if operation.is_mutation() => Kind::Mutation,
+            _ => Kind::Read,
+        };
         drop(parsed);
+        // No read waits while the bucket answers another one. Changes take their places one by one.
+        let pinned = match kind {
+            Kind::Mutation => None,
+            _ if !self.is_new(id) => None,
+            _ => {
+                self.check_namespace(&engine, fence).await?;
+                Some(self.capture_read(&engine, fence, &body).await?)
+            }
+        };
         let _submission = self.submissions.lock().await;
-        let namespace = engine
-            .storage()
-            .load_table_namespace()
-            .await
-            .map_err(|_| unavailable())?;
-        if namespace.is_frozen()
-            || namespace.owner_cluster().is_some()
-            || namespace.fence() != fence
-        {
-            return Err(unavailable());
+        if pinned.is_none() {
+            self.check_namespace(&engine, fence).await?;
         }
         {
             let mut state = self.state.lock().unwrap();
             let q = state.as_mut().ok_or_else(unavailable)?;
             let active = self.active.lock().unwrap();
-            q.retire_expired(now(), |key| active.contains(&key.request_id));
+            q.retire_expired(now(), |key| active.contains_key(&key.request_id));
             if q.record(id).is_some_and(|record| {
-                record.accepted && (record.state.terminal() || active.contains(&id))
+                record.accepted && (record.state.terminal() || active.contains_key(&id))
             }) {
                 drop(active);
                 drop(state);
@@ -203,17 +222,13 @@ impl LocalQueue {
         // releases its admission guard. Reject here, before installing or ACKing
         // a new identity, rather than accepting a request without an owner.
         let admitted = self.tasks.try_admit()?;
-        let existing = self
-            .state
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(|q| q.record(id))
-            .is_some();
-        let capture = if existing {
-            None
-        } else {
-            Some(capture_request(engine.storage(), fence, &body).await?)
+        let (capture, pins) = match pinned {
+            _ if !self.is_new(id) => (None, None),
+            Some((capture, pins)) => (Some(capture), pins),
+            None => {
+                let capture = capture_request(engine.storage(), fence, &body).await?;
+                (Some(capture), None)
+            }
         };
         let metadata = capture
             .as_ref()
@@ -230,15 +245,12 @@ impl LocalQueue {
         };
         let proposal = match proposal {
             Ok(proposal) => proposal,
-            Err(error) => {
-                release_capture(engine.storage(), capture).await;
-                return Err(error.protocol());
-            }
+            Err(error) => return Err(error.protocol()),
         };
         let capture = queue_capture(&proposal)?;
-        let cleanup_engine = engine.clone();
         let bytes = proposal.body.clone();
-        self.active.lock().unwrap().insert(id);
+        let callers = Arc::new(Callers::default());
+        self.active.lock().unwrap().insert(id, callers.clone());
         let actor = ActiveLocalRequest {
             owner: self.clone(),
             id,
@@ -251,9 +263,9 @@ impl LocalQueue {
             let _actor = actor;
             let bytes = start_rx.await.map_err(|_| unavailable())?;
             let done = owner
-                .execute_record(engine, bytes, fence, id, mutation, capture)
+                .execute_record(engine, bytes, fence, id, kind, capture, pins, callers)
                 .await;
-            if mutation {
+            if kind == Kind::Mutation {
                 owner.clean_up.owe();
             }
             done
@@ -266,7 +278,6 @@ impl LocalQueue {
                 .as_mut()
                 .ok_or_else(unavailable)?
                 .discard_unaccepted(id, proposal.version);
-            release_capture(cleanup_engine.storage(), queue_capture(&proposal)?).await;
             return Err(error);
         }
         // The detached task and all its resource ownership exist before this ACK.
@@ -287,44 +298,134 @@ impl LocalQueue {
         }
         Ok(record)
     }
+    /// Checks that this process still has the database.
+    async fn check_namespace<B: ObjectStore>(
+        &self,
+        engine: &Engine<B>,
+        fence: CatalogFence,
+    ) -> Result<(), ProtocolError> {
+        let namespace = engine.storage().load_table_namespace().await;
+        let namespace = namespace.map_err(|_| unavailable())?;
+        if namespace.is_frozen()
+            || namespace.owner_cluster().is_some()
+            || namespace.fence() != fence
+        {
+            return Err(unavailable());
+        }
+        Ok(())
+    }
+    /// What a read may read, and the pins that keep it. The identity of a change stays its own.
+    async fn capture_read<B: ObjectStore + 'static>(
+        &self,
+        engine: &Engine<B>,
+        fence: CatalogFence,
+        body: &[u8],
+    ) -> Result<(QueueCapture, Option<Arc<Pins<B>>>), ProtocolError> {
+        let request = crate::protocol::parse_request(body)?;
+        match engine
+            .storage()
+            .load_table_request(request.request_id)
+            .await
+        {
+            Ok(binding) if !binding.matches_body(body) => {
+                return Err(ProtocolError::new(
+                    ErrorCode::Conflict,
+                    "request identity has a different body",
+                    Outcome::NotApplied,
+                ));
+            }
+            Ok(_) | Err(StorageError::NotFound) => {}
+            Err(_) => return Err(unavailable()),
+        }
+        let tables = reader_tables(&request.operation);
+        if tables.is_empty() {
+            return Ok((QueueCapture::NoSnapshot, None));
+        }
+        let pins = self.pins.pin(engine, fence, tables).await?;
+        Ok((reader_capture(&pins.all)?, Some(pins)))
+    }
+    fn is_new(&self, id: Uuid) -> bool {
+        let state = self.state.lock().unwrap();
+        state.as_ref().and_then(|q| q.record(id)).is_none()
+    }
+    /// The client of the current request waits for this one. A read stops when all who wait for it leave.
+    pub(super) fn is_waited_for(&self, id: Uuid) {
+        if let Some(callers) = self.active.lock().unwrap().get(&id) {
+            callers.join(&Callers::current());
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
     async fn execute_record<B: ObjectStore + 'static>(
         self: &Arc<Self>,
         engine: Engine<B>,
         bytes: Vec<u8>,
         fence: CatalogFence,
         id: Uuid,
-        mutation: bool,
+        kind: Kind,
         capture: Option<QueueCapture>,
+        pins: Option<Arc<Pins<B>>>,
+        callers: Arc<Callers>,
     ) -> Result<(), ProtocolError> {
         let held: Vec<_> = match &capture {
             Some(QueueCapture::Reader { tables }) => tables.iter().map(ReadCapture::held).collect(),
             _ => Vec::new(),
         };
         let execute = async {
-            let _read_slot = if mutation {
-                None
-            } else {
-                Some(self.read_slots.acquire().await.map_err(|_| unavailable())?)
+            // A read takes its turn, its thread and its memory where it knows whether it is a short one.
+            let _turn = match kind {
+                Kind::Export => engine.worker_pool().long_turn().await?,
+                _ => None,
             };
-            let _execution = engine
-                .worker_pool()
-                .scheduler()
-                .reserve_coordinator_memory(
-                    engine.worker_pool().request_id(),
-                    0,
-                    STANDALONE_EXECUTION_WORKING_BYTES,
-                    self.execution_headroom,
-                )
-                .await?;
+            let _execution = match kind {
+                Kind::Read => None,
+                _ => Some(
+                    engine
+                        .worker_pool()
+                        .scheduler()
+                        .reserve_coordinator_memory(
+                            engine.worker_pool().request_id(),
+                            0,
+                            STANDALONE_EXECUTION_WORKING_BYTES,
+                            self.execution_headroom,
+                        )
+                        .await?,
+                ),
+            };
+            let mutation = kind == Kind::Mutation;
+            let held = pins.as_ref().map_or(&[][..], |pins| &pins.all);
             Ok::<_, ProtocolError>(
-                self.run_record(&engine, bytes, fence, id, mutation, &capture)
+                self.run_record(&engine, bytes, fence, id, mutation, &capture, held)
                     .await,
             )
         };
-        // A read that waits for its slot counts on its pin as well.
-        let result = match engine.storage().while_pinned(held, execute).await {
-            Ok(result) => result?,
-            Err(_) => Err(crate::storage::pin_ended()),
+        // A read that waits for its turn counts on its pin as well.
+        let execute = engine.storage().while_pinned(held, execute);
+        let left = async {
+            match kind {
+                Kind::Read => callers.leave().await,
+                // What it writes was promised to whoever asks for its outcome.
+                _ => std::future::pending().await,
+            }
+        };
+        let done = tokio::select! {
+            biased;
+            done = callers.clone().scope(execute) => Some(done),
+            () = left => None,
+        };
+        let result = match done {
+            Some(Ok(result)) => result?,
+            Some(Err(_)) => Err(crate::storage::pin_ended()),
+            None => {
+                // The record goes with its actor, so the same request can be sent again.
+                if let Some(pins) = pins {
+                    pins.release().await;
+                }
+                return Err(ProtocolError::new(
+                    ErrorCode::Overloaded,
+                    "the client closed its connection, so this read stopped",
+                    Outcome::NotApplied,
+                ));
+            }
         };
         let encoded = match result {
             Ok(encoded) => encoded,
@@ -345,9 +446,12 @@ impl LocalQueue {
             q.acknowledge_version(id, record.version, self.member)
                 .map_err(|error| error.protocol())?;
         }
-        release_capture(engine.storage(), capture).await;
+        if let Some(pins) = pins {
+            pins.release().await;
+        }
         Ok(())
     }
+    #[allow(clippy::too_many_arguments)]
     async fn run_record<B: ObjectStore + 'static>(
         self: &Arc<Self>,
         engine: &Engine<B>,
@@ -356,14 +460,8 @@ impl LocalQueue {
         id: Uuid,
         mutation: bool,
         capture: &Option<QueueCapture>,
+        pins: &[ReaderPin],
     ) -> Result<EncodedResponse, ProtocolError> {
-        let mut pins = Vec::new();
-        if let Some(QueueCapture::Reader { tables }) = capture {
-            for one in tables {
-                let pin = engine.storage().load_reader_pin(one.table, one.pin).await;
-                pins.push(pin.map_err(|_| unavailable())?);
-            }
-        }
         {
             let mut state = self.state.lock().unwrap();
             let q = state.as_mut().ok_or_else(unavailable)?;
@@ -383,7 +481,7 @@ impl LocalQueue {
                 let answer = || {
                     let operation = operation.clone();
                     self.streams
-                        .answer(engine, fence.run_id, id, operation, &pins)
+                        .answer(engine, fence.run_id, id, operation, pins)
                 };
                 retry_read(answer).await?
             }
@@ -700,7 +798,7 @@ impl LocalQueue {
             // A reconciling mutation whose actor ended cannot settle while
             // this caller waits: answer with the unknown outcome.
             if receipt.state == crate::request_queue::RequestState::Reconciling
-                && !self.active.lock().unwrap().contains(&record.request_id)
+                && !self.active.lock().unwrap().contains_key(&record.request_id)
             {
                 return Err(ProtocolError::new(
                     ErrorCode::OutcomeUnknown,
@@ -716,6 +814,10 @@ impl LocalQueue {
     }
     pub(crate) fn executor(&self) -> Executor {
         self.tasks.clone()
+    }
+    /// Called when no read runs any more.
+    pub(crate) async fn release_pins<B: ObjectStore + 'static>(&self) {
+        self.pins.close::<B>().await;
     }
 }
 /// Attempts of one local mutation before its actor leaves it reconciling.
@@ -864,8 +966,7 @@ mod tests {
         let grouped = plan(json!([
             {"do": "select", "columns": [["country", ["col", 1]], ["events", ["count_rows"]]]}
         ]));
-        // All admissions complete on this runtime turn, before the queued
-        // actors can start and release their initial receipt reservations.
+        // They come at once, and the first can be done before the last is admitted.
         let admitted = futures_util::future::join_all((0..32).map(|client| {
             let plan = if client % 2 == 0 {
                 &grouped
@@ -889,7 +990,7 @@ mod tests {
         {
             let state = queue.state.lock().unwrap();
             let records = state.as_ref().unwrap();
-            assert_eq!(records.pending(), 32);
+            assert!(records.pending() <= 32);
             assert!(records.charged_bytes().1 <= 2 << 20);
         }
 
@@ -1045,14 +1146,14 @@ mod tests {
                 .unwrap();
             (old.sequence, current.sequence)
         };
-        queue.active.lock().unwrap().insert(id);
+        queue.active.lock().unwrap().insert(id, Arc::default());
         drop(ActiveLocalRequest {
             owner: queue.clone(),
             id,
             sequence: old,
             _charge: pool.scheduler().charge_memory(0, 1).unwrap(),
         });
-        assert!(queue.active.lock().unwrap().contains(&id));
+        assert!(queue.active.lock().unwrap().contains_key(&id));
         assert!(
             !queue
                 .state
@@ -1162,7 +1263,7 @@ mod tests {
                 .unwrap();
             accepted.sequence
         };
-        queue.active.lock().unwrap().insert(id);
+        queue.active.lock().unwrap().insert(id, Arc::default());
         drop(ActiveLocalRequest {
             owner: queue.clone(),
             id,

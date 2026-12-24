@@ -939,7 +939,11 @@ async fn worker_process(
     .map_err(|_| invalid())?;
     let receiver = Arc::new(Mutex::new(ReceiverState::distributed(local)));
     let boot = receiver.lock().unwrap().local().unwrap().boot();
-    let (partition_pool, partition_threads) = WorkerPool::start_with_resources(
+    #[cfg(feature = "olap")]
+    let start = WorkerPool::start_with_short_reads;
+    #[cfg(not(feature = "olap"))]
+    let start = WorkerPool::start_with_resources;
+    let (partition_pool, partition_threads) = start(
         input.template.worker_resources(),
         tokio::runtime::Handle::current(),
     )

@@ -14,9 +14,9 @@ use arrow_schema::SchemaRef;
 
 use super::key::{By, Encoder, Keys};
 use super::memory::{Disk, Held, Space};
-use super::rows::{Rows, batch, batch_bytes, split};
+use super::rows::{Rows, batch, batch_bytes, compact, held_bytes, joined, split};
 use super::{BATCH, BATCH_BYTES, PIECE_BYTES};
-use crate::{Error, Result};
+use crate::{Error, Resource, Result};
 
 /// The most runs that are read at once.
 const OPEN: usize = 64;
@@ -27,8 +27,14 @@ struct TempFile {
     file: File,
     named: Option<PathBuf>,
     bytes: u64,
+    /// Up to where the system was told to put it on the disk.
+    sent: u64,
     disk: Arc<Disk>,
 }
+
+/// Bytes that a file sends to the disk at once, and how many it can be behind.
+const SEND: u64 = 1 << 20;
+const BEHIND: u64 = 8 << 20;
 
 impl TempFile {
     fn new(disk: &Arc<Disk>) -> Result<Self> {
@@ -50,6 +56,7 @@ impl TempFile {
                         file,
                         named,
                         bytes: 0,
+                        sent: 0,
                         disk: Arc::clone(disk),
                     });
                 }
@@ -57,6 +64,33 @@ impl TempFile {
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error.into()),
             }
+        }
+    }
+
+    /// Sends what was written to the disk, a piece at a time. The system would gather gigabytes first, and
+    /// then whoever saves a small file on the same disk waits until they are written.
+    fn send(&mut self) {
+        #[cfg(target_os = "linux")]
+        while self.bytes - self.sent >= SEND {
+            use std::os::fd::AsRawFd;
+            let file = self.file.as_raw_fd();
+            // SAFETY: the file is open, and nothing of it is changed. When the system can't do it, it writes
+            // when it wants, as without it.
+            unsafe {
+                libc::sync_file_range(
+                    file,
+                    self.sent as i64,
+                    SEND as i64,
+                    libc::SYNC_FILE_RANGE_WRITE,
+                );
+                if let Some(before) = self.sent.checked_sub(BEHIND) {
+                    let done = libc::SYNC_FILE_RANGE_WAIT_BEFORE
+                        | libc::SYNC_FILE_RANGE_WRITE
+                        | libc::SYNC_FILE_RANGE_WAIT_AFTER;
+                    libc::sync_file_range(file, before as i64, SEND as i64, done);
+                }
+            }
+            self.sent += SEND;
         }
     }
 }
@@ -75,14 +109,16 @@ pub(super) struct RunWriter {
     file: TempFile,
     ipc: StreamWriter<Vec<u8>>,
     size: usize,
+    widest: usize,
 }
 
 impl RunWriter {
-    pub fn new(schema: &SchemaRef, disk: &Arc<Disk>) -> Result<Self> {
+    pub fn new(schema: &SchemaRef, space: &Space) -> Result<Self> {
         Ok(Self {
-            file: TempFile::new(disk)?,
+            file: TempFile::new(&space.disk)?,
             ipc: StreamWriter::try_new(Vec::new(), schema)?,
             size: 0,
+            widest: 0,
         })
     }
 
@@ -90,7 +126,9 @@ impl RunWriter {
         let mut parts = Vec::new();
         split(batch, BATCH, PIECE_BYTES, &mut parts);
         for part in parts {
-            self.size += batch_bytes(&part);
+            let bytes = batch_bytes(&part);
+            self.size += bytes;
+            self.widest = self.widest.max(bytes);
             self.ipc.write(&part)?;
             self.flush()?;
         }
@@ -101,9 +139,21 @@ impl RunWriter {
         let bytes = self.ipc.get_mut();
         self.file.disk.take(bytes.len() as u64)?;
         self.file.bytes += bytes.len() as u64;
-        self.file.file.write_all(bytes)?;
-        bytes.clear();
-        bytes.shrink_to(4 * PIECE_BYTES);
+        self.file.file.write_all(bytes).map_err(|error| {
+            if error.kind() != std::io::ErrorKind::StorageFull {
+                return error.into();
+            }
+            // Others write to the same disk, so there is less than the query was told.
+            let needed = self.file.disk.used();
+            Error::Resources {
+                what: Resource::Disk,
+                needed,
+                had: needed.saturating_sub(bytes.len() as u64),
+            }
+        })?;
+        self.file.send();
+        // Many files are written in turn, so none keeps room for its next batch.
+        *bytes = Vec::new();
         Ok(())
     }
 
@@ -112,6 +162,7 @@ impl RunWriter {
         self.flush()?;
         Ok(Run {
             size: self.size,
+            widest: self.widest,
             level: 1,
             stored: Stored::Disk(Arc::new(self.file)),
         })
@@ -123,6 +174,8 @@ impl RunWriter {
 pub(super) struct Run {
     /// Bytes of its values.
     pub size: usize,
+    /// Bytes of the largest batch that is read from the disk. In memory, 0.
+    widest: usize,
     /// How many times its rows were written. In memory, 0.
     level: usize,
     stored: Stored,
@@ -139,6 +192,7 @@ impl Run {
         let size = batches.iter().map(batch_bytes).sum();
         Self {
             size,
+            widest: 0,
             level: 0,
             stored: Stored::Memory(Arc::new(batches)),
         }
@@ -198,8 +252,10 @@ pub(super) struct Spool {
     schema: SchemaRef,
     held: Held,
     batches: Vec<RecordBatch>,
-    disk: Arc<Disk>,
+    space: Space,
     writer: Option<RunWriter>,
+    /// Bytes of the batches that wait to be written together.
+    waiting: usize,
 }
 
 impl Spool {
@@ -208,29 +264,51 @@ impl Spool {
             schema: Arc::clone(schema),
             held: space.hold(),
             batches: Vec::new(),
-            disk: Arc::clone(&space.disk),
+            space: space.clone(),
             writer: None,
+            waiting: 0,
         }
     }
 
     pub fn push(&mut self, batch: RecordBatch) -> Result<()> {
+        let batch = compact(batch)?;
+        let bytes = held_bytes(&batch);
         if self.writer.is_none() {
-            if self.held.add(batch_bytes(&batch)) {
+            if self.held.add(bytes) {
                 self.batches.push(batch);
                 return Ok(());
             }
-            let mut writer = RunWriter::new(&self.schema, &self.disk)?;
+            let mut writer = RunWriter::new(&self.schema, &self.space)?;
             for batch in self.batches.drain(..) {
                 writer.write(batch)?;
             }
             self.held.set(0);
             self.writer = Some(writer);
         }
-        self.writer.as_mut().expect("made above").write(batch)
+        self.waiting += bytes;
+        self.held.need(self.waiting)?;
+        self.batches.push(batch);
+        if self.waiting >= PIECE_BYTES / 2 {
+            self.write()?;
+        }
+        Ok(())
+    }
+
+    /// Writes the small batches that waited as one.
+    fn write(&mut self) -> Result<()> {
+        if let Some(writer) = &mut self.writer
+            && !self.batches.is_empty()
+        {
+            writer.write(joined(&self.schema, std::mem::take(&mut self.batches))?)?;
+            self.waiting = 0;
+            self.held.set(0);
+        }
+        Ok(())
     }
 
     /// The batches, and the memory they hold.
-    pub fn finish(self) -> Result<(Run, Held)> {
+    pub fn finish(mut self) -> Result<(Run, Held)> {
+        self.write()?;
         let run = match self.writer {
             Some(writer) => writer.finish()?,
             None => Run::memory(self.batches),
@@ -384,6 +462,8 @@ pub(super) fn gather(
 
 struct Head {
     reader: RunReader,
+    /// Its batches are in memory anyway, and counted there.
+    in_memory: bool,
     /// The place of its batch in `Merge::batches`.
     batch: usize,
     keys: Keys,
@@ -403,8 +483,12 @@ pub(super) struct Merge {
     heap: Vec<usize>,
     batches: Vec<RecordBatch>,
     bytes: usize,
+    /// Bytes of the batches that were read from files.
+    read: usize,
+    /// Bytes of the keys under the heads.
+    keys: usize,
     picked: Vec<(usize, usize)>,
-    _held: Held,
+    held: Held,
 }
 
 /// The order of a merge: its keys and, where equal rows have to be told apart, all columns.
@@ -427,7 +511,7 @@ pub(super) fn add(
             return Ok(());
         }
         let some = runs.split_off(runs.len() - alike);
-        let mut writer = RunWriter::new(schema, &space.disk)?;
+        let mut writer = RunWriter::new(schema, space)?;
         for batch in Merge::new(schema, some, orders, space)? {
             writer.write(batch?)?;
         }
@@ -438,8 +522,8 @@ pub(super) fn add(
 }
 
 impl Merge {
-    /// Reads as many runs at once as memory allows, but at least 8, writing larger ones first
-    /// when there are more.
+    /// Reads as many runs at once as memory allows, but at least 8, or 2 when they have large rows,
+    /// writing larger ones first when there are more.
     pub fn new(
         schema: &SchemaRef,
         mut runs: Vec<Run>,
@@ -447,15 +531,23 @@ impl Merge {
         space: &Space,
     ) -> Result<Self> {
         let mut held = space.hold();
-        let mut together = runs.len().clamp(8, OPEN);
-        while !held.set(together * 2 * PIECE_BYTES) && together > 8 {
-            together = (together / 2).max(8);
+        // A batch of each run with its keys.
+        let widest = runs.iter().map(|run| run.widest).max().unwrap_or(0);
+        let each = 2 * widest.max(PIECE_BYTES);
+        let least = (16 * PIECE_BYTES / each).clamp(2, 8);
+        let mut together = runs.len().clamp(least, OPEN);
+        while !held.set(together * each) {
+            if together == least {
+                held.need(runs.len().min(least) * each)?;
+                break;
+            }
+            together = (together / 2).max(least);
         }
         while runs.len() > together {
             // The last pass reads `together` runs, so the first ones take only what is too many.
             let some = (runs.len() - together + 1).min(together);
             let merged = Self::open(schema, runs.drain(..some), orders()?, space.hold())?;
-            let mut writer = RunWriter::new(schema, &space.disk)?;
+            let mut writer = RunWriter::new(schema, space)?;
             for batch in merged {
                 writer.write(batch?)?;
             }
@@ -478,11 +570,14 @@ impl Merge {
             heap: Vec::new(),
             batches: Vec::new(),
             bytes: 0,
+            read: 0,
+            keys: 0,
             picked: Vec::new(),
-            _held: held,
+            held,
         };
         for run in runs {
             let head = Head {
+                in_memory: matches!(run.stored, Stored::Memory(_)),
                 reader: run.read()?,
                 batch: 0,
                 keys: Keys::Numbers(Vec::new()),
@@ -507,37 +602,56 @@ impl Merge {
         for batch in from.reader.by_ref() {
             let batch = batch?;
             if batch.num_rows() > 0 {
+                let old = from.keys.size() + from.ties.as_ref().map_or(0, Keys::size);
                 from.keys = self.by.encode(batch.columns(), batch.num_rows())?;
                 from.ties = None;
                 (from.row, from.rows) = (0, batch.num_rows());
                 from.batch = self.batches.len();
-                self.bytes += batch_bytes(&batch);
+                let bytes = batch_bytes(&batch);
+                self.bytes += bytes;
+                self.read += if from.in_memory { 0 } else { bytes };
+                self.keys = self.keys + from.keys.size() - old;
                 self.batches.push(batch);
+                self.count()?;
                 return Ok(true);
             }
         }
         Ok(false)
     }
 
+    /// Asks for what it has: the batches and keys under the heads, and the batch it makes of them.
+    fn count(&mut self) -> Result<()> {
+        let bytes = self.read + self.bytes.min(BATCH_BYTES) + self.keys;
+        if bytes > self.held.bytes() {
+            self.held.need(bytes)?;
+        }
+        Ok(())
+    }
+
     fn before(&mut self, a: usize, b: usize) -> Result<bool> {
         let (x, y) = (&self.heads[a], &self.heads[b]);
         let mut order = x.keys.compare(x.row, &y.keys, y.row);
-        if order.is_eq()
-            && let Some(encoder) = &self.ties
-        {
-            for head in [a, b] {
-                if self.heads[head].ties.is_none() {
-                    let batch = &self.batches[self.heads[head].batch];
-                    let keys = encoder.encode(batch.columns(), batch.num_rows())?;
-                    self.heads[head].ties = Some(keys);
-                }
-            }
+        if order.is_eq() && self.ties.is_some() {
+            self.tie(a)?;
+            self.tie(b)?;
             let (x, y) = (&self.heads[a], &self.heads[b]);
             if let (Some(p), Some(q)) = (&x.ties, &y.ties) {
                 order = p.compare(x.row, q, y.row);
             }
         }
         Ok(order.then(a.cmp(&b)).is_lt())
+    }
+
+    /// Makes the keys of all the columns of the batch under a head.
+    fn tie(&mut self, head: usize) -> Result<()> {
+        let (Some(encoder), None) = (&self.ties, &self.heads[head].ties) else {
+            return Ok(());
+        };
+        let batch = &self.batches[self.heads[head].batch];
+        let keys = encoder.encode(batch.columns(), batch.num_rows())?;
+        self.keys += keys.size();
+        self.heads[head].ties = Some(keys);
+        self.count()
     }
 
     fn sift(&mut self, mut at: usize) -> Result<()> {
@@ -594,6 +708,9 @@ impl Merge {
             head.batch = kept.len() - 1;
         }
         self.bytes = kept.iter().map(batch_bytes).sum();
+        let in_files = self.heap.iter().map(|head| &self.heads[*head]);
+        let in_files = in_files.filter(|head| !head.in_memory);
+        self.read = in_files.map(|head| batch_bytes(&kept[head.batch])).sum();
         self.batches = kept;
         Ok(Some(made))
     }

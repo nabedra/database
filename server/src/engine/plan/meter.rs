@@ -30,6 +30,8 @@ pub(super) struct Step {
 pub(super) struct Counts {
     pub rows_in: AtomicU64,
     pub rows_out: AtomicU64,
+    /// The rows of all the files that a scan reads.
+    pub all: OnceLock<u64>,
     /// Time on all threads together.
     pub nanos: AtomicU64,
     pub requests: AtomicU64,
