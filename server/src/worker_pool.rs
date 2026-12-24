@@ -295,7 +295,7 @@ impl WorkerPool {
 
     /// A place among the short reads, and memory out of what long queries leave free for them.
     pub(crate) async fn soon(&self, bytes: u64) -> Result<Turn, ProtocolError> {
-        const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(30);
         const STEP: std::time::Duration = std::time::Duration::from_millis(5);
         let place = self.turns.clone().acquire_owned().await;
         let place = place.map_err(|_| stopping())?;

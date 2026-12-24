@@ -1,7 +1,7 @@
 //! What a request asks of a plan, for one server and for a cluster alike.
 use super::{
     Away, Others, Part, Parts, Place, Query, Reader, Report, Site, Stop, Store, Tables, Temp,
-    source::Warm, tables,
+    scan, source::Warm, tables,
 };
 use crate::{
     protocol::{ErrorCode, MAX_BODY_BYTES, Outcome, PlanText, ProtocolError, ResultFormat},
@@ -25,9 +25,10 @@ pub(crate) const ROW_BYTES: usize = MAX_BODY_BYTES - (64 << 10);
 /// Queries whose last run `explain` can tell about.
 const REPORTS: usize = 64;
 
-/// What a short read has at first, and how long it can take before it goes to the long ones.
+/// What a short read has at first, and how long it can work before it goes to the long ones. Waiting
+/// doesn't count, so that a busy machine doesn't send short reads behind long ones.
 const SHORT_GRANT: u64 = 16 << 20;
-const SHORT_TIME: Duration = Duration::from_secs(2);
+const SHORT_WORK: Duration = Duration::from_secs(2);
 
 /// What a query has when it starts. It asks for more as it grows, so many can start, and the memory goes
 /// to those that use it.
@@ -163,13 +164,9 @@ impl<'a, S> Asked<'a, S> {
         }
         let first = query.first_files(place);
         if self.pool.short().is_some() && query.is_short() {
-            let done = self.short(first.clone(), work(Away::default()));
-            match nabedra_rt::time::timeout(SHORT_TIME, done).await {
-                Ok(Err(error))
-                    if matches!(error.code, ErrorCode::LimitExceeded | ErrorCode::Overloaded) => {}
-                Ok(done) => return done,
-                // Nobody waits for it any more, so it stops.
-                Err(_) => {}
+            let done = self.short(first.clone(), work(Away::default())).await;
+            if !matches!(&done, Err(error) if error.code == ErrorCode::LimitExceeded) {
+                return done;
             }
         }
         let _turn = self.pool.long_turn().await?;
@@ -192,7 +189,9 @@ impl<'a, S> Asked<'a, S> {
         let (site, waiting) = self.warm(site, first).await?;
         let job = self
             .pool
-            .submit_short(request, charge, task, move |_, _| work(&site))
+            .submit_short(request, charge, task, move |_, _| {
+                scan::work_at_most(SHORT_WORK, || work(&site))
+            })
             .await?;
         let done = job.receive().await.map(|(done, _)| done);
         waiting.over(&done);

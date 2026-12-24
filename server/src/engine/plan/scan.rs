@@ -21,6 +21,7 @@ use arrow_schema::SchemaRef;
 use nabedra_columnar::{Error, Result, functions::Bound, operators::Rows};
 use nabedra_protocol::check::{Column, Expr};
 use std::{
+    cell::Cell,
     collections::BTreeMap,
     ops::Range,
     sync::{
@@ -191,8 +192,44 @@ impl Stop {
                 Outcome::NotApplied,
             )));
         }
+        if UNTIL.get().is_some_and(|until| worked() > until) {
+            return Err(failed(ProtocolError::new(
+                ErrorCode::LimitExceeded,
+                "the query is longer than a short one",
+                Outcome::NotApplied,
+            )));
+        }
         Ok(())
     }
+}
+
+thread_local! {
+    /// The processor time of this thread at which its query stops.
+    static UNTIL: Cell<Option<Duration>> = const { Cell::new(None) };
+}
+
+/// Runs a query on this thread, and stops it when it has used the processor for longer than `limit`.
+pub(super) fn work_at_most<T>(limit: Duration, work: impl FnOnce() -> T) -> T {
+    struct Clear;
+    impl Drop for Clear {
+        fn drop(&mut self) {
+            UNTIL.set(None);
+        }
+    }
+    let _clear = Clear;
+    UNTIL.set(Some(worked() + limit));
+    work()
+}
+
+/// How long this thread has used a processor.
+fn worked() -> Duration {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: it writes one timespec, which is ours.
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut time) };
+    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
 }
 
 pub(super) fn failed(error: ProtocolError) -> Error {
