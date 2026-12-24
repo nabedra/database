@@ -7,9 +7,10 @@ nothing else.
 
 ## Get started
 
-First start a database with the
-[server guide](https://github.com/nabedra/database/blob/main/server/README.md).
-Then run `npm ci` and `npm pack` in this directory, install the resulting
+[Your first query](https://github.com/nabedra/database/blob/main/docs/guides/first-query.md)
+starts a database on your computer, and the
+[server guide](https://github.com/nabedra/database/blob/main/server/README.md)
+one for others to use. Then run `npm ci` and `npm pack` in this directory, install the resulting
 tarball in your application, and export the token you gave the server:
 
 ```sh
@@ -270,6 +271,14 @@ The client sends each write once. If its answer is lost you get an
 says how to find out. A read changes nothing, and `readRetries: 3` sends it again
 for you.
 
+All requests share up to 24 connections, so you can start many at once. To stop one that
+takes too long, or that nobody needs any more, use a signal:
+
+```typescript
+const soon = db.withSignal(AbortSignal.timeout(500))
+await soon.table(Order).count()
+```
+
 ## Cache
 
 `Cache.connect` opens a connection pool to a Nabedra Cache server. Close it
@@ -302,6 +311,7 @@ describes deadlines, routing and errors.
 
 ## More documentation
 
+- [Guides](https://github.com/nabedra/database/blob/main/docs/guides/README.md): your first query, files, asynchronous programs, errors, more machines, and coming from PySpark
 - [Retries, receipts, lists of tables, batches for training and AWS](https://github.com/nabedra/database/blob/main/orm/typescript/docs/reference.md)
 - [A tutorial that builds a task tracker, in Python](https://github.com/nabedra/database/blob/main/server/TUTORIAL.md)
 - [The command line, and an endpoint of your application in front of the database](https://github.com/nabedra/database/blob/main/server/docs/cli-and-serverless.md)

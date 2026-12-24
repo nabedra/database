@@ -7,9 +7,10 @@ nothing else.
 
 ## Get started
 
-First start a database with the
-[server guide](https://github.com/nabedra/database/blob/main/server/README.md).
-Then install the client in a virtual environment and export the token you
+[Your first query](https://github.com/nabedra/database/blob/main/docs/guides/first-query.md)
+starts a database on your computer, and the
+[server guide](https://github.com/nabedra/database/blob/main/server/README.md)
+one for others to use. Then install the client in a virtual environment and export the token you
 gave the server:
 
 ```sh
@@ -251,6 +252,29 @@ when.
 
 The options go after the annotation: `price: Column[Decimal] = column(digits=12, scale=2)`.
 
+## Asynchronous programs
+
+`AsyncDatabase` is for programs with `asyncio`, such as web servers. The names are the
+same, and you write `await` where the program waits for the server:
+
+```python
+import asyncio
+from nabedra import AsyncDatabase
+
+async def main() -> None:
+    db = AsyncDatabase("http://127.0.0.1:8000", mode="olap")
+    orders = db.table(Order)
+    async for order in orders.where(Order.price > 22):
+        print(order.id, order.price)
+    print(await asyncio.gather(orders.count(), orders.get("a")))
+
+asyncio.run(main())
+```
+
+Models, columns and queries are the same objects in both. All requests share up to
+24 connections. Cancel a task and its request stops at once.
+[The guide](https://github.com/nabedra/database/blob/main/docs/guides/async.md) has more.
+
 ## Connect
 
 The client reads the token from `NABEDRA_TOKEN` unless you pass `token=`. Use HTTPS
@@ -290,6 +314,7 @@ describes deadlines, routing and errors.
 
 ## More documentation
 
+- [Guides](https://github.com/nabedra/database/blob/main/docs/guides/README.md): your first query, files, asynchronous programs, errors, more machines, and coming from PySpark
 - [Every method, the command line, receipts and limits](https://github.com/nabedra/database/blob/main/orm/python/docs/reference.md)
 - [Batches for training, with PyTorch](https://github.com/nabedra/database/blob/main/orm/python/docs/streaming.md)
 - [Events](https://github.com/nabedra/database/blob/main/orm/python/docs/events.md)

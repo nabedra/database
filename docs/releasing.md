@@ -32,6 +32,13 @@ Pass an explicit version as the sole argument to `prepare.py`. Shared versions
 accept `MAJOR.MINOR.PATCH` and `MAJOR.MINOR.PATCH-rc.N`. An explicit version already
 on a registry requires the resume procedure and the original SHA.
 
+Run the guides with a release build of that version. Each snippet has to give the output that its page shows.
+`--help` says what the script needs, and `PYTHON` is one that has PySpark, mypy and pyright:
+
+```bash
+python3 scripts/testing/guides.py --binary server/target/release/nabedra-db --pyspark PYTHON --types PYTHON
+```
+
 Commit and merge the version-only change through the usual repository path. The
 request authorizes the development publication once that change is on main. Use the
 full SHA on main containing the selected version. Recheck the version and changes if

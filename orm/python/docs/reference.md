@@ -1,6 +1,6 @@
 # Nabedra Database Python ORM
 
-Nabedra Database's synchronous Python client creates tables, reads and writes rows, and
+Nabedra Database's Python client creates tables, reads and writes rows, and
 builds queries for a separately running Nabedra Database server. Start with the
 [README](../README.md), which shows it step by step. It requires Python
 3.11+ and has no runtime dependencies beyond the standard library. The client
@@ -103,6 +103,29 @@ sends each write once. `submit()`, `receipt()`, `poll()` and `wait()` make their
 own exchanges without these retries, and streams keep their own retries,
 which resend the same stream request. With the default of 0, every failure
 reaches your code.
+
+### AsyncDatabase
+
+`AsyncDatabase` takes the same arguments and has the same methods as `Database`. What waits for the
+server is awaited, and `for` becomes `async for`:
+
+| `Database` | `AsyncDatabase` |
+| --- | --- |
+| `orders = db.table(Order)` | The same, without `await`. `await db.table("orders")` asks the server |
+| `orders.where(...)`, `select`, `join` and every other step | The same, without `await` |
+| `orders.get("a")`, `insert`, `query.collect()`, `save`, `count` | `await orders.get("a")` and so on |
+| `for row in query` | `async for row in query` |
+| `for member in db.table_memberships()` | `async for member in db.table_memberships()` |
+| `with query.stream(batch_rows=64) as batches` | `async with query.stream(batch_rows=64) as batches` |
+| `receipt.wait()` | `await receipt.wait()` |
+
+- Its requests share up to 24 connections in each event loop, and the others wait for their turn. One that
+  waits longer than `timeout` raises `TransportError` with the outcome `"not_applied"`, because nothing was sent.
+- Cancelling a task ends its request at once and closes its connection. When a write was already sent, the
+  `__cause__` of the `CancelledError` is an `UnknownOutcomeError` with the `request_id`. Without it, nothing was
+  sent. `asyncio.gather(return_exceptions=True)` makes a new error without the cause, so catch it in the task.
+- It works with asyncio and with uvloop, and one object can be used in several event loops.
+- `Cache` and the clients of Events don't have an asynchronous version yet.
 
 HTTPS verifies certificates and hostnames using the system trust roots. For a
 private CA, supply an additional PEM CA file:
@@ -420,7 +443,7 @@ conflicts. A read may run on a fresh snapshot after its record is retired.
 Use `read_retries` to retry eligible reads with fresh request IDs.
 
 After an uncertain write, keep the original UUID and exact body. A request can
-still commit after its response disappears. A synchronous error may carry the
+still commit after its response disappears. The error of a call that waited may carry the
 request ID alone. Use `submit()` for writes whose receipts you need and save
 both IDs when it returns. Reconcile the original write before issuing a new
 logical write.
@@ -483,7 +506,7 @@ of `insert_many` has up to 10,000 rows, and a table up to 128 columns. An answer
 can have any number of rows, because it comes in parts. The server remains
 authoritative for stored data and commit validation, and checks each query again.
 
-The table and query methods are synchronous. Receipt submission and polling let
+The table and query methods of `Database` wait for their answer. Receipt submission and polling let
 clients release their connections while work runs. Keyed operations route to one
 primary-key-range partition, and mutations rewrite only affected files.
 Queries scan partitions on persistent local OS worker threads. Worker count is
