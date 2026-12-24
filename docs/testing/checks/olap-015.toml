@@ -1,0 +1,14 @@
+id = "olap-015"
+module = "olap"
+kinds = ["R"]
+guarantees = ["OLAP-G07"]
+tiers = ["T2"]
+# Record OLAP-015 of 1.0, "A query larger than memory finishes or fails alone". One run takes one kind of
+# query (sort, group, join or window), named in its request id: -f request_id=t15-sort-<sha7>-<time>.
+# 20 GB of data, a server with 1 GiB for each task in a container with a memory limit, and DuckDB.
+command = ["bash", "docs/testing/1.0.0/olap/helpers/OLAP-015/run.sh"]
+cwd = "."
+timeout_s = 19800
+needs = ["docker"]
+result_parser = "unittest"
+env = { CARGO_PROFILE_RELEASE_LTO = "off", CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "16" }
