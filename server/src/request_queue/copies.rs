@@ -59,9 +59,6 @@ pub(crate) struct View {
     pub machines: Vec<Machine>,
 }
 impl View {
-    fn wanted(&self) -> usize {
-        self.machines.len().min(COPIES)
-    }
     fn has(&self, process: &Process) -> bool {
         self.machines.iter().any(|one| one.process() == *process)
     }
@@ -216,9 +213,9 @@ impl Copies {
 
     fn enough(&self, view: &View) -> usize {
         match self.promise {
-            Promise::Kept => view.wanted(),
+            Promise::Kept => view.machines.len().min(COPIES),
             #[cfg(test)]
-            Promise::OneTooFew => (view.wanted() - 1).max(1),
+            Promise::OneTooFew => view.machines.len().min(COPIES - 1),
         }
     }
 
@@ -285,7 +282,7 @@ impl Copies {
             if on.len() >= self.enough(view) {
                 return Ok(());
             }
-            while on.len() + soon < view.wanted() && !left.is_empty() {
+            while on.len() + soon < self.enough(view) && !left.is_empty() {
                 let to = next(&mut left, view, &on);
                 soon += 1;
                 let asked = self.ask(reach, view, to.clone(), work.clone());

@@ -183,6 +183,8 @@ impl ObjectKey {
             || self.0 == "cluster/bootstrap.json"
             || self.0 == "cluster/machines.json"
             || self.0.starts_with("table-control/heads/")
+            // The leader that may make a change, and that the change was refused.
+            || self.0.starts_with("table-control/requests/")
             || self.0.starts_with("table-control/stream-pin-activity/")
             || self.0.starts_with(listing::NAMESPACE_PINS_PREFIX)
     }

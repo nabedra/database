@@ -1736,23 +1736,8 @@ impl Worker {
                 let root = self.root().await?;
                 self.owned_namespace(&root, grant).await?;
             }
-            // Work is bound in the bucket before anybody keeps a copy of it.
-            match storage.load_table_request(work.key.request_id).await {
-                Ok(binding) if binding.matches_body(&work.body) => {
-                    // After a full stop, what waited was given up.
-                    let run = binding.admitted_fence().map(|admitted| admitted.run_id);
-                    if run != Some(fence.run_id) {
-                        return Ok(Found::Over);
-                    }
-                    if crate::cluster::olap::replay(&storage, &binding)
-                        .await?
-                        .is_some()
-                    {
-                        return Ok(Found::Over);
-                    }
-                }
-                Ok(_) | Err(StorageError::NotFound) => return Ok(Found::Over),
-                Err(_) => return Err(unavailable()),
+            if !still_wanted(&storage, work, fence).await? {
+                return Ok(Found::Over);
             }
             capture_request(&storage, fence, &work.body).await?
         };
@@ -2848,10 +2833,31 @@ impl Worker {
         Ok(())
     }
 }
+/// Whether work that turned up on a disk has to be done. The bucket knows it, because work is bound
+/// there before anybody keeps a copy of it.
+pub(crate) async fn still_wanted<B: ObjectStore>(
+    storage: &Storage<B>,
+    work: &Work,
+    fence: CatalogFence,
+) -> Result<bool> {
+    match storage.load_table_request(work.key.request_id).await {
+        Ok(binding) if binding.matches_body(&work.body) => {
+            // After a full stop, what waited was given up.
+            let run = binding.admitted_fence().map(|admitted| admitted.run_id);
+            Ok(run == Some(fence.run_id)
+                && crate::cluster::olap::replay(storage, &binding)
+                    .await?
+                    .is_none())
+        }
+        Ok(_) | Err(StorageError::NotFound) => Ok(false),
+        Err(_) => Err(unavailable()),
+    }
+}
+
 /// How a change ended that was refused. The bucket has to know it before anybody hears it, or the
 /// change could still be made by a machine that has a copy of it.
-async fn settled_refusal(
-    storage: &Storage<RuntimeStore>,
+pub(crate) async fn settled_refusal<B: ObjectStore>(
+    storage: &Storage<B>,
     request_id: Uuid,
     fence: CatalogFence,
     status: u16,
