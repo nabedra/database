@@ -1,0 +1,11 @@
+id = "olap-answers-scratch"
+module = "olap"
+kinds = ["D", "R"]
+guarantees = ["OLAP-G06"]
+tiers = ["T2"]
+command = ["bash", "ci-scratch/run.sh"]
+cwd = "."
+timeout_s = 18000
+needs = ["docker"]
+result_parser = "unittest"
+env = { CARGO_PROFILE_RELEASE_LTO = "off", CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "16" }
