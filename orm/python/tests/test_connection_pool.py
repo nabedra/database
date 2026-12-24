@@ -15,7 +15,8 @@ from unittest.mock import patch
 
 from nabedra import Database
 from nabedra import _http_pool
-from nabedra.client import _Transport
+from nabedra._run import run
+from nabedra.client import RequestReceipt, _Transport
 from nabedra.errors import ProtocolError, TransportError, UnknownOutcomeError
 
 RUN_ID = '22222222-2222-4222-8222-222222222222'
@@ -151,7 +152,7 @@ class ConnectionReuseTests(unittest.TestCase):
     def test_o01_sequential_calls_reuse_one_tls_connection(self):
         operations = ['table.get', 'table.insert', 'query.count', 'table.update', 'table.delete'] * 4
         for operation in operations:
-            self.assertIsNone(self.transport.request(operation, {}))
+            self.assertIsNone(run(self.transport.request(operation, {})))
         self.assertEqual(self.server.accepted, 1)
         self.assertEqual([seen[1] for seen in self.server.seen], operations)
         self.assertEqual({seen[0] for seen in self.server.seen}, {1})
@@ -159,11 +160,11 @@ class ConnectionReuseTests(unittest.TestCase):
 
     def test_o01_database_close_and_context_manager_close_idle_connections(self):
         with Database(self.url, 'test-token', ca_file=str(self.material.ca_cert), timeout=5) as db:
-            db._transport.request('table.list', {})
+            run(db._transport.request('table.list', {}))
             self.assertEqual(self.server.accepted, 1)
             db.close()
             self.wait_for_server_close()
-            db._transport.request('table.list', {})   # still usable after close
+            run(db._transport.request('table.list', {}))   # still usable after close
             self.assertEqual(self.server.accepted, 2)
         self.wait_for_server_close()
         self.assertEqual(len(db._transport._opener._idle), 0)
@@ -172,49 +173,49 @@ class ConnectionReuseTests(unittest.TestCase):
         db = Database(self.url, 'test-token', ca_file=str(self.material.ca_cert), timeout=5)
         try:
             for _ in range(5):
-                db._transport.request('table.list', {})
+                run(db._transport.request('table.list', {}))
             self.assertEqual(self.server.accepted, 1)
         finally:
             db._transport._opener.close()
 
     def test_o01_receipts_share_the_operation_connection(self):
-        receipt = self.transport.submit('table.insert', {})
+        receipt = RequestReceipt(*run(self.transport.submit('table.insert', {})), self.transport)
         self.assertEqual(receipt.wait(timeout=5).state, 'succeeded')
-        self.transport.request('table.get', {})
+        run(self.transport.request('table.get', {}))
         self.assertEqual([op for _, op, _ in self.server.seen], ['table.insert', 'receipt', 'table.get'])
         self.assertEqual(self.server.accepted, 1)
 
     def test_o01_server_requested_close_is_not_reused(self):
         self.server.actions[:] = ['close', 'close']
         for _ in range(3):
-            self.transport.request('table.get', {})
+            run(self.transport.request('table.get', {}))
         self.assertEqual(self.server.accepted, 3)
 
     def test_o01_idle_close_by_server_is_detected_before_sending(self):
         self.server.actions[:] = ['ok_then_close']
-        self.transport.request('table.get', {})
+        run(self.transport.request('table.get', {}))
         self.wait_for_server_close()
-        self.assertIsNone(self.transport.request('table.insert', {}))
+        self.assertIsNone(run(self.transport.request('table.insert', {})))
         self.assertEqual(self.server.accepted, 2)
         self.assertEqual([(n, op) for n, op, _ in self.server.seen], [(1, 'table.get'), (2, 'table.insert')])
 
     def test_o01_perf2e_reuse_bound_stays_under_the_server_idle_bound(self):
         # The OLTP API keeps an idle connection 30 s (server/src/network.rs).
         self.assertEqual(_http_pool.MAX_IDLE_SECONDS, 25.0)
-        self.transport.request('table.get', {})
+        run(self.transport.request('table.get', {}))
         time.sleep(2.5)   # past the former 2 s bound
-        self.transport.request('table.insert', {})
+        run(self.transport.request('table.insert', {}))
         self.assertEqual(self.server.accepted, 1)
         self.assertEqual([(n, op) for n, op, _ in self.server.seen], [(1, 'table.get'), (1, 'table.insert')])
 
     def test_o01_perf2e_connection_evicted_while_idle_is_replaced_before_sending(self):
         # A full OLTP listener evicts its oldest idle connection: the server closes
         # it cleanly some time after the response, without reading another byte.
-        self.transport.request('table.get', {})
+        run(self.transport.request('table.get', {}))
         time.sleep(0.2)
         self.server.sockets[0].shutdown(socket.SHUT_RDWR)
         self.wait_for_server_close()
-        self.assertIsNone(self.transport.request('table.insert', {}))
+        self.assertIsNone(run(self.transport.request('table.insert', {})))
         self.assertEqual(self.server.accepted, 2)
         # The mutation was sent once, on the new connection.
         self.assertEqual([(n, op) for n, op, _ in self.server.seen], [(1, 'table.get'), (2, 'table.insert')])
@@ -223,18 +224,18 @@ class ConnectionReuseTests(unittest.TestCase):
         for operation, expected in [('table.insert', UnknownOutcomeError), ('table.get', TransportError)]:
             with self.subTest(operation=operation):
                 self.server.seen.clear()
-                self.transport.request('table.get', {})   # leaves a pooled connection
+                run(self.transport.request('table.get', {}))   # leaves a pooled connection
                 accepted = self.server.accepted
                 self.server.actions[:] = ['hangup']
                 with self.assertRaises(expected) as caught:
-                    self.transport.request(operation, {})
+                    run(self.transport.request(operation, {}))
                 self.assertIs(type(caught.exception), expected)
                 # The request reached the server once, on the reused connection.
                 self.assertEqual([op for _, op, _ in self.server.seen], ['table.get', operation])
                 self.assertEqual(self.server.seen[1][0], accepted)
                 self.assertEqual(caught.exception.request_id, self.server.seen[1][2])
                 self.assertEqual(self.pool._idle, [])
-                self.transport.request('table.get', {})
+                run(self.transport.request('table.get', {}))
                 self.assertEqual(self.server.accepted, accepted + 1)
 
     def test_o01_truncated_and_malformed_responses_drop_the_connection(self):
@@ -243,22 +244,22 @@ class ConnectionReuseTests(unittest.TestCase):
                                             ('malformed', 'table.get', ProtocolError),
                                             ('malformed', 'table.delete', UnknownOutcomeError)]:
             with self.subTest(action=action, operation=operation):
-                self.transport.request('table.get', {})
+                run(self.transport.request('table.get', {}))
                 accepted = self.server.accepted
                 before = len(self.server.seen)
                 self.server.actions[:] = [action]
                 with self.assertRaises(expected):
-                    self.transport.request(operation, {})
+                    run(self.transport.request(operation, {}))
                 self.assertEqual(len(self.server.seen), before + 1, 'failed request was resent')
                 self.assertEqual(self.pool._idle, [])
-                self.transport.request('table.get', {})
+                run(self.transport.request('table.get', {}))
                 self.assertEqual(self.server.accepted, accepted + 1)
 
     def test_o01_connections_idle_past_the_limit_are_replaced(self):
         self.pool._max_idle_seconds = 0.05
-        self.transport.request('table.get', {})
+        run(self.transport.request('table.get', {}))
         time.sleep(0.1)
-        self.transport.request('table.get', {})
+        run(self.transport.request('table.get', {}))
         self.assertEqual(self.server.accepted, 2)
         self.assertEqual(len(self.server.seen), 2)
 
@@ -270,7 +271,7 @@ class ConnectionReuseTests(unittest.TestCase):
             try:
                 barrier.wait(5)
                 for _ in range(5):
-                    self.transport.request('table.get', {})
+                    run(self.transport.request('table.get', {}))
             except BaseException as error:  # reported by the main thread
                 failures.append(error)
 
@@ -285,9 +286,9 @@ class ConnectionReuseTests(unittest.TestCase):
         self.assertLessEqual(self.server.accepted, 8)
 
     def test_o01_forked_child_does_not_reuse_parent_connections(self):
-        self.transport.request('table.get', {})
+        run(self.transport.request('table.get', {}))
         with patch('nabedra._http_pool.os.getpid', return_value=-1):
-            self.transport.request('table.get', {})
+            run(self.transport.request('table.get', {}))
         self.assertEqual(self.server.accepted, 2)
 
     @unittest.skipUnless(hasattr(os, 'fork') and hasattr(os, 'register_at_fork'), 'needs fork')

@@ -35,6 +35,7 @@ PYTHON_NAMES = {
     "__invert__": "not", "__add__": "add", "__sub__": "sub", "__mul__": "mul", "__truediv__": "div",
     "__floordiv__": "floordiv", "__mod__": "mod", "__neg__": "neg", "__iter__": "iterator", "__next__": "next",
     "__enter__": "enter", "__exit__": "dispose", "__bool__": "bool",
+    "__aiter__": "iterator", "__anext__": "next", "__aenter__": "enter", "__aexit__": "dispose",
 }
 
 
@@ -105,25 +106,38 @@ def instance_fields(constructor):
     return fields
 
 
+def private(base):
+    return getattr(base, "__origin__", base).__name__.startswith("_")
+
+
 def python_class(module, native, cls):
     name = camel_case(native)
+    # What a class takes from a private one is its own for a user.
+    public = {each for base in cls.__mro__[1:] if not private(base) for each in base.__mro__}
+    hidden = [base for base in cls.__mro__[1:] if private(base) and base not in public and base.__module__.startswith("nabedra")]
+    members = {}
+    for base in [*reversed(hidden), cls]:
+        members.update(vars(base))
+    if "__aiter__" in members:
+        members.pop("__iter__", None)  # It only says to write async for.
     yield entry(module, name, "class", bases=[annotation(base) for base in
-                vars(cls).get("__orig_bases__", cls.__bases__) if base is not object],
+                vars(cls).get("__orig_bases__", cls.__bases__) if base is not object and not private(base)],
                 **native_name(native, name))
-    constructor = cls.__dict__.get("__init__")
+    constructor = members.get("__init__")
     if constructor is not None:
         symbol = name + ".constructor"
         yield from python_signatures(module, symbol, "constructor", constructor,
                                      receiver=True, **native_name(native + ".__init__", symbol))
     assigned = instance_fields(constructor)
     fields = dict(assigned)
-    fields.update({key: annotation(value) for key, value in inspect.get_annotations(cls).items()
-                   if not key.startswith("_")})
-    for member, value in vars(cls).items():
+    for base in [*reversed(hidden), cls]:
+        fields.update({key: annotation(value) for key, value in inspect.get_annotations(base).items()
+                       if not key.startswith("_")})
+    for member, value in members.items():
         if member.startswith("_") and member not in PYTHON_NAMES:
             continue
         canonical = PYTHON_NAMES.get(member, camel_case(member))
-        if member == "__enter__" and name in {"BatchStream", "StreamSnapshot"}:
+        if member in {"__enter__", "__aenter__"} and name.removeprefix("Async") in {"BatchStream", "StreamSnapshot"}:
             canonical = "open"
         symbol = name + "." + canonical
         spelling = native_name(native + "." + member, symbol)
@@ -142,7 +156,7 @@ def python_class(module, native, cls):
                         **spelling)
     for member, field_type in fields.items():
         symbol = name + "." + camel_case(member)
-        value = vars(cls).get(member, inspect.Signature.empty)
+        value = members.get(member, inspect.Signature.empty)
         default = {"value": shown(value)} if value is not inspect.Signature.empty and not inspect.isdatadescriptor(value) else {}
         yield entry(module, symbol, "property", returns=field_type,
                     **default, **native_name(native + "." + member, symbol))
@@ -219,10 +233,40 @@ def symbol_key(item):
     return f"{item['module']}:{item['symbol']}"
 
 
+def shape(items):
+    """The parameters of one name. Its overloads can differ, because one that waits gives something else."""
+    return [[{key: value.replace("Async", "") if isinstance(value, str) else value for key, value in param.items()}
+             for param in item["params"]] for item in items if "overload" not in item]
+
+
+def twins(manifest):
+    """Python has two classes for what TypeScript has one for. Both need the same names and parameters."""
+    found = {}
+    for item in manifest["python"]:
+        found.setdefault(symbol_key(item), []).append(item)
+    paired = {key: key.replace(":Async", ":", 1) for key in found if ":Async" in key}
+    classes = {twin for twin in paired.values() if "." not in twin.split(":")[1]}
+    valid = True
+    for key, twin in sorted(paired.items()):
+        if twin not in found:
+            print(f"python only in the async class: {key}", file=sys.stderr)
+            valid = False
+        elif shape(found[key]) != shape(found[twin]):
+            print(f"python has other parameters in the async class: {key}", file=sys.stderr)
+            valid = False
+    for key in sorted(found.keys() - paired.keys() - set(paired.values())):
+        module, symbol = key.split(":")
+        if f"{module}:{symbol.split('.')[0]}" in classes:
+            print(f"python lacks in the async class: {key}", file=sys.stderr)
+            valid = False
+    return valid, set(paired)
+
+
 def parity(manifest, *, report=False):
+    valid, paired = twins(manifest)
     symbols = {language: {symbol_key(item) for item in manifest[language]}
                for language in ("python", "typescript")}
-    valid = True
+    symbols["python"] -= paired
     for language, other in (("python", "typescript"), ("typescript", "python")):
         gaps = symbols[language] - symbols[other]
         allowed = manifest["allowlist"].get(language, {})

@@ -16,6 +16,7 @@ import unittest
 import uuid
 
 from nabedra import errors
+from nabedra._run import run
 from nabedra.client import _Transport
 
 CORPUS = pathlib.Path(__file__).resolve().parents[3] / 'server' / 'tests' / 'logic'
@@ -360,7 +361,7 @@ class LogicReplayTests(unittest.TestCase):
         token = os.environ.get('NABEDRA_LOGIC_TOKEN') or os.environ.get('NABEDRA_TOKEN')
         engine = os.environ.get('NABEDRA_LOGIC_ENGINE', 'oltp')
         transport = _Transport(url, token)
-        execute = lambda op, payload: transport.request(op, payload)  # noqa: E731
+        execute = lambda op, payload: run(transport.request(op, payload))  # noqa: E731
         total, skipped, failures = 0, [], []
         try:
             for path in corpus_files():

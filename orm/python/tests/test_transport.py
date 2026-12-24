@@ -6,6 +6,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from nabedra import errors
+from nabedra._run import run
 from nabedra.client import _Transport
 
 LIMIT = 8 * 1024 * 1024
@@ -61,7 +62,7 @@ class TransportTests(unittest.TestCase):
     def test_exact_wire_and_fresh_ids_and_decoder(self):
         self.set_reply(lambda r: {'request_id': r['request_id'], 'data': {'value': 'é'}})
         for _ in range(2):
-            self.assertEqual(self.transport.request('table.get', {'table_id': 'id', 'key': 'é'}, decode=lambda d: d['value']), 'é')
+            self.assertEqual(run(self.transport.request('table.get', {'table_id': 'id', 'key': 'é'}, decode=lambda d: d['value'])), 'é')
         ids = []
         for path, headers, body, request in self.seen:
             self.assertEqual(path, '/prefix/v1/operations')
@@ -85,7 +86,7 @@ class TransportTests(unittest.TestCase):
             with self.subTest(code=code):
                 self.set_reply({'request_id': None, 'error': {'code': code, 'message': 'failed', 'outcome': 'not_applied'}}, status)
                 with self.assertRaises(expected) as caught:
-                    self.transport.request('table.insert', {})
+                    run(self.transport.request('table.insert', {}))
                 error = caught.exception
                 self.assertIs(type(error), expected)
                 self.assertEqual((error.code, error.status_code, error.outcome), (code, status, 'not_applied'))
@@ -93,10 +94,10 @@ class TransportTests(unittest.TestCase):
         self.set_reply(lambda r: {'request_id': r['request_id'], 'error': {'code': 'storage_unavailable', 'message': 'lost', 'outcome': 'unknown'}}, 503)
         # Only a mutation has an unknown outcome; a read changed nothing.
         with self.assertRaises(errors.StorageError) as caught:
-            self.transport.request('table.get', {})
+            run(self.transport.request('table.get', {}))
         self.assertEqual(caught.exception.outcome, 'not_applied')
         with self.assertRaises(errors.UnknownOutcomeError):
-            self.transport.request('table.insert', {})
+            run(self.transport.request('table.insert', {}))
 
     def test_invalid_responses_respect_mutation_boundary(self):
         cases = [(b'not json', 200, 'application/json'),
@@ -110,13 +111,13 @@ class TransportTests(unittest.TestCase):
             self.set_reply(body, status, content_type)
             for operation, expected in [('table.get', errors.ProtocolError), ('table.insert', errors.UnknownOutcomeError)]:
                 with self.subTest(status=status, operation=operation), self.assertRaises(expected) as caught:
-                    self.transport.request(operation, {})
+                    run(self.transport.request(operation, {}))
                 self.assertEqual(caught.exception.request_id, self.seen[-1][3]['request_id'])
 
     def test_redirect_is_not_followed(self):
         self.set_reply(b'', 307)
         with self.assertRaises(errors.UnknownOutcomeError):
-            self.transport.request('table.insert', {})
+            run(self.transport.request('table.insert', {}))
         self.assertEqual(len(self.seen), 1)
 
     def test_malformed_http_differs_from_disconnects(self):
@@ -130,7 +131,7 @@ class TransportTests(unittest.TestCase):
             for operation, expected in [('table.get', read_error), ('table.insert', errors.UnknownOutcomeError)]:
                 with self.subTest(response_size=len(response), operation=operation):
                     with self.assertRaises(expected) as caught:
-                        self.transport.request(operation, {})
+                        run(self.transport.request(operation, {}))
                     self.assertIs(type(caught.exception), expected)
                     self.assertEqual(caught.exception.request_id, self.seen[-1][3]['request_id'])
 
@@ -138,17 +139,17 @@ class TransportTests(unittest.TestCase):
         self.set_reply(lambda r: {'request_id': r['request_id'], 'data': None}, truncate=20)
         for operation, expected in [('table.get', errors.TransportError), ('table.delete', errors.UnknownOutcomeError)]:
             with self.assertRaises(expected):
-                self.transport.request(operation, {})
+                run(self.transport.request(operation, {}))
         self.set_reply(lambda r: {'request_id': r['request_id'], 'data': {'invalid': True}})
         def invalid(data):
             raise errors.ValidationError('invalid result')
         for operation, expected in [('table.get', errors.ProtocolError), ('table.create', errors.UnknownOutcomeError)]:
             with self.assertRaises(expected):
-                self.transport.request(operation, {}, decode=invalid)
+                run(self.transport.request(operation, {}, decode=invalid))
         def bug(data):
             raise RuntimeError('caller bug')
         with self.assertRaisesRegex(RuntimeError, 'caller bug'):
-            self.transport.request('table.insert', {}, decode=bug)
+            run(self.transport.request('table.insert', {}, decode=bug))
 
     def test_strict_json_rejects_ambiguous_and_nonfinite_successes(self):
         # Each envelope has the correct ID, so its data must cause rejection.
@@ -164,7 +165,7 @@ class TransportTests(unittest.TestCase):
                 with self.subTest(data=data, operation=operation):
                     before = len(self.seen)
                     with self.assertRaises(expected) as caught:
-                        self.transport.request(operation, {})
+                        run(self.transport.request(operation, {}))
                     self.assertEqual(len(self.seen), before + 1, 'invalid replies must not retry')
                     self.assertEqual(caught.exception.request_id, self.seen[-1][3]['request_id'])
                     self.assertEqual(caught.exception.status_code, 200)

@@ -21,10 +21,10 @@ from .columns import (
     least, rank, row_number, when,
 )
 from .models import Model, Row, column
-from .query import JoinKind, Query, SaveMode
-from .stream import BatchStream, StreamSnapshot
-from .table import BadRows, FileFormat, Loaded, Table, TableInfo
-from .client import Database, DB, RequestReceipt, TableMembership
+from .query import AsyncQuery, JoinKind, Query, SaveMode
+from .stream import AsyncBatchStream, AsyncStreamSnapshot, BatchStream, StreamSnapshot
+from .table import AsyncTable, BadRows, FileFormat, Loaded, Table, TableInfo
+from .client import AsyncDatabase, AsyncRequestReceipt, Database, DB, RequestReceipt, TableMembership
 from .cache import Cache
 from .cluster import Cluster
 
@@ -33,6 +33,7 @@ __all__ = [
     "count", "when", "rank", "dense_rank", "row_number", "buckets", "concat", "greatest", "least",
     "Condition", "Expression", "Ordering", "Untyped", "When", "Loaded", "TableInfo", "QueryError",
     "BadRows", "FileFormat", "JoinKind", "SaveMode",
+    "AsyncDatabase", "AsyncTable", "AsyncQuery", "AsyncRequestReceipt", "AsyncBatchStream", "AsyncStreamSnapshot",
     "Cache", "DB", "RequestReceipt", "Cluster", "TableMembership",
     "NabedraError", "ValidationError", "AuthenticationError", "NotFoundError",
     "ConflictError", "LimitExceededError", "OverloadedError", "StorageError",

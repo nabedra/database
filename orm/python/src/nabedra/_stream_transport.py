@@ -1,14 +1,16 @@
-"""HTTP/1.1 connection and bounded response framing for one stream handle."""
+"""The requests of one stream: when they are sent again, and which answers are refused."""
 from __future__ import annotations
 
+from collections.abc import Callable, Generator, Mapping
 from http.client import HTTPConnection, HTTPException, HTTPResponse, HTTPSConnection, IncompleteRead
 import json
 import time
-from typing import Never
+from typing import Any, Never
 from urllib.parse import urlsplit
 
-from .client import _ERROR_STATUS, _ERROR_TYPES, _Transport, _server_error
-from .client import _finite_float, _invalid_constant, _unique_object
+from .client import _ERROR_STATUS, _ERROR_TYPES, _Answer, _Line, _Transport, _server_error
+from .client import _read_json
+from ._run import whole
 from .errors import (
     LimitExceededError, OverloadedError, ProtocolError,
     StorageError, StreamAbandonedError, StreamExpiredError, StreamUnsupportedError,
@@ -35,15 +37,18 @@ _STREAM_ERRORS = {
 }
 
 
-def _json_object(raw: bytes) -> dict:
+def _reading_object(raw: bytes) -> Generator[None, None, dict]:
     try:
-        value = json.loads(raw.decode('utf-8'), object_pairs_hook=_unique_object,
-                           parse_constant=_invalid_constant, parse_float=_finite_float)
+        value = yield from _read_json(raw)
     except (ValueError, UnicodeError, RecursionError):
         raise ProtocolError('Malformed stream JSON') from None
     if type(value) is not dict:
         raise ProtocolError('Expected a stream JSON object')
     return value
+
+
+def _json_object(raw: bytes) -> dict:
+    return whole(_reading_object(raw))
 
 
 class _StreamResponse(HTTPResponse):
@@ -63,10 +68,41 @@ class _StreamResponse(HTTPResponse):
         raise HTTPException('Stream response trailers exceed 8 KiB')
 
 
-class _StreamChannel:
+class _OwnLine(_Line):
+    """One connection for one stream. It blocks the thread."""
+
     def __init__(self, transport: _Transport) -> None:
         url = urlsplit(transport._url)
         self._path = url.path.removesuffix('/v1/operations')
+        if url.scheme == 'https':
+            self._connection = HTTPSConnection(url.hostname, url.port, context=transport._tls_context)
+        else:
+            self._connection = HTTPConnection(url.hostname, url.port)
+        self._connection.response_class = _StreamResponse
+
+    async def send(self, answer: _Answer, method: str, route: str, body: bytes | None, headers: Mapping[str, str],
+                   timeout: float, limit: Callable[[int, Any], int]) -> None:
+        connection = self._connection
+        connection.timeout = timeout
+        try:
+            if connection.sock is not None:
+                connection.sock.settimeout(timeout)
+            answer.sent = True
+            connection.request(method, self._path + route, body=body, headers=headers)
+            with connection.getresponse() as response:
+                answer.status, answer.headers = response.status, response.headers
+                answer.raw = response.read(limit(response.status, response.headers) + 1)
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        self._connection.close()
+
+
+class _StreamChannel:
+    def __init__(self, transport: _Transport) -> None:
+        self._transport = transport
         self._timeout = transport._timeout
         self._headers = {
             **transport._database_headers,
@@ -75,18 +111,12 @@ class _StreamChannel:
             'Accept-Encoding': 'identity',
             'Cache-Control': 'no-store',
         }
-        if url.scheme == 'https':
-            self._connection = HTTPSConnection(
-                url.hostname, url.port, timeout=self._timeout, context=transport._tls_context,
-            )
-        else:
-            self._connection = HTTPConnection(url.hostname, url.port, timeout=self._timeout)
-        self._connection.response_class = _StreamResponse
+        self._line = transport._line()
 
     def close(self) -> None:
-        self._connection.close()
+        self._line.close()
 
-    def exchange(
+    async def exchange(
         self,
         method: str,
         route: str,
@@ -116,7 +146,7 @@ class _StreamChannel:
         for attempt in range(attempts):
             retry_after = 0.0
             try:
-                status, content_type, hint, raw = self._exchange(
+                status, content_type, hint, raw = await self._exchange(
                     method, route, body, headers, timeout, expected, max_bytes, request_id,
                 )
                 if status in expected:
@@ -130,50 +160,51 @@ class _StreamChannel:
                 delay = max(retry_after, backoff)
                 if attempt + 1 == attempts or delay >= deadline - time.monotonic():
                     raise
-                time.sleep(delay)
+                await self._transport._pause(delay)
                 timeout = deadline - time.monotonic()
                 if timeout <= 0:
                     raise
                 backoff = min(2 * backoff, _MAX_BACKOFF)
         raise AssertionError('Stream exchange requires at least one attempt')
 
-    def _exchange(
+    async def _exchange(
         self, method: str, route: str, body: bytes | None, headers: dict[str, str],
         timeout: float, expected: tuple[int, ...], max_bytes: int, request_id: str | None,
     ) -> tuple[int, str, str | None, bytes]:
-        connection = self._connection
-        connection.timeout = timeout
-        status = None
+        answer = _Answer()
+
+        def limit(status: int, headers: Any) -> int:
+            return _checked_framing(status, headers, max_bytes if status in expected else _CONTROL_BYTES,
+                                    require_frame=status in expected)
+
         try:
-            if connection.sock is not None:
-                connection.sock.settimeout(timeout)
-            connection.request(method, self._path + route, body=body, headers=headers)
-            with connection.getresponse() as response:
-                status = response.status
-                content_types = response.headers.get_all('Content-Type', [])
-                if len(content_types) > 1:
-                    raise ProtocolError('Duplicate stream response Content-Type')
-                content_type = response.headers.get_content_type() if content_types else ''
-                bound = max_bytes if status in expected else _CONTROL_BYTES
-                raw = _read_body(response, bound, require_frame=status in expected)
-                return status, content_type, response.getheader('Retry-After'), raw
+            await self._line.send(answer, method, route, body, headers, timeout, limit)
+            length = answer.headers.get('Content-Length')
+            if length is not None and answer.status != 204 and len(answer.raw) != int(length):
+                raise IncompleteRead(answer.raw)
         except (OSError, IncompleteRead):
             self.close()
             raise TransportError('Lost stream response during HTTP I/O',
-                                 request_id=request_id, status_code=status) from None
+                                 request_id=request_id, status_code=answer.status) from None
         except HTTPException:
             self.close()
             raise ProtocolError('Malformed stream HTTP response',
-                                request_id=request_id, status_code=status) from None
-        except ProtocolError:
+                                request_id=request_id, status_code=answer.status) from None
+        assert answer.status is not None
+        if len(answer.raw) > limit(answer.status, answer.headers):
             self.close()
-            raise
+            raise ProtocolError('Stream response exceeds its byte limit')
+        content_type = answer.headers.get('Content-Type', '').split(';', 1)[0].strip().lower()
+        return answer.status, content_type, answer.headers.get('Retry-After'), answer.raw
 
 
-def _read_body(response: HTTPResponse, max_bytes: int, *, require_frame: bool) -> bytes:
-    lengths = response.headers.get_all('Content-Length', [])
-    transfers = response.headers.get_all('Transfer-Encoding', [])
-    encoding = response.headers.get_all('Content-Encoding', [])
+def _checked_framing(status: int, headers: Any, max_bytes: int, *, require_frame: bool) -> int:
+    """How many bytes the body may have, or an error when the headers don't say well where it ends."""
+    if len(headers.get_all('Content-Type', [])) > 1:
+        raise ProtocolError('Duplicate stream response Content-Type')
+    lengths = headers.get_all('Content-Length', [])
+    transfers = headers.get_all('Transfer-Encoding', [])
+    encoding = headers.get_all('Content-Encoding', [])
     if (len(lengths) > 1 or (transfers and (lengths or len(transfers) != 1
                                              or transfers[0].strip().lower() != 'chunked'))
             or (encoding and (len(encoding) != 1 or encoding[0].strip().lower() != 'identity'))):
@@ -184,20 +215,15 @@ def _read_body(response: HTTPResponse, max_bytes: int, *, require_frame: bool) -
         if not value.isascii() or not value.isdecimal() or len(value) > 20:
             raise ProtocolError('Invalid stream response Content-Length')
         length = int(value)
-    if response.status == 204:
+    if status == 204:
         if length not in (None, 0) or transfers:
             raise ProtocolError('A stream EOF response must have an empty body')
-        return response.read()
-    if length is not None:
+    elif length is not None:
         if length > max_bytes:
             raise ProtocolError('Stream response exceeds its byte limit')
-        return response.read()
-    if require_frame and not transfers:
+    elif require_frame and not transfers:
         raise ProtocolError('Stream response requires a Content-Length or chunk framing')
-    raw = response.read(max_bytes + 1)
-    if len(raw) > max_bytes:
-        raise ProtocolError('Stream response exceeds its byte limit')
-    return raw
+    return max_bytes
 
 
 def _retry_delay(hint: str | None) -> float:

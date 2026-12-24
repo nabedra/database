@@ -35,6 +35,7 @@ from nabedra import (  # noqa: E402
     Column, Database, LimitExceededError, Model, ValidationError, col, count,
 )
 
+from nabedra._run import run  # noqa: E402
 from acceptance_scheduler import Cluster, Evidence  # noqa: E402
 
 INT64_MAX = 2**63 - 1
@@ -207,7 +208,7 @@ def model_journey(db, evidence):
         ('query.collect', {'plan': {**source, 'steps': [{'do': 'select', 'columns': [['bad', ['sum', ['col', 1]]]]}]}}),
     ]:
         try:
-            db._transport.request(operation, payload)
+            run(db._transport.request(operation, payload))
         except ValidationError:
             pass
         else:

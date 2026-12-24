@@ -1,24 +1,25 @@
 """Tables: a query over all of its rows, and the ways to change them."""
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Coroutine, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Generic, Literal, TypeAlias, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias, TypeVar, cast
 
 from ._plan import VALUE, Scope, Slot
 from ._rows import columns_of, decode_count, decoded, encoded, objects
+from ._run import run, whole
 from ._types import PHRASES, Type, parse
 from ._where import on_user_line
 from .columns import Column, Expression, Value
 from .errors import LimitExceededError, NotFoundError, ProtocolError, QueryError, ValidationError
 from .models import Model, Row
-from .query import Query
+from .query import AsyncQuery, Query, Wait, _Steps
 from .validation import validate_identifier
 
 if TYPE_CHECKING:
     from .client import Database
 
-__all__ = ["BadRows", "FileFormat", "Loaded", "Table", "TableInfo"]
+__all__ = ["AsyncTable", "BadRows", "FileFormat", "Loaded", "Table", "TableInfo"]
 
 R = TypeVar("R")
 BadRows: TypeAlias = Literal["stop", "skip", "keep"]
@@ -150,8 +151,8 @@ def bad_rows_option(value: object) -> str:
     return str(value)
 
 
-class Table(Query[R], Generic[R]):
-    """A table of the database. Ask it questions as any query, or change its rows."""
+class _Rows(_Steps[R]):
+    """What each way to change a table does. As in _Steps, a method that waits is a coroutine."""
 
     __slots__ = ()
 
@@ -161,50 +162,47 @@ class Table(Query[R], Generic[R]):
         source = self._source
         return source.name if isinstance(source, Described) else cast(str, cast("type[Model]", source).__table__)
 
-    def describe(self) -> TableInfo:
-        """What the server says about the table: its id, its key and the type of each column.
-
-        A table opened without a model keeps what it was when you opened it. Open it again after add_column().
-        """
-        table = self._described()
+    async def _describe(self) -> TableInfo:
+        table = await self._described()
         return TableInfo(table.id, table.name, table.key,
                          {slot.name: slot.type.wire + ("?" if slot.empty is not None else "") for slot in table.scope.slots})
 
-    def _described(self) -> Described:
-        source = self._source
-        return source if isinstance(source, Described) else self._db._describe(cast(str, cast("type[Model]", source).__table__))[0]
-
-    def _write(self, operation: str, payload: dict[str, object], decode: object) -> object:
-        """Send a change. The server refuses an old identity before it changes anything, so one more try is safe."""
+    async def _described(self) -> Described:
         source = self._source
         if isinstance(source, Described):
-            return self._db._send(operation, {"table_id": source.id, **payload}, decode)
+            return source
+        return (await self._db._describe(cast(str, cast("type[Model]", source).__table__)))[0]
+
+    async def _write(self, operation: str, payload: dict[str, object], decode: object) -> Any:
+        """Send a change. The server refuses an old identity before it changes anything, so one more try is safe."""
+        await self._db._transport._begin()
+        source = self._source
+        if isinstance(source, Described):
+            return await self._db._send(operation, {"table_id": source.id, **payload}, decode)
         model = cast("type[Model]", source)
         name = cast(str, model.__table__)
-        table, known = self._db._describe(name)
+        table, known = await self._db._describe(name)
         matched(model, table)
         try:
-            return self._db._send(operation, {"table_id": table.id, **payload}, decode)
+            return await self._db._send(operation, {"table_id": table.id, **payload}, decode)
         except (NotFoundError, ValidationError, ProtocolError) as error:
             if not known:
                 raise
             # When the model no longer fits the table, that says so better than the server can.
-            now, _ = self._db._describe(name, fresh=True)
+            now, _ = await self._db._describe(name, fresh=True)
             matched(model, now)
             if now.id == table.id or isinstance(error, ProtocolError):
                 raise
-        return self._db._send(operation, {"table_id": now.id, **payload}, decode)
+        return await self._db._send(operation, {"table_id": now.id, **payload}, decode)
 
-    def insert(self, *rows: R) -> None:
-        """Add these rows. All of them are saved, or none."""
+    async def _insert(self, rows: tuple[R, ...]) -> None:
         if not rows:
             raise ValidationError("insert() needs a row. Write insert(Order(...)).")
         if len(rows) == 1 and isinstance(rows[0], list | tuple):
             raise ValidationError("insert() takes rows, not a list. Write insert_many(rows).")
-        self.insert_many(rows)
+        await self._insert_many(rows)
 
-    def insert_many(self, rows: Iterable[R]) -> int:
-        """Add up to 10,000 rows in one step, and return how many. All of them are saved, or none."""
+    async def _insert_many(self, rows: Iterable[R]) -> int:
         batch: list[object] = []
         try:
             iterator = iter(rows)
@@ -217,23 +215,22 @@ class Table(Query[R], Generic[R]):
             batch.append(row)
         if not batch:
             return 0
-        names, values = columns_of(batch, self._shape, self._own_scope().slots)
+        names, values = await self._db._transport._finish(columns_of(batch, self._shape, self._own_scope().slots))
 
         def inserted(data: object) -> int:
             if type(data) is not int or data != len(batch):
                 raise ProtocolError("The server saved another number of rows")
             return data
 
-        return cast(int, self._write("table.insert_many", {"columns": names, "values": values}, inserted))
+        return cast(int, await self._write("table.insert_many", {"columns": names, "values": values}, inserted))
 
     def _own_scope(self) -> Scope:
         source = self._source
         return source.scope if isinstance(source, Described) else model_scope(cast("type[Model]", source))
 
-    def upsert(self, row: R) -> None:
-        """Add a row, or replace the one with the same key."""
-        names, values = columns_of((row,), self._shape, self._own_scope().slots)
-        self._write("table.upsert", {"row": {name: value[0] for name, value in zip(names, values, strict=True)}}, _nothing)
+    async def _upsert(self, row: R) -> None:
+        names, values = whole(columns_of((row,), self._shape, self._own_scope().slots))
+        await self._write("table.upsert", {"row": {name: value[0] for name, value in zip(names, values, strict=True)}}, _nothing)
 
     def _key(self, key: object) -> object:
         source = self._source
@@ -243,8 +240,7 @@ class Table(Query[R], Generic[R]):
         slot = self._own_scope().slots[self._own_scope().named[name]]
         return encoded(name, slot.type, False, (key,))[0]
 
-    def get(self, key: str | int) -> R | None:
-        """The row with this key, or None."""
+    async def _get(self, key: str | int) -> R | None:
         slots, shape = self._own_scope().slots, self._shape
 
         def row(data: object) -> object:
@@ -256,24 +252,21 @@ class Table(Query[R], Generic[R]):
             columns = [decoded(slot.type, slot.empty is not None, [data[slot.name]], slot.type) for slot in slots]
             return objects(shape, [slot.name for slot in slots], columns, 1)[0]
 
-        return cast("R | None", self._write("table.get", {"key": self._key(key)}, row))
+        return cast("R | None", await self._write("table.get", {"key": self._key(key)}, row))
 
-    def update(self, key: str | int, values: Mapping[str, Value]) -> bool:
-        """Change these columns of the row with this key. False when there is none."""
+    async def _update(self, key: str | int, values: Mapping[str, Value]) -> bool:
         slots = {slot.name: slot for slot in self._own_scope().slots}
         for name in values:
             if name not in slots:
                 raise ValidationError(f'The table has no column "{name}". It has: {", ".join(slots)}.')
         made = {name: encoded(name, slots[name].type, slots[name].empty is not None, (value,))[0]
                 for name, value in values.items()}
-        return cast(bool, self._write("table.update", {"key": self._key(key), "values": made}, _yes_or_no))
+        return cast(bool, await self._write("table.update", {"key": self._key(key), "values": made}, _yes_or_no))
 
-    def delete(self, key: str | int) -> bool:
-        """Delete the row with this key. False when there is none."""
-        return cast(bool, self._write("table.delete", {"key": self._key(key)}, _yes_or_no))
+    async def _delete(self, key: str | int) -> bool:
+        return cast(bool, await self._write("table.delete", {"key": self._key(key)}, _yes_or_no))
 
-    def load(self, path: str, *, format: FileFormat | None = None, bad_rows: Literal["stop", "skip"] = "stop") -> Loaded:
-        """Add the rows of files in a bucket. Files that were loaded before are left out."""
+    def _load(self, path: str, format: str | None, bad_rows: str) -> Coroutine[object, object, Loaded]:
         self._olap("load()")
         if bad_rows not in ("stop", "skip") and bad_rows_option(bad_rows):
             raise QueryError('load() can\'t keep bad rows in a table. Write bad_rows="skip", and look at them with '
@@ -286,10 +279,9 @@ class Table(Query[R], Generic[R]):
                 raise ProtocolError("The server didn't say what it loaded")
             return Loaded(*(decode_count(data[name]) for name in ("files", "rows", "bad_rows")))
 
-        return cast(Loaded, self._write("table.load", payload, loaded))
+        return self._write("table.load", payload, loaded)
 
-    def export(self, path: str) -> int:
-        """Write the rows, as they are at one moment, as Parquet files to an empty folder. Gives their number."""
+    def _export(self, path: str) -> Coroutine[object, object, int]:
         self._olap("export()")
         if not isinstance(path, str) or not path:
             raise ValidationError('export() needs a folder. Write export("s3://bucket/folder").')
@@ -299,30 +291,139 @@ class Table(Query[R], Generic[R]):
                 raise ProtocolError("The server didn't say what it exported")
             return decode_count(data["rows"])
 
-        return cast(int, self._write("table.export", {"path": path}, exported))
+        return self._write("table.export", {"path": path}, exported)
 
-    def drop(self) -> None:
-        """Delete the table with all its rows."""
-        self._db._send("table.drop", {"table_id": self._described().id}, _nothing)
+    async def _change(self, operation: str, decode: object, **payload: object) -> None:
+        """Send a change of the table itself."""
+        await self._db._send(operation, {"table_id": (await self._described()).id, **payload}, decode)
         self._db._forget()
 
-    def add_column(self, column: Column[object] | Expression[object]) -> None:
-        """Add a column that the model already has: add_column(Order.note). The old rows have it empty."""
+    def _add_column(self, column: object) -> Coroutine[object, object, None]:
         if not isinstance(column, Expression) or column._fn != "ref" or column._name is None or column._type is None:
             raise QueryError("add_column() takes a column of a model. Write add_column(Order.note).")
         if not column._says:
             raise QueryError(f'"{column._name}" needs to accept empty values, because the old rows have none. Write '
                              f"{column._name}: Column[... | None] = column(default=None).")
-        self._db._send("table.add_column", {"table_id": self._described().id,
-                                            "column": [column._name, column._type.wire + "?"]}, described)
-        self._db._forget()
+        return self._change("table.add_column", described, column=[column._name, column._type.wire + "?"])
+
+    def _drop_column(self, name: str) -> Coroutine[object, object, None]:
+        self._olap("drop_column()")
+        return self._change("table.drop_column", described, column=validate_identifier(name))
+
+
+class Table(_Rows[R], Query[R]):
+    """A table of the database. Ask it questions as any query, or change its rows."""
+
+    __slots__ = ()
+
+    def describe(self) -> TableInfo:
+        """What the server says about the table: its id, its key and the type of each column.
+
+        A table opened without a model keeps what it was when you opened it. Open it again after add_column().
+        """
+        return run(self._describe())
+
+    def insert(self, *rows: R) -> None:
+        """Add these rows. All of them are saved, or none."""
+        run(self._insert(rows))
+
+    def insert_many(self, rows: Iterable[R]) -> int:
+        """Add up to 10,000 rows in one step, and return how many. All of them are saved, or none."""
+        return run(self._insert_many(rows))
+
+    def upsert(self, row: R) -> None:
+        """Add a row, or replace the one with the same key."""
+        run(self._upsert(row))
+
+    def get(self, key: str | int) -> R | None:
+        """The row with this key, or None."""
+        return run(self._get(key))
+
+    def update(self, key: str | int, values: Mapping[str, Value]) -> bool:
+        """Change these columns of the row with this key. False when there is none."""
+        return run(self._update(key, values))
+
+    def delete(self, key: str | int) -> bool:
+        """Delete the row with this key. False when there is none."""
+        return run(self._delete(key))
+
+    def load(self, path: str, *, format: FileFormat | None = None, bad_rows: Literal["stop", "skip"] = "stop") -> Loaded:
+        """Add the rows of files in a bucket. Files that were loaded before are left out."""
+        return run(self._load(path, format, bad_rows))
+
+    def export(self, path: str) -> int:
+        """Write the rows, as they are at one moment, as Parquet files to an empty folder. Gives their number."""
+        return run(self._export(path))
+
+    def drop(self) -> None:
+        """Delete the table with all its rows."""
+        run(self._change("table.drop", _nothing))
+
+    def add_column(self, column: Column[object] | Expression[object]) -> None:
+        """Add a column that the model already has: add_column(Order.note). The old rows have it empty."""
+        run(self._add_column(column))
 
     def drop_column(self, name: str) -> None:
         """Delete a column with its values. Take it out of the model too."""
-        self._olap("drop_column()")
-        self._db._send("table.drop_column", {"table_id": self._described().id, "column": validate_identifier(name)},
-                       described)
-        self._db._forget()
+        run(self._drop_column(name))
+
+
+class AsyncTable(_Rows[R], AsyncQuery[R]):
+    """A table of an AsyncDatabase. Ask it questions as any query, or change its rows. Both are awaited."""
+
+    __slots__ = ()
+
+    async def describe(self) -> TableInfo:
+        """What the server says about the table: its id, its key and the type of each column.
+
+        A table opened without a model keeps what it was when you opened it. Open it again after add_column().
+        """
+        return await self._describe()
+
+    async def insert(self, *rows: R) -> None:
+        """Add these rows. All of them are saved, or none."""
+        await self._insert(rows)
+
+    async def insert_many(self, rows: Iterable[R]) -> int:
+        """Add up to 10,000 rows in one step, and return how many. All of them are saved, or none."""
+        return await self._insert_many(rows)
+
+    async def upsert(self, row: R) -> None:
+        """Add a row, or replace the one with the same key."""
+        await self._upsert(row)
+
+    async def get(self, key: str | int) -> R | None:
+        """The row with this key, or None."""
+        return await self._get(key)
+
+    async def update(self, key: str | int, values: Mapping[str, Value]) -> bool:
+        """Change these columns of the row with this key. False when there is none."""
+        return await self._update(key, values)
+
+    async def delete(self, key: str | int) -> bool:
+        """Delete the row with this key. False when there is none."""
+        return await self._delete(key)
+
+    def load(self, path: str, *, format: FileFormat | None = None,
+             bad_rows: Literal["stop", "skip"] = "stop") -> Wait[Loaded]:
+        """Add the rows of files in a bucket. Files that were loaded before are left out."""
+        return self._load(path, format, bad_rows)
+
+    def export(self, path: str) -> Wait[int]:
+        """Write the rows, as they are at one moment, as Parquet files to an empty folder. Gives their number."""
+        return self._export(path)
+
+    async def drop(self) -> None:
+        """Delete the table with all its rows."""
+        await self._change("table.drop", _nothing)
+
+    def add_column(self, column: Column[object] | Expression[object]) -> Wait[None]:
+        """Add a column that the model already has: add_column(Order.note). The old rows have it empty."""
+        return self._add_column(column)
+
+    def drop_column(self, name: str) -> Wait[None]:
+        """Delete a column with its values. Take it out of the model too."""
+        return self._drop_column(name)
 
 
 def _nothing(data: object) -> None:
@@ -341,5 +442,6 @@ def wire_columns(model: type[Model]) -> Sequence[list[str]]:
 
 
 if not TYPE_CHECKING:
-    on_user_line(Table)
+    for _kind in (_Rows, Table, AsyncTable):
+        on_user_line(_kind)
 
