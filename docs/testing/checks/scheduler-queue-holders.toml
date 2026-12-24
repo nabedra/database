@@ -1,0 +1,14 @@
+# Where accepted work is until the bucket knows how it ended (specs/scheduler/QueueHolders.tla): on three
+# machines or on all of fewer, with leaders that change, machines that go, return and join, and at most two
+# holders lost at once. It replaced QueueReady.tla, where every ready machine had every request.
+id = "scheduler-queue-holders"
+module = "scheduler"
+kinds = ["T"]
+guarantees = ["OLAP-G07"]
+scenarios = ["R03"]
+tiers = ["T1"]
+command = ["python3", "scripts/testing/tla_check.py", "specs/scheduler", "QueueHolders"]
+cwd = "."
+timeout_s = 1800
+needs = ["tlc"]
+result_parser = "tlc"

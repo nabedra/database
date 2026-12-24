@@ -4,7 +4,7 @@
 Each container has the server binary, the CLI and access to the bucket, and nothing else. Queries
 run all the time from the first machine, and none may fail. Needs Docker and a nabedra-db built with
 the feature test-hooks.
-Containers and the network are called ndb-1e-* and are gone at the end.
+Containers and the network are called ndb-1e-*, or what NABEDRA_TEST_CONTAINERS says, and are gone at the end.
 """
 import argparse
 import base64
@@ -27,7 +27,7 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 IMAGE = 'python:3.13-slim-trixie'
 RUSTFS = 'rustfs/rustfs@sha256:d56a18b722567850f35bb11f9767d145809e5a98548d4fd3b20fd77318db8774'
-PREFIX = 'ndb-1e-'
+PREFIX = os.environ.get('NABEDRA_TEST_CONTAINERS', 'ndb-1e-')
 NETWORK = PREFIX + 'net'
 # The bucket has a network of its own, so that what a machine reads from it can be told apart.
 BUCKET_NETWORK = PREFIX + 'z-bucket'
@@ -35,8 +35,8 @@ STORE_KEY, STORE_SECRET = 'fixture' + secrets.token_hex(6), secrets.token_hex(20
 BUCKET = 'machines'
 CONFIG = 'nabedra-database.json'
 FILES = (CONFIG, 'nabedra-database.auth.json', 'nabedra-database.key')
-# A machine that did a part of the test query has read at least one of its 16 files, of 0.6 MB each.
-PART_BYTES = 500_000
+# Where a machine keeps the parts of files that it read. One that did a part of a query has some.
+KEPT = '/root/nabedra-database.data/*/files'
 
 # Runs in the first machine. It never retries, so a query that fails is seen.
 QUERIES = r'''
@@ -51,11 +51,9 @@ class Part(Model, table='rows', key='id'):
 if sys.argv[1] == 'load':
     import random
     table = db.create_table(Part)
-    for part in range(16):
-        rows = [Part(id=part * 3_000 + n, part=part, text=random.randbytes(192).hex()) for n in range(3_000)]
-        began = time.time()
-        table.insert_many(rows)
-        print(part, round(time.time() - began, 1), file=sys.stderr, flush=True)
+    # So many files that each of 25 machines is the home of some.
+    for first in range(0, 48_000, 200):
+        table.insert_many([Part(id=n, part=n // 3_000, text=random.randbytes(192).hex()) for n in range(first, first + 200)])
     print('loaded')
     sys.exit()
 table = db.table(Part)
@@ -251,8 +249,12 @@ int clock_gettime(clockid_t which, struct timespec *now) {
 
 # Runs next to a machine and counts what it asks the bucket: every request begins a packet.
 COUNT = r'''
-import json, os, re, socket, sys, time
+import ctypes, json, os, re, socket, struct, sys, time
 line = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(3))
+# The kernel gives it only what goes out and has more than a header, so that none is lost when much comes in.
+rules = [(0x28, 0, 0, 0xfffff004), (0x15, 0, 3, 4), (0x80, 0, 0, 0), (0x25, 0, 1, 90), (6, 0, 0, 65535), (6, 0, 0, 0)]
+rules = ctypes.create_string_buffer(b''.join(struct.pack('HBBI', *rule) for rule in rules))
+line.setsockopt(socket.SOL_SOCKET, 26, struct.pack('HL', 6, ctypes.addressof(rules)))
 line.bind(('eth1', 0))  # The network of the bucket.
 line.settimeout(0.5)
 began, seen = time.time(), []
@@ -299,6 +301,8 @@ class Machine:
     # What goes before the command that starts a server.
     serve = ''
     clock = None
+    # What else docker is told about each machine.
+    more = ()
 
     def __init__(self, name, binary, *, access=True, tells=()):
         self.name = PREFIX + name
@@ -309,12 +313,12 @@ class Machine:
             '--memory', '3g', '--cpus', '2',
             '-v', f'{binary}:/usr/local/bin/nabedra-db:ro',
             '-v', f'{ROOT}/orm/python/src/nabedra:/opt/nabedra/nabedra:ro',
-            *(('-v', f'{Machine.clock}:/opt/clock.so:ro') if Machine.clock else ()),
+            *(('-v', f'{Machine.clock}:/opt/clock.so:ro') if Machine.clock else ()), *Machine.more,
             '-w', '/root', '-e', 'PYTHONPATH=/opt/nabedra', '-e', 'PYTHONDONTWRITEBYTECODE=1',
             '-e', f'AWS_ENDPOINT_URL=http://{PREFIX}store:9000', '-e', 'AWS_REGION=us-east-1',
             '-e', f'AWS_ACCESS_KEY_ID={STORE_KEY}', '-e', f'AWS_SECRET_ACCESS_KEY={secret}',
-            # Only the test-hooks build sends a table this small to other machines, each file by itself.
-            '-e', 'NABEDRA_TEST_OLAP_PIECE_BYTES=1',
+            # Only the test-hooks build sends a table this small to other machines, a megabyte in each job.
+            '-e', 'NABEDRA_TEST_OLAP_PIECE_BYTES=1000000',
             *(part for name, value in dict(tells).items() for part in ('-e', f'{name}={value}')),
             '-e', 'AWS_EC2_METADATA_DISABLED=true', '-e', 'NABEDRA_S3_FORCE_PATH_STYLE=true', IMAGE, 'sleep', 'infinity')
         run('docker', 'network', 'connect', BUCKET_NETWORK, self.name)
@@ -338,12 +342,6 @@ class Machine:
 
     def log(self, name='serve.log'):
         return self.shell(f'cat {name} 2>/dev/null', check=False).stdout
-
-    def received(self):
-        """Bytes that came from the bucket."""
-        for line in self.shell('cat /proc/net/dev').stdout.splitlines():
-            if 'eth1:' in line:
-                return int(line.split(':')[1].split()[0])
 
     def files(self):
         return set(self.shell('ls -A').stdout.split()) & set(FILES)
@@ -392,9 +390,9 @@ class Journey:
 
     def works(self, machine, began, within=30):
         """Seconds until the machine has done a part of a query."""
-        start = machine.received()
+        machine.shell(f'rm -f {KEPT}/*')
         while time.time() - began < within + 15:
-            if machine.received() - start > PART_BYTES:
+            if machine.shell(f'ls {KEPT}', check=False).stdout.strip():
                 return round(time.time() - began, 1)
             time.sleep(0.2)
         return None
@@ -441,9 +439,12 @@ class Journey:
         self.record('first machine is ready', True, seconds=round(time.time() - began, 1))
         self.secrets |= set(json.loads(self.first.shell('cat nabedra-database.auth.json').stdout).values())
         self.share_secrets(self.first)
-        self.first.python(QUERIES, 'load')
+        self.load()
         self.first.python(WATCH, log='watch.log')
         self.first.python(QUERIES, 'query', log='queries.log')
+
+    def load(self):
+        self.first.python(QUERIES, 'load')
 
     def grow(self):
         self.machines, self.used = [self.first], None
@@ -491,6 +492,8 @@ class Journey:
         """Nobody asks for anything. The machines stay a cluster and leave the bucket alone."""
         self.first.shell('touch /tmp/stop-queries')
         seconds = self.options.idle_seconds
+        for machine in self.machines:
+            machine.shell(f'rm -f {KEPT}/*')
         asked = self.counted(self.one_answer)
         self.record('the counter sees what a query reads', sum(map(len, asked)) >= 16, requests=[len(a) for a in asked])
         # The machine that led gives the lease back when it has cleaned up.

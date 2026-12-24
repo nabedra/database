@@ -1,0 +1,17 @@
+id = "olap-file-homes"
+module = "olap"
+kinds = ["R"]
+guarantees = ["OLAP-G11"]
+scenarios = ["R05"]
+tiers = ["T1"]
+# TPC-H at scale 1 on 3 machines, cold and warm, with restarts, damaged copies and a fourth machine: what they ask the bucket for.
+command = ["bash", "-euc", '''
+target=${CARGO_TARGET_DIR:-server/target}
+cargo build --locked --release --manifest-path server/Cargo.toml --features test-hooks --bin nabedra-db
+python3 scripts/testing/olap_copies.py --binary "$target/release/nabedra-db" --steps homes
+''']
+cwd = "."
+timeout_s = 5400
+needs = ["docker"]
+result_parser = "exit-code"
+env = { CARGO_PROFILE_RELEASE_LTO = "off", CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "16" }
