@@ -127,13 +127,11 @@ test("readRetries resend reads only", async t => {
   assert.deepEqual(fixture.seen.map(({ value }) => value.operation), ["query.count", "table.describe"])
 })
 
-test("readRetries share one deadline", async t => {
+test("a retry waits for a sign as long as the first read", async t => {
   const fixture = await peer(t)
   const { users } = await fixture.table({ readRetries: 1, timeout: 0.5 })
   fixture.replies.push([...unknown, 0.3], [200, 7, 0.35])
-  const started = performance.now()
-  await assert.rejects(users.count(), TransportError)
-  assert.ok(performance.now() - started < 650, `${performance.now() - started} ms`)
+  assert.equal(await users.count(), 7n)
   assert.equal(fixture.seen.length, 2)
 })
 

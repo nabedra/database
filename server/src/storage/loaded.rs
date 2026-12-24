@@ -5,16 +5,18 @@
 //! that is loaded every minute has a few lists, and most loads write only a short one.
 use super::{
     LoadedFiles, ObjectHash, ObjectKey, ObjectStore, Storage, StorageError, WriteCondition,
+    range_index::{MARK_BYTES, never_again, without_mark},
 };
 use std::collections::BTreeSet;
 use uuid::Uuid;
 
 pub(crate) type FileId = [u8; 16];
 
-const HEADER: &[u8; 8] = b"NDBLOAD1";
+const HEADER: &[u8; 8] = b"NDBLOAD2";
 /// Lists with more files than this stay as they are.
 const LONG_LIST: u64 = 1 << 20;
-const MAX_LIST_BYTES: usize = HEADER.len() + 2 * LONG_LIST as usize * size_of::<FileId>();
+const MAX_LIST_BYTES: usize =
+    HEADER.len() + 2 * LONG_LIST as usize * size_of::<FileId>() + MARK_BYTES;
 /// A list is joined with a new one that has at least one file for this many of its own.
 const TIMES: u64 = 4;
 
@@ -34,8 +36,7 @@ impl<B: ObjectStore> Storage<B> {
                 }
                 other => other,
             })?;
-        let (files, rest) = object
-            .bytes
+        let (files, rest) = without_mark(&object.bytes)?
             .strip_prefix(HEADER)
             .ok_or(StorageError::InvalidCatalog)?
             .as_chunks::<16>();
@@ -84,6 +85,7 @@ impl<B: ObjectStore> Storage<B> {
         files.dedup();
         let mut bytes = HEADER.to_vec();
         bytes.extend_from_slice(files.as_flattened());
+        never_again(&mut bytes);
         let hash = ObjectHash::digest(&bytes);
         let key = ObjectKey::loaded_files(table, hash.as_bytes());
         let size = bytes.len();

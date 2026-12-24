@@ -315,7 +315,7 @@ impl<'de> Deserialize<'de> for ObjectHash {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum RangeIndexLayout {
-    RangeIndexV2,
+    RangeIndexV3,
 }
 
 /// Immutable range-index root captured by a table head or reader pin.
@@ -331,7 +331,7 @@ pub struct RangeIndexHead {
 impl RangeIndexHead {
     pub(super) fn new(root: ObjectHash, totals: StoredRangeIndexTotals, key_type: KeyType) -> Self {
         Self {
-            layout: RangeIndexLayout::RangeIndexV2,
+            layout: RangeIndexLayout::RangeIndexV3,
             root,
             totals,
             key_type,

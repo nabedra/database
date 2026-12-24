@@ -5,6 +5,7 @@ _pause, _finish, _load and _afterwards: here they block the thread, and in _aio.
 """
 from __future__ import annotations
 
+from base64 import b64decode
 from collections.abc import AsyncIterator, Callable, Coroutine, Generator, Iterator, Mapping
 from http.client import HTTPException, IncompleteRead
 import importlib
@@ -50,19 +51,29 @@ _READS = frozenset({
     'table.describe', 'table.describe_id', 'table.list', 'table.list_page', 'table.get',
     'query.collect', 'query.count', 'query.explain', 'files.describe', 'table.export',
 })
+# Changes that take long. A request that was sent before changes nothing twice, so they are sent until the
+# database says what they did.
+_LONG_CHANGES = frozenset({'table.load', 'query.save'})
+# How long another machine needs at most to go on with the work of one that stopped.
+_TAKEOVER = 60.0
+# How often work may stop after it began. Work that stops its machine each time isn't sent for ever.
+_MOST_STOPS = 10
 _TABLE_PAGE_SIZE = 100
 _MAX_TABLE_PAGE_SIZE = 1000
 _ERROR_STATUS = {
     'validation_error': 400, 'unsupported_operation': 400, 'unauthorized': 401,
     'not_found': 404, 'conflict': 409, 'limit_exceeded': 413, 'overloaded': 429,
-    'storage_unavailable': 503, 'outcome_unknown': 503,
+    'storage_unavailable': 503, 'outcome_unknown': 503, 'interrupted': 410,
 }
 _ERROR_TYPES = {
     'validation_error': ValidationError, 'unauthorized': AuthenticationError,
     'not_found': NotFoundError, 'conflict': ConflictError,
     'limit_exceeded': LimitExceededError, 'overloaded': OverloadedError,
-    'storage_unavailable': StorageError,
+    'storage_unavailable': StorageError, 'interrupted': StorageError,
 }
+_LOST_READ = 'The database stopped answering. Nothing was changed, so ask again'
+_LOST_CHANGE = ('The database stopped answering, so nobody knows whether this was done. A save() with the same job is '
+                'safe to repeat. Look at the table before you repeat another change')
 _T = TypeVar('_T')
 _S = TypeVar('_S')
 _MAX_READ_RETRIES = 10
@@ -192,8 +203,9 @@ class _Transport:
     _Transport(api_url: str, token: str, *, timeout: float = 30.0,
                ca_file: str | None = None)
 
-    Each instance owns its opener and verified TLS context. Timeout applies to
-    blocking socket I/O, not cancellation or a server transaction deadline.
+    Each instance owns its opener and verified TLS context. Timeout is how long
+    the server may say nothing. It gives a sign every 5 seconds while it works,
+    so work itself has no limit.
     Without a configured proxy for the URL scheme, the opener keeps a few idle
     HTTP/1.1 connections for reuse; it never resends a request.
     """
@@ -311,38 +323,72 @@ class _Transport:
 
         With read_retries, a read that fails with TransportError,
         OverloadedError or StorageError is sent again with a new request ID,
-        after a jittered exponential backoff. All attempts share one deadline,
-        the transport timeout from the first attempt: each attempt's socket
-        timeout is the time left, and once the deadline passes the last error
-        is raised. Mutations are never resent.
+        after a jittered exponential backoff, for the transport timeout after
+        the first failure.
+
+        A change is sent again only when that can't do it twice: as a new
+        request when the server says that nothing of it was done, and save and
+        load as the same request when their answer is lost.
         """
-        if operation in _MUTATIONS or not self._read_retries:
-            return await self._request_once(operation, payload, decode=decode)
-        deadline = time.monotonic() + self._timeout
+        if operation in _MUTATIONS:
+            return await self._change(operation, payload, decode)
+        end = None
         for attempt in range(self._read_retries + 1):
             try:
-                return await self._request_once(operation, payload, decode=decode,
-                                                timeout=max(deadline - time.monotonic(), 0.001))
+                return await self._request_once(operation, payload, decode=decode)
             except _RETRYABLE_READ_ERRORS:
                 delay = random.uniform(0, min(_RETRY_CAP, _RETRY_BASE * 2 ** attempt))
-                if attempt == self._read_retries or time.monotonic() + delay >= deadline:
+                end = end or time.monotonic() + self._timeout
+                if attempt == self._read_retries or time.monotonic() + delay >= end:
                     raise
                 await self._pause(delay)
-                if time.monotonic() >= deadline:
+                if time.monotonic() >= end:
                     raise
         raise AssertionError('A read makes at least one attempt')
 
+    async def _change(self, operation: str, payload: dict, decode: Callable[[object], object] | None) -> Any:
+        request_id, attempt, stops, end = str(uuid.uuid4()), 0, 0, None
+        uncertain: UnknownOutcomeError | None = None
+        delay = 0.0
+        while True:
+            try:
+                if attempt:
+                    await self._pause(delay)
+                return await self._request_once(operation, payload, decode=decode, request_id=request_id)
+            except self._cancelled as stopped:
+                if uncertain is not None and stopped.__cause__ is None:
+                    raise stopped from uncertain
+                raise
+            except NabedraError as error:
+                if error.code == 'interrupted' and error.outcome == 'not_applied':
+                    request_id = str(uuid.uuid4())
+                    uncertain = None
+                elif operation in _LONG_CHANGES and isinstance(error, UnknownOutcomeError):
+                    uncertain = error
+                elif uncertain is not None and isinstance(error, TransportError):
+                    raise uncertain from error
+                else:
+                    raise
+                # The beginning of an answer says that somebody did the work until then.
+                began = error.status_code == 200
+                stops += began
+                if end is None or began:
+                    end, attempt = time.monotonic() + max(self._timeout, _TAKEOVER), 0
+                delay = random.uniform(0, min(_RETRY_CAP, _RETRY_BASE * 2 ** attempt))
+                if stops > _MOST_STOPS or time.monotonic() + delay >= end:
+                    raise
+            attempt += 1
+
     async def _request_once(self, operation: str, payload: dict, *,
                             decode: Callable[[object], object] | None = None,
-                            timeout: float | None = None) -> Any:
+                            request_id: str | None = None) -> Any:
         """POST one v0 operation once and return data, or the exact decode(data) result.
 
         A decoder can be a generator, which yields between two columns of a
         large result. Decoders must validate server data and raise ValidationError,
         LimitExceededError or ProtocolError for invalid results. Those failures
         become ProtocolError for reads and UnknownOutcomeError for mutations.
-        Other decoder exceptions propagate as programming errors. Never retry;
-        request IDs identify one queued operation and are never automatically resubmitted.
+        Other decoder exceptions propagate as programming errors. The caller handles retries.
         All raised transport/server failures retain the client's request ID and
         HTTP status when available. Successful results are returned unwrapped.
         """
@@ -352,7 +398,7 @@ class _Transport:
             raise ValidationError('Operation payload must be a dictionary')
         if decode is not None and not callable(decode):
             raise ValidationError('Result decoder must be callable')
-        request_id = str(uuid.uuid4())
+        request_id = request_id or str(uuid.uuid4())
         try:
             body = await self._finish(_encoded({'request_id': request_id, 'operation': operation, 'payload': payload}))
         except (ValueError, TypeError, UnicodeError, RecursionError):
@@ -373,8 +419,7 @@ class _Transport:
             return error_type(message, request_id=request_id, status_code=answer.status)
 
         try:
-            await self._exchange(answer, 'POST', '/v1/operations', body, headers,
-                                 self._timeout if timeout is None else timeout)
+            await self._exchange(answer, 'POST', '/v1/operations', body, headers, self._timeout)
         except self._cancelled as stopped:
             if mutation and answer.sent:
                 raise stopped from failure('It was cancelled after it was sent, so it may have been saved')
@@ -382,7 +427,7 @@ class _Transport:
         except (OSError, URLError, IncompleteRead):
             # RemoteDisconnected is also an OSError; a lost response is not
             # evidence that the peer sent malformed HTTP.
-            raise failure('Response lost during HTTP I/O', network=True) from None
+            raise failure(_LOST_CHANGE if mutation else _LOST_READ, network=True) from None
         except HTTPException:
             raise failure('Malformed HTTP response') from None
         status, raw = answer.status, answer.raw
@@ -411,10 +456,17 @@ class _Transport:
             raise failure('Malformed response JSON') from None
         if not isinstance(envelope, dict):
             raise failure('Invalid response envelope')
-        if status == 200:
+        # An answer that took long began before anybody knew whether it is an error.
+        late_error = status == 200 and set(envelope) == {'request_id', 'error'}
+        if status == 200 and not late_error:
             if set(envelope) != {'request_id', 'data'} or envelope['request_id'] != request_id:
                 raise failure('Invalid success envelope or request ID')
             data = envelope['data']
+            if operation == 'query.collect' and isinstance(data, dict) and data.keys() == {'arrow', 'next'}:
+                try:
+                    data = (b64decode(data['arrow'], validate=True), data['next'])
+                except (ValueError, TypeError):
+                    raise failure('Invalid Arrow data') from None
             if decode is None:
                 return data
             try:
@@ -422,7 +474,7 @@ class _Transport:
                 return await self._finish(made) if isinstance(made, GeneratorType) else made
             except (ValidationError, LimitExceededError, ProtocolError) as error:
                 raise failure(str(error)) from None
-        if type(status) is not int or not 400 <= status <= 599:
+        if not late_error and (type(status) is not int or not 400 <= status <= 599):
             raise failure('Invalid response status')
         if set(envelope) != {'request_id', 'error'}:
             raise failure('Invalid error envelope')
@@ -435,6 +487,8 @@ class _Transport:
                 or error['outcome'] not in ('not_applied', 'unknown')):
             raise failure('Invalid error details')
         code, outcome = error['code'], error['outcome']
+        if late_error:
+            status = _ERROR_STATUS.get(code, 500)
         if _ERROR_STATUS.get(code, 500) != status or (code == 'outcome_unknown' and outcome != 'unknown'):
             raise failure('Error code/status/outcome mismatch')
         raise _server_error(code, error['message'], outcome, read=not mutation,
@@ -461,7 +515,7 @@ class _Transport:
                 raise stopped from failure('It was cancelled after it was sent, so it may have been accepted')
             raise
         except (OSError, URLError, IncompleteRead):
-            raise failure('Response lost during HTTP I/O', network=True) from None
+            raise failure(_LOST_CHANGE if mutation else _LOST_READ, network=True) from None
         except HTTPException:
             raise failure('Malformed HTTP response') from None
         status, raw = answer.status, answer.raw
@@ -648,11 +702,14 @@ class _Database:
                  mode: Literal['olap', 'oltp'] = 'oltp', timeout: float = 30.0,
                  ca_file: str | None = None, database: str | None = None,
                  api_url: str | None = None, read_retries: int = 0) -> None:
-        """read_retries (0 to 10, default 0) sends table discovery, get,
+        """timeout is how many seconds the server may say nothing. Work that
+        goes on has no limit, because the server gives a sign every 5 seconds.
+
+        read_retries (0 to 10, default 0) sends table discovery, get,
         collect, count and explain again, as new requests, after TransportError,
-        OverloadedError or StorageError, with jittered backoff. All attempts
-        share one deadline, timeout seconds after the first one starts. Writes,
-        submit, receipt polls and streams are never retried by this option.
+        OverloadedError or StorageError, with jittered backoff, for timeout
+        seconds after the first failure. Writes, submit, receipt polls and
+        streams are never retried by this option.
         """
         if not isinstance(mode, str) or mode not in ('olap', 'oltp'):
             raise ValidationError('Mode must be olap or oltp')

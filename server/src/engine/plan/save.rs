@@ -173,15 +173,17 @@ pub(crate) enum Made {
         shards: Vec<IndexedShard>,
         rows: u64,
     },
-    /// Nothing while they are being written.
-    Sorted(Option<Sorted>),
+    Sorted {
+        rows: u64,
+        /// Nothing while they are being written.
+        sorted: Option<Sorted>,
+    },
 }
 
 impl Made {
     pub(crate) fn rows(&self) -> u64 {
         match self {
-            Self::Files { rows, .. } => *rows,
-            Self::Sorted(sorted) => sorted.as_ref().map_or(0, |sorted| sorted.kept.count()),
+            Self::Files { rows, .. } | Self::Sorted { rows, .. } => *rows,
         }
     }
 }
@@ -243,7 +245,10 @@ impl<S> Asked<'_, S> {
             if meets {
                 let kept = keep(&mut running, &fit, &site.pool)?;
                 running.outlive_job()?;
-                return Ok(Made::Sorted(Some(Sorted { fit, kept, running })));
+                return Ok(Made::Sorted {
+                    rows: kept.count(),
+                    sorted: Some(Sorted { fit, kept, running }),
+                });
             }
             let budget = Arc::clone(&running.budget);
             let mut sender = Sender::new(&store, handle, fit.table.id, to, &budget, 0)?;
@@ -614,7 +619,8 @@ pub(crate) struct Change {
 }
 
 impl Sorted {
-    /// Writes the rows together with those of the files whose keys they are between.
+    /// Writes the rows together with those of the files whose keys they are between. They are given back
+    /// also when that fails.
     pub(crate) async fn meet<B: ObjectStore + 'static, S: Store<B>>(
         self,
         store: &S,
@@ -622,13 +628,13 @@ impl Sorted {
         shards: Vec<IndexedShard>,
         equal: Equal,
         to: To,
-    ) -> Result<(Self, Vec<Change>), ProtocolError> {
+    ) -> Result<(Self, Result<Vec<Change>, ProtocolError>), ProtocolError> {
         let (request, bytes) = (pool.request_id(), pool.resources().task_memory_limit_bytes);
         let (store, handle) = (store.clone(), tokio::runtime::Handle::current());
         // The rows have memory of their own, so the files are written in that of this job.
         let budget = Budget::of_job(pool, bytes, pool.resources().max_threads);
         pool.submit_request(request, 1, bytes, move |_, runtime| {
-            let changes = self.write(&store, runtime, handle, &budget, &shards, equal, to)?;
+            let changes = self.write(&store, runtime, handle, &budget, &shards, equal, to);
             Ok((self, changes))
         })
         .await?

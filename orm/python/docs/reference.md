@@ -96,13 +96,19 @@ It covers table discovery, including each membership page, `get`, and what a
 query asks for: rows, `count` and `explain`. It
 retries them only after `TransportError`, `OverloadedError` or `StorageError`.
 Each retry is a new request with a new request ID, after a random backoff that
-doubles up to 2 seconds. The client starts each attempt within the shared
-`timeout` budget and gives it the remaining time as a socket timeout.
-A response that keeps arriving can finish after the budget. The client
-sends each write once. `submit()`, `receipt()`, `poll()` and `wait()` make their
+doubles up to 2 seconds. The client starts them within `timeout` after the
+first failure, and each may take as long as the server works on it. `submit()`, `receipt()`, `poll()` and `wait()` make their
 own exchanges without these retries, and streams keep their own retries,
 which resend the same stream request. With the default of 0, every failure
 reaches your code.
+
+A write is sent once, with two exceptions that are always done by the client:
+
+- `save()` and `load()` are sent again with the same identity when the connection or a machine is lost. The
+  server does them once, and a repeat waits for the work that still runs. The client goes on for
+  `timeout` or 60 seconds, whichever is more, and then raises `UnknownOutcomeError`.
+- A write is sent again when the server says that its machine stopped before anything was changed.
+  If that lasts as long, it raises `StorageError` with the code `interrupted`.
 
 ### AsyncDatabase
 
@@ -145,9 +151,9 @@ db = Database(
 
 `ca_file` adds trust roots and does not disable verification. It defaults to
 `None`. `timeout` accepts a positive finite `int` or `float`, excluding `bool`,
-and defaults to 30 seconds. It bounds each blocking socket wait. A slowly
-arriving response can exceed that time and accepted work can continue after
-the caller stops waiting. The client follows no redirects.
+and defaults to 30 seconds. It is how long the server may be silent. While it works on a
+long query, `save()`, `load()` or `export()`, it says so every 5 seconds, so these take as long as they
+need. Accepted work can continue after the caller stops waiting. The client follows no redirects.
 
 ## Command line
 

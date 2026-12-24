@@ -31,8 +31,8 @@ export interface DatabaseOptions {
   apiUrl?: string | null
   /**
    * Send reads again, as new requests, after TransportError, OverloadedError or StorageError, up to this many
-   * times (0 to 10, default 0), with jittered backoff. All attempts share one deadline, `timeout` seconds after the
-   * first one starts. Writes, submit, receipt polls and streams are never retried by this option.
+   * times (0 to 10, default 0), with jittered backoff. Retries start within `timeout` seconds of the
+   * first failure. Writes, submit, receipt polls and streams are never retried by this option.
    */
   readRetries?: number
 }

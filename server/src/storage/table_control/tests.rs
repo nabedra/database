@@ -1728,7 +1728,8 @@ async fn saturated_head_revision_preserves_commits_replay_and_fencing() {
     let base = store.load_table_head(table).await.unwrap();
     let base_decision = base.decision_head();
     let base_nonce = base.head.publication_nonce;
-    let (stale, pre_pin) = mutation(&store, base, 502, 202).await;
+    let (_, pre_pin) = mutation(&store, base.clone(), 502, 202).await;
+    let (stale, too_late) = mutation(&store, base, 506, 206).await;
 
     let pin = id(700);
     store.pin_table_reader(table, fence(1), pin).await.unwrap();
@@ -1737,10 +1738,14 @@ async fn saturated_head_revision_preserves_commits_replay_and_fencing() {
     assert_eq!(base.revision(), u64::MAX);
     assert_eq!(base.decision_head(), base_decision);
     assert_ne!(base.head.publication_nonce, base_nonce);
+    // Readers that came and went change nothing for a write. Another write does.
+    assert!(matches!(pre_pin.publish(&store, budget()).await.unwrap(),
+        PublicationOutcome::Terminal(d) if d.parent == base_decision && d.revision == u64::MAX));
     assert_eq!(
-        pre_pin.publish(&store, budget()).await.unwrap(),
+        too_late.publish(&store, budget()).await.unwrap(),
         PublicationOutcome::NeedsRecompute
     );
+    let base = store.load_table_head(table).await.unwrap();
     assert_eq!(
         store.replay_table_request(&stale, budget()).await.unwrap(),
         None

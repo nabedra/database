@@ -6,8 +6,9 @@ Here is what fewer programs need. The examples go on with its `db`, `orders` and
 ## Options of a connection
 
 `new Database(url, { token, mode, timeout, caFile, database, readRetries })` sends
-nothing until you use it. `timeout` is in seconds, 30 without one, and bounds each
-wait for the server. `database` names one of several behind an application
+nothing until you use it. `timeout` is in seconds, 30 without one, and is how long the
+server may be silent. While it works on a long query, `save()`, `load()` or `export()`, it says
+so every 5 seconds, so these take as long as they need. `database` names one of several behind an application
 endpoint. `DB` is another name for `Database`.
 
 All requests share up to 24 connections, and the others wait for their turn. One that waits longer than
@@ -20,7 +21,16 @@ joined with each other, so take both from the same one.
 
 ## Uncertain writes
 
-The client never sends a write twice. When it can't read or trust the answer
+A write is sent once, with two exceptions that are always done by the client:
+
+- `save()` and `load()` are sent again with the same identity when the connection or a machine is
+  lost. The server does them once, and a repeat waits for the work that still runs. The
+  client goes on for `timeout` or 60 seconds, whichever is more, and then throws
+  `UnknownOutcomeError`.
+- A write is sent again when the server says that its machine stopped before anything was
+  changed. If that lasts as long, it throws `StorageError` with the code `interrupted`.
+
+When the client can't read or trust the answer
 of a write, it throws `UnknownOutcomeError` with the `requestId`, because the server
 may have saved it. A read never throws it: a read whose answer is lost, or that the
 server could not finish, throws `TransportError`, and you can ask again.
@@ -28,7 +38,7 @@ server could not finish, throws `TransportError`, and you can ask again.
 With `readRetries` (0 to 10, 0 without it) the client asks again by itself after a
 `TransportError`, `OverloadedError` or `StorageError`, each time as a new request and
 after a random wait. It does so for lists of tables, `get`, `collect`, `count` and
-`explain`. All attempts share one `timeout`, and then the last error is thrown.
+`explain`. New attempts begin within `timeout` after the first failure, and then the last error is thrown.
 Streams have their own retries.
 
 To follow a write to its end, send it with `submit`. It gives a receipt as soon as the

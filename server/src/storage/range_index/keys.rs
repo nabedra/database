@@ -1,14 +1,17 @@
-use super::{INVALID, IndexStore, Key, KeyRange, ObjectHash, ObjectKey, ObjectStore, StorageError};
+use super::{
+    INVALID, IndexStore, Key, KeyRange, MARK_BYTES, ObjectHash, ObjectKey, ObjectStore,
+    StorageError, never_again,
+};
 use crate::protocol::MAX_DECODED_PAYLOAD_BYTES;
 use serde::{Deserialize, Serialize};
-use std::{borrow::Cow, cmp::Ordering};
+use std::{borrow::Cow, cmp::Ordering, collections::HashSet};
 
 pub(super) const INLINE_KEY_BYTES: usize = 128;
 // A key from an admissible shard cannot exceed the decoded shard byte budget.
 pub(super) const MAX_KEY_BYTES: usize = MAX_DECODED_PAYLOAD_BYTES;
 const CHUNK_BYTES: usize = 16 * 1024;
-const CHUNK_MAGIC: &[u8] = b"NBRK\x01";
-pub(super) const MAX_KEY_OBJECT_BYTES: usize = CHUNK_MAGIC.len() + 32 + CHUNK_BYTES;
+const CHUNK_MAGIC: &[u8] = b"NBRK\x02";
+pub(super) const MAX_KEY_OBJECT_BYTES: usize = CHUNK_MAGIC.len() + 32 + CHUNK_BYTES + MARK_BYTES;
 
 pub(super) type Bound = Option<Endpoint>;
 
@@ -98,7 +101,7 @@ impl<'a> KeyBytes<'a> {
                 let data_len = (*remaining).min(CHUNK_BYTES);
                 let has_next = *remaining > CHUNK_BYTES;
                 let data_start = CHUNK_MAGIC.len() + if has_next { 32 } else { 0 };
-                let expected_len = data_start + data_len;
+                let expected_len = data_start + data_len + MARK_BYTES;
                 let key = ObjectKey::range_index_key(io.table_id, next.as_bytes());
                 let mut bytes = io.read_hashed(&key, *next, expected_len).await?;
                 if bytes.len() != expected_len || !bytes.starts_with(CHUNK_MAGIC) {
@@ -139,12 +142,13 @@ impl<B: ObjectStore> IndexStore<'_, B> {
         }
         let mut next: Option<ObjectHash> = None;
         for chunk in key.as_bytes().chunks(CHUNK_BYTES).rev() {
-            let mut bytes = Vec::with_capacity(CHUNK_MAGIC.len() + 32 + chunk.len());
+            let mut bytes = Vec::with_capacity(MAX_KEY_OBJECT_BYTES);
             bytes.extend_from_slice(CHUNK_MAGIC);
             if let Some(hash) = next {
                 bytes.extend_from_slice(hash.as_bytes());
             }
             bytes.extend_from_slice(chunk);
+            never_again(&mut bytes);
             let hash = ObjectHash::digest(&bytes);
             let key = ObjectKey::range_index_key(self.table_id, hash.as_bytes());
             self.put_hashed(&key, hash, bytes, MAX_KEY_OBJECT_BYTES)
@@ -155,6 +159,29 @@ impl<B: ObjectStore> IndexStore<'_, B> {
             len: u32::try_from(key.len()).map_err(|_| StorageError::LimitExceeded)?,
             first: next.ok_or(INVALID)?,
         })
+    }
+
+    /// Adds the names of the objects of an external key.
+    pub(super) async fn name_key(
+        &self,
+        bound: &Bound,
+        names: &mut HashSet<String>,
+    ) -> Result<(), StorageError> {
+        let Some(Endpoint::External(reference)) = bound else {
+            return Ok(());
+        };
+        let mut input = KeyBytes::external(*reference);
+        while let KeyBytes::External { next, remaining } = &input
+            && *remaining > 0
+        {
+            let key = ObjectKey::range_index_key(self.table_id, next.as_bytes());
+            // An object is part of one key only, so the rest of it is there too.
+            if !names.insert(key.as_str().into()) || *remaining <= CHUNK_BYTES {
+                break;
+            }
+            input.next(self).await?;
+        }
+        Ok(())
     }
 
     pub(super) async fn resolve(&self, bound: &Bound) -> Result<Option<Key>, StorageError> {

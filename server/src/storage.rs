@@ -171,6 +171,14 @@ impl ObjectKey {
             decision_index::hex(hash)
         ))
     }
+    /// The digits of a sum of an index that is too large for its page. The same sum has the same name
+    /// again, so these are only removed with their table.
+    pub fn range_index_count(table: Uuid, hash: &[u8; 32]) -> Self {
+        Self(format!(
+            "tables/{table}/index-counts/{}",
+            decision_index::hex(hash)
+        ))
+    }
     pub fn range_index_key(table: Uuid, hash: &[u8; 32]) -> Self {
         Self(format!(
             "tables/{table}/index-keys/{}",
@@ -305,6 +313,7 @@ impl ObjectKey {
         let hash = decision_index::parse_hex(hash).ok_or(StorageError::InvalidPath)?;
         let key = match kind {
             "index" => Self::range_index_page(table, &hash),
+            "index-counts" => Self::range_index_count(table, &hash),
             "index-keys" => Self::range_index_key(table, &hash),
             "loaded" => Self::loaded_files(table, &hash),
             _ => return Err(StorageError::InvalidPath),
