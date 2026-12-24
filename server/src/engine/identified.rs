@@ -258,8 +258,13 @@ impl<B: ObjectStore + 'static> Engine<B> {
         } else {
             None
         };
+        // Whoever supplied the pin extends it.
         let read = self.execute_read(request.operation, pin.or(owned_pin.as_ref()));
-        let result = Box::pin(read).await;
+        let result = self
+            .storage()
+            .while_pinned(owned_pin.as_ref().and_then(ReaderPin::held), Box::pin(read))
+            .await
+            .unwrap_or_else(|_| Err(crate::storage::pin_ended()));
         self.release_operation_pin(owned_pin.as_ref()).await?;
         Ok(match result {
             Ok(value) => response::encode_success(request.request_id, &value, false),
@@ -521,7 +526,8 @@ impl<B: ObjectStore + 'static> Engine<B> {
             storage.pin_table_reader(table, fence, nabedra_rt::ids::uuid_v4())
         })
         .await?;
-        let answer = Box::pin(save.save(request, body, work, binding, &pins)).await;
+        let save = Box::pin(save.save(request, body, work, binding, &pins));
+        let answer = storage.while_extending(&pins, save).await;
         for pin in &pins {
             self.release_operation_pin(Some(pin)).await.ok();
         }

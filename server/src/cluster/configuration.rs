@@ -157,8 +157,6 @@ impl<'de> Deserialize<'de> for Storage {
 record!(Timing {
     cooldown_ms: u64,
     drain_ms: u64,
-    expiry_ms: u64,
-    heartbeat_ms: u64,
     lease_ms: u64,
     max_attempts: u64,
     readiness_ms: u64,
@@ -170,8 +168,6 @@ record!(Timing {
 impl Default for Timing {
     fn default() -> Self {
         Self {
-            heartbeat_ms: 5000,
-            expiry_ms: 15000,
             readiness_ms: 300000,
             drain_ms: 300000,
             lease_ms: 15000,
@@ -378,8 +374,6 @@ impl Timing {
     fn validate_fields(&self) -> Result<(), ConfigurationError> {
         check(
             [
-                self.heartbeat_ms,
-                self.expiry_ms,
                 self.readiness_ms,
                 self.drain_ms,
                 self.lease_ms,
@@ -396,11 +390,9 @@ impl Timing {
         // Multiplication preserves strict half-lease comparison for odd leases.
         // Overflow fails closed. Future timestamp additions belong to callers.
         check(
-            self.heartbeat_ms < self.expiry_ms
-                && self
-                    .renew_ms
-                    .checked_mul(2)
-                    .is_some_and(|v| v < self.lease_ms)
+            self.renew_ms
+                .checked_mul(2)
+                .is_some_and(|v| v < self.lease_ms)
                 && self.retry_initial_ms <= self.retry_max_ms,
         )
     }

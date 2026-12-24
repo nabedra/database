@@ -6,7 +6,7 @@ mod callback;
 pub mod configuration;
 pub(crate) mod controller;
 pub(crate) mod drain;
-pub(crate) mod heartbeat;
+pub(crate) mod leading;
 pub mod machine;
 pub mod member;
 pub(crate) mod membership;
@@ -20,3 +20,6 @@ pub(crate) mod startup_config;
 pub(crate) mod startup_material;
 
 pub(crate) mod olap;
+
+#[cfg(all(test, feature = "sim"))]
+mod sim_tests;

@@ -249,7 +249,6 @@ async fn retry_refuses_backoffs_exhaustion_phase_evidence_and_reused_identity() 
                 c.nodes[0].drain = Some(crate::cluster::member::Drain {
                     id: id(103),
                     requested_at_ms: 11,
-                    ack_seq: None,
                     confirmed_idle: false,
                 });
             }
@@ -430,7 +429,6 @@ async fn late_registered_and_unregistered_draining_recovery_preserves_entire_his
         n.drain = Some(Drain {
             id: id(103),
             requested_at_ms: 11,
-            ack_seq: registered.then_some(9),
             confirmed_idle: registered,
         });
         if registered {

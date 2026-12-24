@@ -125,6 +125,8 @@ impl ExecuteResult {
 /// Clones share the mutation coordinator and injected worker pool without requiring B: Clone.
 pub struct Engine<B: ObjectStore> {
     coordinator: Arc<Coordinator<B>>,
+    /// Set for a query: what it reads with holds on to its pins.
+    reads: Option<Arc<Storage<B>>>,
     worker_pool: WorkerPool,
     partition_size: PartitionSize,
     partition_cache: Option<Arc<PartitionCache>>,
@@ -135,6 +137,7 @@ impl<B: ObjectStore> Clone for Engine<B> {
     fn clone(&self) -> Self {
         Self {
             coordinator: Arc::clone(&self.coordinator),
+            reads: self.reads.clone(),
             worker_pool: self.worker_pool.clone(),
             partition_size: self.partition_size,
             partition_cache: self.partition_cache.clone(),
@@ -153,6 +156,7 @@ impl<B: ObjectStore> Engine<B> {
     ) -> Self {
         Self {
             coordinator: Arc::new(Coordinator::new(storage)),
+            reads: None,
             worker_pool,
             partition_size,
             partition_cache: None,
@@ -243,7 +247,14 @@ impl<B: ObjectStore> Engine<B> {
         let pin = self
             .pin_operation(&operation, fence, nabedra_rt::ids::uuid_v4())
             .await?;
-        let result = self.execute_read(operation, pin.as_ref()).await;
+        let result = self
+            .storage()
+            .while_pinned(
+                pin.as_ref().and_then(crate::storage::ReaderPin::held),
+                self.execute_read(operation, pin.as_ref()),
+            )
+            .await
+            .unwrap_or_else(|_| Err(crate::storage::pin_ended()));
         self.release_operation_pin(pin.as_ref()).await?;
         result
     }
@@ -256,7 +267,17 @@ impl<B: ObjectStore> Engine<B> {
     /// Unlocked storage reads for health checks and later snapshot consumers.
     /// Mutations must use the coordinator's session API.
     pub fn storage(&self) -> &Storage<B> {
-        self.coordinator.storage()
+        match &self.reads {
+            Some(reads) => reads,
+            None => self.coordinator.storage(),
+        }
+    }
+
+    fn following(&self, pins: &[crate::storage::ReaderPin]) -> Self {
+        Self {
+            reads: Some(Arc::new(self.storage().following(pins))),
+            ..self.clone()
+        }
     }
 
     /// Resolve a live name through the namespace and read its bounded head.
@@ -513,6 +534,8 @@ fn storage_failure(error: StorageError) -> ProtocolError {
             failure(ErrorCode::LimitExceeded, "storage object exceeds limit")
         }
         StorageError::NotFound => not_found(),
+        StorageError::PinEnded => crate::storage::pin_ended(),
+        StorageError::ClockWrong => crate::storage::clock_wrong(),
         _ => failure(
             ErrorCode::StorageUnavailable,
             "table storage is unavailable",

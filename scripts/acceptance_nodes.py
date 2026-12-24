@@ -402,7 +402,7 @@ def run(binary):
             assert api.wait(timeout=30) == 0
             channel.close()
             api, channel = start_api()
-            # A fresh API needs advancing heartbeat observations before routing.
+            # A fresh API needs a look at the workers before routing.
             # Unavailable routing cannot deny the earlier committed same-ID write.
             probe = call(api_door.url, "table.insert", lost_payload, auth["data_token"], lost_id)
             if probe[0] != 200:

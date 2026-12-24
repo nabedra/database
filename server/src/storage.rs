@@ -50,9 +50,17 @@ use std::{future::Future, pin::Pin};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use uuid::Uuid;
 
+mod clock;
 mod common;
+pub use clock::Clock;
+#[cfg(feature = "s3")]
+pub(crate) use clock::Sent;
+#[cfg(feature = "olap")]
+pub(crate) use clock::apart;
+pub(crate) use clock::{CLOCK_MARGIN_MS, common_now_ms};
 use common::safe_path;
 pub use common::{Namespace, StorageError};
+pub(crate) use common::{clock_wrong, is_final, pin_ended};
 
 /// A jittered pause before CAS round `retry + 1` of a mutation (OLAP-9):
 /// uniform in `[0, min(200 ms, 25 ms * 2^(retry - 1))]`.
@@ -90,9 +98,6 @@ impl ObjectKey {
     /// The machines of a database and the tokens that let new ones in.
     pub fn machines() -> Self {
         Self("cluster/machines.json".into())
-    }
-    pub fn heartbeat(incarnation: Uuid) -> Self {
-        Self(format!("cluster/heartbeats/{incarnation}.json"))
     }
     pub fn table_namespace() -> Self {
         Self::catalog()
@@ -177,7 +182,6 @@ impl ObjectKey {
             || self.0 == "cluster/control.json"
             || self.0 == "cluster/bootstrap.json"
             || self.0 == "cluster/machines.json"
-            || self.0.starts_with("cluster/heartbeats/")
             || self.0.starts_with("table-control/heads/")
             || self.0.starts_with("table-control/stream-pin-activity/")
             || self.0.starts_with(listing::NAMESPACE_PINS_PREFIX)
@@ -234,7 +238,6 @@ impl ObjectKey {
         for (prefix, constructor) in [
             ("decisions/", Self::decision as fn(Uuid) -> Self),
             ("control-decisions/", Self::control_decision),
-            ("cluster/heartbeats/", Self::heartbeat),
             ("table-control/heads/", Self::table_head),
             ("table-control/requests/", Self::table_request),
             ("table-control/creates/", Self::table_create),
@@ -395,6 +398,10 @@ impl From<StorageError> for ObjectAccessError {
 /// Keys are already namespace-qualified by Storage; there is no per-call bucket.
 /// Storage additionally enforces immutable snapshots and namespace validation.
 pub trait ObjectStore: Send + Sync {
+    /// What the answers of the store say about the clock of this machine.
+    fn clock(&self) -> Option<&Clock> {
+        None
+    }
     fn get(&self, key: &str) -> impl Future<Output = Result<Download, StorageError>> + Send;
     /// The same with only these bytes of the object. One that can't ask for them reads those before
     /// and drops them.
@@ -518,19 +525,22 @@ pub(crate) async fn collect(
 }
 
 pub struct Storage<B> {
-    backend: B,
+    /// Shared with the handles that follow the pins of a query.
+    backend: std::sync::Arc<B>,
     namespace: Namespace,
     index_cache: decision_index::PageCache,
     name_stage_witnesses: table_control::NameStageWitnesses,
+    leases: table_control::PinLeases,
 }
 
 impl<B: ObjectStore> Storage<B> {
     pub fn new(backend: B, namespace: Namespace) -> Self {
         Self {
-            backend,
+            backend: std::sync::Arc::new(backend),
             namespace,
             index_cache: Default::default(),
             name_stage_witnesses: Default::default(),
+            leases: Default::default(),
         }
     }
     #[cfg(any(test, feature = "s3"))]
@@ -548,11 +558,15 @@ impl<B: ObjectStore> Storage<B> {
         range: std::ops::Range<u64>,
     ) -> Result<Vec<u8>, StorageError> {
         ObjectKey::parse_relative(key.as_str())?;
-        let key = format!("{}{}", self.namespace.as_str(), key.0);
+        self.check_lease(key).await?;
+        let path = format!("{}{}", self.namespace.as_str(), key.0);
         let size =
             usize::try_from(range.end - range.start).map_err(|_| StorageError::LimitExceeded)?;
-        let download = self.backend.get_range(&key, range).await?;
-        let bytes = collect(download, size).await?.bytes;
+        let read = async { collect(self.backend.get_range(&path, range).await?, size).await };
+        let bytes = read
+            .await
+            .map_err(|error| self.lease_error(key, error))?
+            .bytes;
         if bytes.len() != size {
             return Err(StorageError::Unavailable);
         }
@@ -561,8 +575,10 @@ impl<B: ObjectStore> Storage<B> {
 
     pub async fn read(&self, key: &ObjectKey, max_bytes: usize) -> Result<Object, StorageError> {
         ObjectKey::parse_relative(key.as_str())?;
-        let key = format!("{}{}", self.namespace.as_str(), key.0);
-        collect(self.backend.get(&key).await?, max_bytes).await
+        self.check_lease(key).await?;
+        let path = format!("{}{}", self.namespace.as_str(), key.0);
+        let read = async { collect(self.backend.get(&path).await?, max_bytes).await };
+        read.await.map_err(|error| self.lease_error(key, error))
     }
     pub async fn put(
         &self,

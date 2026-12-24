@@ -499,6 +499,8 @@ pub(super) fn storage_failure(error: StorageError) -> ProtocolError {
         StorageError::LimitExceeded => {
             (ErrorCode::LimitExceeded, "stored object exceeds byte limit")
         }
+        StorageError::PinEnded => return crate::storage::pin_ended(),
+        StorageError::ClockWrong => return crate::storage::clock_wrong(),
         _ => (ErrorCode::StorageUnavailable, "stored data is unavailable"),
     };
     ProtocolError::new(code, message, Outcome::NotApplied)

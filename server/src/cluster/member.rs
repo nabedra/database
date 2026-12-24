@@ -9,7 +9,6 @@ use uuid::Uuid;
 
 pub const MAX_NODE_BYTES: usize = 8 * 1024;
 pub const MAX_INTENT_BYTES: usize = 4 * 1024;
-pub const MAX_HEARTBEAT_BYTES: usize = 8 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemberError {
@@ -108,11 +107,9 @@ record!(Session {
     verifier: String,
 });
 record!(Drain {
-    #[serde(deserialize_with="uuid")]
+    #[serde(deserialize_with = "uuid")]
     id: Uuid,
     requested_at_ms: u64,
-    #[serde(deserialize_with="nullable")]
-    ack_seq: Option<u64>,
     confirmed_idle: bool,
 });
 record!(Delivery {
@@ -174,32 +171,6 @@ record!(Intent {
     delivery: Option<Delivery>,
     #[serde(deserialize_with="nullable")]
     outcome: Option<IntentOutcome>,
-});
-record!(Heartbeat {
-    #[serde(default, skip_serializing_if="Option::is_none")]
-    available_threads:Option<u64>,
-    #[serde(default, skip_serializing_if="Option::is_none")]
-    available_memory_bytes:Option<u64>,
-    #[serde(default, skip_serializing_if="Option::is_none")]
-    resources:Option<crate::config::WorkerResources>,
-    version: u64,
-    #[serde(deserialize_with="uuid")]
-    cluster_id: Uuid,
-    #[serde(deserialize_with="uuid")]
-    node_id: Uuid,
-    #[serde(deserialize_with="uuid")]
-    incarnation: Uuid,
-    sequence: u64,
-    operation_slots: u64,
-    partition_slots: u64,
-    queue_size: u64,
-    running_operations: u64,
-    running_partitions: u64,
-    queued_operations: u64,
-    queued_partitions: u64,
-    #[serde(deserialize_with="nullable_uuid")]
-    drain_id: Option<Uuid>,
-    accepting: bool,
 });
 
 fn digest(s: &str) -> bool {
@@ -315,11 +286,9 @@ impl Node {
             check(digest(&session.verifier))?;
         }
         if let Some(drain) = &self.drain {
-            check(drain.ack_seq.is_none_or(|v| v > 0))?;
             check(
                 !drain.confirmed_idle
-                    || (drain.ack_seq.is_some()
-                        && self.incarnation.is_some()
+                    || (self.incarnation.is_some()
                         && self.registration != Registration::Unregistered),
             )?;
         }
@@ -368,39 +337,6 @@ impl Intent {
         Ok(())
     }
 }
-impl Heartbeat {
-    fn validate_fields(&self) -> Result<(), MemberError> {
-        capacities(self.operation_slots, self.partition_slots, self.queue_size)?;
-        check(self.resources.is_some() || self.partition_slots <= 256)?;
-        check(
-            self.resources
-                .is_none_or(|r| r.validate().is_ok() && r.max_threads <= self.partition_slots),
-        )?;
-        check(
-            match (
-                self.available_threads,
-                self.available_memory_bytes,
-                self.resources,
-            ) {
-                (None, None, _) => true,
-                (Some(threads), Some(bytes), Some(resources)) => {
-                    threads <= resources.max_threads && bytes <= resources.working_bytes()
-                }
-                _ => false,
-            },
-        )?;
-        check(
-            self.version == 1
-                && self.sequence > 0
-                && self.running_operations <= self.operation_slots
-                && self.running_partitions <= self.partition_slots
-                && self.queued_operations <= self.queue_size
-                && self.queued_partitions <= self.queue_size
-                && (self.drain_id.is_none() || !self.accepting),
-        )
-    }
-}
-
 // Same bounded-writer pattern as storage::decision. No unbounded to_vec first.
 fn bounded(value: &impl Serialize, limit: usize) -> Result<Vec<u8>, MemberError> {
     struct Writer {
@@ -453,4 +389,3 @@ macro_rules! codec {
 }
 codec!(Node, MAX_NODE_BYTES);
 codec!(Intent, MAX_INTENT_BYTES);
-codec!(Heartbeat, MAX_HEARTBEAT_BYTES);

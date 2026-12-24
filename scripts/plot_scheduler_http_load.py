@@ -68,13 +68,13 @@ def main():
                     marker='o', color=color, label=label)
         occupancy_values = []
         for rate in rates:
-            observed = [run['metrics']['heartbeat_metrics'][node]['mean_sampled_slot_occupancy']
-                        for run in groups[(highest_cap, rate)] if node in run['metrics'].get('heartbeat_metrics', {})]
+            observed = [run['metrics']['occupancy_metrics'][node]['mean_sampled_slot_occupancy']
+                        for run in groups[(highest_cap, rate)] if node in run['metrics'].get('occupancy_metrics', {})]
             occupancy_values.append(mean(observed) if observed else float('nan'))
         occupancy.plot(positions, occupancy_values, marker='o', color=color, label=label)
     memory.set(title=f'Peak sampled worker RSS, request cap {highest_cap}', ylabel='MiB')
     memory.legend(frameon=False)
-    occupancy.set(title=f'Heartbeat compute reservations, request cap {highest_cap}', ylabel='Mean sampled occupied slot fraction', ylim=(0, 1))
+    occupancy.set(title=f'Compute reservations, request cap {highest_cap}', ylabel='Mean sampled occupied slot fraction', ylim=(0, 1))
     occupancy.legend(frameon=False)
     cpu.set(title='Worker process CPU time / wall time', ylabel='CPU core equivalents')
     cpu.legend(frameon=False)
@@ -94,7 +94,7 @@ def main():
     duplicates = sum(run['duplicate_terminal'] for runs in groups.values() for run in runs)
     fig.suptitle('Real API/worker HTTP workload with local conditional storage, warm-up excluded\n'
                  f'{accepted} accepted/completed | {rejected} rejected | {missing} missing | {duplicates} duplicate outcomes\n'
-                 'Heartbeat and RSS samples are separate from exact resource/pool benchmark measurements', fontsize=12)
+                 'Status and RSS samples are separate from exact resource/pool benchmark measurements', fontsize=12)
     fig.tight_layout(rect=(0, 0, 1, .91))
     args.output.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(args.output, dpi=150)

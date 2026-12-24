@@ -70,9 +70,9 @@ fn fixed_canonical_vectors() {
     );
     wire(
         &Timing::default(),
-        r#"{"cooldown_ms":30000,"drain_ms":300000,"expiry_ms":15000,"heartbeat_ms":5000,"lease_ms":15000,"max_attempts":8,"readiness_ms":300000,"renew_ms":5000,"retry_initial_ms":1000,"retry_max_ms":30000,"stabilization_ms":60000}"#,
+        r#"{"cooldown_ms":30000,"drain_ms":300000,"lease_ms":15000,"max_attempts":8,"readiness_ms":300000,"renew_ms":5000,"retry_initial_ms":1000,"retry_max_ms":30000,"stabilization_ms":60000}"#,
         LIFECYCLE,
-        "90edaa74a67d2683a493238a8f844411341b0159e1f5f7fdb0ac3687ff4152f4",
+        "bf640ad8902dfc8260eb81b3fefe7d6dac26d37a86320840d7c193be9efd93a9",
     );
     wire(
         &Worker {

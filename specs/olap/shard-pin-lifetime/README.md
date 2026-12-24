@@ -1,7 +1,8 @@
 # Sharded OLAP DROP pin lifetime
 
 This model checks the lifetime of a retired generation's data while a durable
-stream pin or an ordinary query pin protects it. It complements the sharded
+stream pin protects it. The pin of an ordinary query, which its query extends,
+has [a model of its own](../query-pin/QueryPin.tla). It complements the sharded
 table lifecycle model. The design appendix records the protocol, guarantees,
 faults, time bounds, fairness and logical storage work. [Design appendix](../../../plans/olap-sharded-tables.md#drop-pin-lifetime-design-appendix)
 
@@ -20,11 +21,11 @@ also serves as the passing control.
 
 The cached TLC 1.8.0 jar matched the pinned checksum. The repository runner
 completed the baseline through a local jar wrapper with two workers. TLC
-reached 294,000 distinct states and depth 31 with zero states left on the
-queue. All 25 actions had positive coverage. The smallest generated action
-count was 375. These results are local and unattested.
+reached 100,950 distinct states and depth 29 with zero states left on the
+queue. All 23 actions had positive coverage. The smallest generated action
+count was 125. These results are local and unattested.
 
-All 17 mutants violated their designated properties. With only 2 seconds of
+All 16 mutants violated their designated properties. With only 2 seconds of
 sweep allowance, the fast sweeper sees tick 7 and deletes the original data
 while the slow reader sees tick 3 against deadline 5. The three liveness
 mutants leave the retired data indefinitely after a crash before replication,
@@ -35,8 +36,7 @@ an abandoned borrow or a living reader blocked in a GET.
 | `accept_expired_open_reply` | `ReadAndReplyBeforeExpiry` | 8 |
 | `accept_old_open_reply` | `OpenReplyHonorsAuthority` | 6 |
 | `admit_after_drop` | `DropFencesAdmission` | 3 |
-| `expire_query_pin` | `QueryPinHasData` | 12 |
-| `forget_crashed_admission` | `RetiredDataEventuallyReclaimed` | 18 (lasso) |
+| `forget_crashed_admission` | `RetiredDataEventuallyReclaimed` | 19 (lasso) |
 | `ignore_terminal_fence` | `TerminalIsFinal` | 15 |
 | `publish_as_old_owner` | `ReadAndBatchHonorAuthority` | 11 |
 | `publish_expired_batch` | `ReadAndReplyBeforeExpiry` | 13 |
@@ -47,5 +47,5 @@ an abandoned borrow or a living reader blocked in a GET.
 | `start_expired_read` | `ReadAndReplyBeforeExpiry` | 11 |
 | `sweep_replacement` | `ReplacementHasData` | 5 |
 | `sweep_uses_one_peer_skew` | `ValidHandleHasData` | 13 |
-| `wait_for_abandoned_reader` | `RetiredDataEventuallyReclaimed` | 27 (lasso) |
-| `wait_for_blocked_reader` | `RetiredDataEventuallyReclaimed` | 26 (lasso) |
+| `wait_for_abandoned_reader` | `RetiredDataEventuallyReclaimed` | 26 (lasso) |
+| `wait_for_blocked_reader` | `RetiredDataEventuallyReclaimed` | 24 (lasso) |

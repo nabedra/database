@@ -1,0 +1,32 @@
+id = "olap-providers"
+module = "olap"
+kinds = ["R"]
+guarantees = ["SCHED-G04", "OLAP-G09"]
+scenarios = ["R01", "R02", "R03", "R04", "R05", "S02", "S04"]
+tiers = ["T1"]
+# A provider starts and stops real workers behind the supervisor: scaling, draining with work and
+# with an open stream, lost workers, restarts of the supervisor and wrong identities.
+command = ["bash", "-euc", '''
+target=${CARGO_TARGET_DIR:-server/target}
+cargo build --locked --release --manifest-path server/Cargo.toml --bin nabedra-db
+logs=target/testing-logs/olap-providers
+mkdir -p "$logs"
+failed=0
+run() {
+  name=$1; shift
+  if timeout 1500 python3 "scripts/$1.py" --binary "$target/release/nabedra-db" "${@:2}" > "$logs/$name.log" 2>&1
+  then echo "PASS $name"
+  else echo "FAIL $name"; tail -c 6000 "$logs/$name.log"; failed=1
+  fi
+}
+run providers acceptance_providers
+run providers-stream acceptance_providers --skip-zero --stream-drain
+run nodes acceptance_nodes
+run scheduler-restart acceptance_scheduler_restart
+exit $failed
+''']
+cwd = "."
+timeout_s = 7200
+needs = ["python-orm"]
+result_parser = "exit-code"
+env = { CARGO_PROFILE_RELEASE_LTO = "off", CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "16" }

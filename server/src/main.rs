@@ -67,6 +67,7 @@ async fn run_cli() -> ExitCode {
                     Targets::new()
                         .with_target("nabedra_database_server::api", tracing::Level::INFO)
                         .with_target("nabedra::olap_count", tracing::Level::WARN)
+                        .with_target("nabedra::olap_save", tracing::Level::WARN)
                         .with_target(
                             "nabedra_database_server::oltp_replication::hosted",
                             tracing::Level::WARN,

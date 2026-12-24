@@ -16,6 +16,8 @@ use std::{
 use uuid::Uuid;
 
 pub const MAX_CONTROL_BYTES: usize = 32 * 1024 * 1024;
+/// Version 1 counted on heartbeats in the bucket.
+pub const CONTROL_VERSION: u64 = 2;
 pub const MAX_NODES: usize = 2048;
 pub const MAX_INTENTS: usize = 3072;
 pub const MAX_RECORDS: usize = 4096;
@@ -114,6 +116,10 @@ record!(Policy {
 });
 record!(Controller {
  #[serde(deserialize_with="nullable_uuid")] owner_id:Option<Uuid>,
+ // The machine that the owner runs on, if it joined the database by itself.
+ #[serde(default, deserialize_with="nullable_uuid", skip_serializing_if="Option::is_none")] machine:Option<Uuid>,
+ // Everything that changed before this time has been cleaned up after, in Unix milliseconds.
+ #[serde(default, deserialize_with="nullable", skip_serializing_if="Option::is_none")] cleaned_ms:Option<u64>,
  epoch:u64, lease_state:LeaseState,
  #[serde(deserialize_with="nullable")] lease_until_ms:Option<u64>,
 });
@@ -213,7 +219,9 @@ impl Policy {
 impl Controller {
     fn validate_fields(&self) -> Result<(), ControlError> {
         check(match self.lease_state {
-            LeaseState::Released => self.owner_id.is_none() && self.lease_until_ms.is_none(),
+            LeaseState::Released => {
+                self.owner_id.is_none() && self.lease_until_ms.is_none() && self.machine.is_none()
+            }
             LeaseState::Held => {
                 self.owner_id.is_some() && self.lease_until_ms.is_some() && self.epoch > 0
             }
@@ -253,7 +261,7 @@ impl Control {
         )?;
         limit(budget(self.nodes.len(), self.intents.len())? <= MAX_CONTROL_BYTES)?;
         check(
-            self.version == 1
+            self.version == CONTROL_VERSION
                 && self.revision > 0
                 && !self.name.is_empty()
                 && self.name.len() <= 64

@@ -14,7 +14,7 @@ fn root() -> Value {
         .unwrap()
         .fingerprint()
         .unwrap();
-    json!({"version":1,"cluster_id":id(1),"name":"Fleet_1","config":{"generation":2,"worker_semantic_fingerprint":"d".repeat(64),"storage_fingerprint":"a".repeat(64),"auth_fingerprint":"b".repeat(64),"template_fingerprint":hash,"lifecycle_fingerprint":"c".repeat(64),"adapter_contract":"meshdb.callbacks.v1"},"provisioning":"managed","template":template,"timing":Timing::default(),"revision":1,"change_id":id(2),"policy":{"revision":1,"mode":"fixed","desired":0,"min_nodes":0,"max_nodes":0},"controller":{"owner_id":null,"epoch":0,"lease_state":"released","lease_until_ms":null},"scheduler":{"cooldown_until_ms":0,"backoff_until_ms":0,"failures":0,"low_since_ms":null},"admin_seq":0,"admin_head":null,"nodes":[],"intents":[]})
+    json!({"version":2,"cluster_id":id(1),"name":"Fleet_1","config":{"generation":2,"worker_semantic_fingerprint":"d".repeat(64),"storage_fingerprint":"a".repeat(64),"auth_fingerprint":"b".repeat(64),"template_fingerprint":hash,"lifecycle_fingerprint":"c".repeat(64),"adapter_contract":"meshdb.callbacks.v1"},"provisioning":"managed","template":template,"timing":Timing::default(),"revision":1,"change_id":id(2),"policy":{"revision":1,"mode":"fixed","desired":0,"min_nodes":0,"max_nodes":0},"controller":{"owner_id":null,"epoch":0,"lease_state":"released","lease_until_ms":null},"scheduler":{"cooldown_until_ms":0,"backoff_until_ms":0,"failures":0,"low_since_ms":null},"admin_seq":0,"admin_head":null,"nodes":[],"intents":[]})
 }
 fn decode(v: &Value) -> Result<Control, ControlError> {
     Control::decode(&serde_json::to_vec(v).unwrap())
@@ -101,7 +101,7 @@ fn strict_objects_nulls_numbers_and_identities() {
     }
     let raw = original.to_string();
     for (needle, replacement) in [
-        ("\"version\":1", "\"version\":1,\"version\":1"),
+        ("\"version\":2", "\"version\":2,\"version\":2"),
         ("\"generation\":2", "\"generation\":2,\"generation\":2"),
         (
             "\"mode\":\"fixed\"",
@@ -115,7 +115,7 @@ fn strict_objects_nulls_numbers_and_identities() {
     for bad in ["1.0", "1e0", "true", "-1", "18446744073709551616"] {
         assert!(
             Control::decode(
-                raw.replace("\"version\":1", &format!("\"version\":{bad}"))
+                raw.replace("\"version\":2", &format!("\"version\":{bad}"))
                     .as_bytes()
             )
             .is_err()
@@ -135,7 +135,7 @@ fn independent_corruptions_reject_decode_and_constructed_encode() {
     let c = fleet(2);
     let good = serde_json::to_value(&c).unwrap();
     for (pointer, bad) in [
-        ("/version", json!(2)),
+        ("/version", json!(1)),
         ("/name", json!("bad-name")),
         ("/config/generation", json!(1)),
         ("/config/auth_fingerprint", json!("A".repeat(64))),
@@ -253,7 +253,6 @@ fn saturated_reservations_allow_growth_and_first_stop_but_refuse_extra_identity(
     n.drain = Some(nabedra_database_server::cluster::member::Drain {
         id: id(70001),
         requested_at_ms: u64::MAX,
-        ack_seq: Some(u64::MAX),
         confirmed_idle: true,
     });
     let i = &mut c.intents[1];
@@ -416,7 +415,6 @@ fn policy_lease_nested_strictness_and_template_hash_use_real_codecs() {
     c.nodes[0].drain = Some(nabedra_database_server::cluster::member::Drain {
         id: id(125),
         requested_at_ms: 0,
-        ack_seq: None,
         confirmed_idle: false,
     });
     c.intents[0].delivery = Some(nabedra_database_server::cluster::member::Delivery {
@@ -428,7 +426,7 @@ fn policy_lease_nested_strictness_and_template_hash_use_real_codecs() {
     let original = serde_json::to_value(&c).unwrap();
     for (pointer, key) in [
         ("/nodes/0/session", "verifier"),
-        ("/nodes/0/drain", "ack_seq"),
+        ("/nodes/0/drain", "confirmed_idle"),
         ("/intents/0/delivery", "command_sha256"),
         ("/intents/0", "outcome"),
         ("/nodes/0", "resource_id"),
@@ -462,7 +460,7 @@ fn policy_lease_nested_strictness_and_template_hash_use_real_codecs() {
 fn generation_two_requires_worker_semantic_identity() {
     let good = root();
     let c = decode(&good).unwrap();
-    assert_eq!(c.version, 1);
+    assert_eq!(c.version, 2);
     assert_eq!(c.config.generation, 2);
     c.validate().unwrap();
     assert_eq!(Control::decode(&c.encode().unwrap()).unwrap(), c);

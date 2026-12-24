@@ -1,23 +1,21 @@
 //! Configured API process, retained controller ownership and worker enrollment.
 use super::{
     attachment::{AttachedConfig, attach_storage},
-    controller::{
-        Owner, OwnershipChange, OwnershipEvidence, OwnershipGuard, OwnershipObservation,
-        OwnershipProposal, OwnershipSample,
-    },
-    heartbeat::{HeartbeatBinding, Observations, load_heartbeat},
+    controller::{Owner, OwnershipObservation},
+    leading::{LOOK_ANYWAY, Lead, Others, Start, deadline, sample},
     machine::{
         door::{Peer, Streams},
         serve::Seat,
         tls::Service,
     },
     member::{Node, NodeState, Registration},
-    membership::{
-        ReadinessInput, RegistrationPlan, fence_readiness, ready_candidate, registration_plan,
-    },
+    membership::{ReadinessInput, RegistrationPlan, ready_candidate, registration_plan},
     startup_material::composition::{self, StartupError, prepare_api},
-    state::{Config, Control, Controller, LeaseState, Policy, PolicyMode, Provisioning, Scheduler},
-    store::{LoadedControl, OwnershipOutcome, PreparedMembership},
+    state::{
+        CONTROL_VERSION, Config, Control, Controller, LeaseState, Policy, PolicyMode, Provisioning,
+        Scheduler,
+    },
+    store::{LoadedControl, OwnershipOutcome},
 };
 use crate::{
     api::response::{EncodedResponse, encode_error},
@@ -27,7 +25,7 @@ use crate::{
         http::{self, HttpClient, Signer, cpu, failure, invalid, unavailable},
     },
     protocol::{self, ErrorCode},
-    storage::{CatalogFence, Namespace, RuntimeStore, Storage, StorageError},
+    storage::{Namespace, RuntimeStore, Storage},
     worker_pool::WorkerPool,
 };
 use axum::{
@@ -45,7 +43,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
@@ -57,6 +55,7 @@ use tokio::{
 use uuid::Uuid;
 type Result<T> = http::Result<T>;
 mod machine;
+mod others;
 #[path = "provider_runtime.rs"]
 mod provider_runtime;
 #[path = "receipt_observation.rs"]
@@ -89,13 +88,6 @@ struct Message {
     #[serde(rename = "type")]
     kind: String,
 }
-fn sample() -> std::result::Result<OwnershipSample, StorageError> {
-    OwnershipSample::from_system_time(time::now(), time::wall_now())
-}
-fn deadline() -> Instant {
-    time::now() + Duration::from_secs(10)
-}
-
 struct QueueExchanges {
     submits: Semaphore,
     lookups: Semaphore,
@@ -124,29 +116,6 @@ impl QueueExchanges {
     }
 }
 
-#[derive(Default)]
-struct RecoveryProgress {
-    fence: Option<CatalogFence>,
-    last_name: Option<String>,
-    changed: u64,
-}
-
-impl RecoveryProgress {
-    fn observe(&mut self, fence: CatalogFence, name: Option<&str>) {
-        if self.fence != Some(fence) {
-            self.fence = Some(fence);
-            self.last_name = None;
-            self.changed = self.changed.wrapping_add(1);
-        }
-        if let Some(name) = name
-            && self.last_name.as_deref().is_none_or(|last| name > last)
-        {
-            self.last_name = Some(name.to_owned());
-            self.changed = self.changed.wrapping_add(1);
-        }
-    }
-}
-
 struct Api {
     bridge: Option<provider_runtime::Bridge>,
     attached: AttachedConfig,
@@ -154,415 +123,20 @@ struct Api {
     pool: WorkerPool,
     client: HttpClient,
     signer: Arc<Signer>,
-    process: Uuid,
-    guard: Mutex<OwnershipGuard>,
-    changes: tokio::sync::Mutex<()>,
-    catalog_recovery: tokio::sync::Mutex<()>,
-    recovery_progress: Mutex<RecoveryProgress>,
-    observations: Arc<Mutex<Observations>>,
-    status_observations: Mutex<Observations>,
+    lead: Lead<RuntimeStore, others::Machines>,
     data: Executor,
     controls: Executor,
     submissions: Executor,
     queue_exchanges: QueueExchanges,
     stream_frontend: crate::api::stream::Frontend,
     accepting: AtomicBool,
-    cold_start: AtomicBool,
-    cold_fence: Mutex<Option<crate::storage::CatalogFence>>,
-    /// The cold start is only for the case that this run is still the last one.
-    after: Option<Uuid>,
     seat: Option<Seat>,
-    authority_epoch: AtomicU64,
-    new_run: AtomicBool,
-    /// A member was written down as lost, and the scheduler term from before goes on.
-    member_lost: AtomicBool,
-    /// The end of the lease that was read last, in Unix milliseconds.
-    lease_ends: AtomicU64,
+    /// When somebody asked for something last.
+    asked: Mutex<Instant>,
     /// Latest readiness sample and when it was taken.
     readiness: Mutex<Option<(Instant, bool)>>,
 }
 impl Api {
-    async fn load(&self) -> Result<LoadedControl> {
-        let storage = self.storage.clone();
-        cpu(&self.pool, move |runtime| {
-            runtime
-                .block_on(storage.load_control(deadline()))
-                .map_err(|error| match error {
-                    StorageError::InvalidCatalog | StorageError::UnsupportedCatalog => invalid(),
-                    _ => unavailable(),
-                })
-        })
-        .await
-    }
-    async fn ownership(&self) -> Result<Owner> {
-        let owner = self.ownership_lease().await?;
-        self.ensure_catalog_fence(owner).await?;
-        Ok(owner)
-    }
-
-    async fn ownership_lease(&self) -> Result<Owner> {
-        let _serial = self.changes.lock().await;
-        let loaded = self.load().await?;
-        let root = loaded.root().clone();
-        self.lease_ends.store(
-            root.controller.lease_until_ms.unwrap_or(0),
-            Ordering::Release,
-        );
-        let observation = cpu(&self.pool, {
-            let root = root.clone();
-            move |_| OwnershipObservation::new(&root).map_err(|_| unavailable())
-        })
-        .await?;
-        let now = sample().map_err(|_| unavailable())?;
-        let existing = {
-            let mut guard = self.guard.lock().unwrap();
-            guard.observe(&observation).map_err(|_| unavailable())?;
-            guard.check(Ok(now)).ok()
-        };
-        if let Some(owner) = existing
-            && root.controller.lease_until_ms.is_some_and(|until| {
-                until.saturating_sub(now.unix_ms()) > root.timing.lease_ms - root.timing.renew_ms
-            })
-        {
-            return Ok(owner);
-        }
-        let change = if root.controller.owner_id == Some(self.process)
-            && root.controller.lease_state == LeaseState::Held
-        {
-            OwnershipChange::Renew(Owner {
-                process_id: self.process,
-                epoch: root.controller.epoch,
-            })
-        } else {
-            OwnershipChange::Acquire {
-                process_id: self.process,
-            }
-        };
-        if !self.change_lease(loaded, change, now).await? {
-            return Err(unavailable());
-        }
-        let mut guard = self.guard.lock().unwrap();
-        guard.check(sample()).map_err(|_| unavailable())
-    }
-
-    /// When to look at the lease again: whoever does not lead tries as soon as it ends.
-    fn next_lease_look(&self, renewal: Duration) -> Duration {
-        let ends = self.lease_ends.load(Ordering::Acquire);
-        if self.leads() || ends == 0 {
-            return renewal;
-        }
-        match ends.saturating_sub(crate::node::queue_runtime::now_ms()) {
-            0 => renewal.min(Duration::from_secs(1)),
-            // Not all of them in the same moment.
-            left => renewal.min(Duration::from_millis(left + ids::random_u64() % 250)),
-        }
-    }
-
-    /// Lets another API lead at once instead of when the lease ends.
-    async fn release_lease(&self) -> Result<()> {
-        let _serial = self.changes.lock().await;
-        let now = sample().map_err(|_| unavailable())?;
-        let owner = self.guard.lock().unwrap().check(Ok(now));
-        let Ok(owner) = owner else { return Ok(()) };
-        let loaded = self.load().await?;
-        let observation = OwnershipObservation::new(loaded.root()).map_err(|_| unavailable())?;
-        self.guard
-            .lock()
-            .unwrap()
-            .observe(&observation)
-            .map_err(|_| unavailable())?;
-        self.change_lease(loaded, OwnershipChange::Release(owner), now)
-            .await
-            .map(|_| ())
-    }
-
-    /// The caller holds `changes`.
-    async fn change_lease(
-        &self,
-        loaded: LoadedControl,
-        change: OwnershipChange,
-        now: OwnershipSample,
-    ) -> Result<bool> {
-        let root = loaded.root().clone();
-        let proposal = cpu(&self.pool, move |_| {
-            OwnershipProposal::new(&root, change, ids::uuid_v4(), Ok(now))
-                .map_err(|_| unavailable())
-        })
-        .await?;
-        let stamp = self
-            .guard
-            .lock()
-            .unwrap()
-            .begin(&proposal)
-            .map_err(|_| unavailable())?;
-        let storage = self.storage.clone();
-        let result = cpu(&self.pool, move |runtime| {
-            Ok(proposal
-                .prepare(loaded)
-                .and_then(|prepared| runtime.block_on(prepared.submit(&storage, deadline())))
-                .and_then(OwnershipEvidence::new))
-        })
-        .await;
-        let result = result.unwrap_or(Err(StorageError::Unavailable));
-        self.guard
-            .lock()
-            .unwrap()
-            .finish(stamp, result, sample())
-            .map_err(|_| unavailable())
-    }
-
-    /// Whether this process still has to begin a new run. Another one may have begun it.
-    fn cold(&self, last: CatalogFence) -> bool {
-        let cold = self.cold_start.load(Ordering::Acquire);
-        if cold && self.after.is_some_and(|run| run != last.run_id) {
-            let mut mine = self.cold_fence.lock().unwrap();
-            if *mine != Some(last) {
-                *mine = None;
-                self.cold_start.store(false, Ordering::Release);
-                return false;
-            }
-        }
-        cold
-    }
-
-    fn leads(&self) -> bool {
-        self.guard.lock().unwrap().check(sample()).is_ok()
-    }
-
-    async fn ensure_catalog_fence(&self, owner: Owner) -> Result<LoadedControl> {
-        use crate::storage::FenceTransition;
-        let _recovery = self.catalog_recovery.lock().await;
-        let changes = self.changes.lock().await;
-        let loaded = self
-            .storage
-            .load_table_namespace()
-            .await
-            .map_err(|_| unavailable())?;
-        let old = loaded.fence();
-        let cold = self.cold(old);
-        let control = self.load().await?;
-        if loaded.owner_cluster() != Some(control.root().cluster_id)
-            || control.root().controller.owner_id != Some(owner.process_id)
-            || control.root().controller.epoch != owner.epoch
-            || self.guard.lock().unwrap().check(sample()).ok() != Some(owner)
-        {
-            return Err(unavailable());
-        }
-        let current_term = control.root().scheduler.scheduler_term;
-        // An acknowledged scheduler change can outlive a lost freeze or
-        // recovery reply. Reuse its term while completing the barrier.
-        if current_term != 0 && old.scheduler_term > current_term {
-            return Err(unavailable());
-        }
-        let pending_cold = *self.cold_fence.lock().unwrap();
-        if cold
-            && pending_cold.is_none()
-            && loaded.is_frozen()
-            && old.scheduler_term == current_term
-        {
-            drop(changes);
-            self.recover_catalog(old, owner).await?;
-            return Err(unavailable());
-        }
-        let pending =
-            current_term > old.scheduler_term || loaded.is_frozen() || pending_cold == Some(old);
-        let previous = control.root().scheduler.coordinator_node;
-        // A cold run starts vacant even when the previous Ready record
-        // remains during heartbeat grace. An already unassigned term can
-        // only be filled by exact, current-run evidence.
-        let coordinator = if cold || previous.is_none() {
-            None
-        } else {
-            control
-                .root()
-                .nodes
-                .iter()
-                .filter(|node| {
-                    node.state == NodeState::Ready && node.registration == Registration::Verified
-                })
-                .min_by_key(|node| {
-                    // Two machines may have crashed together, and one is still to be found out.
-                    let silent = self.looks_dead(node.node_id);
-                    (Some(node.node_id) != previous, silent, node.node_id)
-                })
-                .map(|node| node.node_id)
-        };
-        let newly_owned = self.authority_epoch.load(Ordering::Acquire) != owner.epoch;
-        // A pending older transition with a retained assignment cannot open
-        // the explicit cold run. Supersede it with an unassigned term.
-        let cold_displaces_incumbent = cold && pending_cold.is_none() && previous.is_some();
-        // A read that waits for a job of a lost member settles once its term is over. A pending
-        // newer term is over already, and a new owner begins one anyway.
-        let member_lost = self.member_lost.load(Ordering::Acquire);
-        let advance = cold_displaces_incumbent
-            || (!pending
-                && (((newly_owned || member_lost) && current_term > 0)
-                    || cold
-                    || (previous.is_some() && previous != coordinator)));
-        let changed = cold_displaces_incumbent
-            || (!pending && (current_term == 0 || previous != coordinator || advance));
-        let term = if changed {
-            let prepared =
-                super::store::PreparedScheduler::prepare(control, owner, coordinator, advance)
-                    .map_err(|_| unavailable())?;
-            match prepared
-                .submit(&self.storage, deadline())
-                .await
-                .map_err(|_| unavailable())?
-            {
-                OwnershipOutcome::Acknowledged(root) | OwnershipOutcome::ObservedExact(root) => {
-                    root.root().scheduler.scheduler_term
-                }
-                _ => return Err(unavailable()),
-            }
-        } else {
-            control.root().scheduler.scheduler_term
-        };
-        // Before `changes` is free, so the next loss is not forgotten.
-        self.member_lost.store(false, Ordering::Release);
-        let next = if cold {
-            let mut pending = self.cold_fence.lock().unwrap();
-            *pending.get_or_insert_with(|| CatalogFence {
-                run_id: ids::uuid_v4(),
-                scheduler_term: term,
-            })
-        } else {
-            CatalogFence {
-                run_id: old.run_id,
-                scheduler_term: term,
-            }
-        };
-        if next.scheduler_term != term
-            || self.guard.lock().unwrap().check(sample()).ok() != Some(owner)
-        {
-            return Err(unavailable());
-        }
-        if old != next {
-            self.storage
-                .freeze_table_namespace(
-                    old,
-                    next,
-                    if old.run_id == next.run_id {
-                        FenceTransition::Takeover
-                    } else {
-                        FenceTransition::ColdStart
-                    },
-                )
-                .await
-                .map_err(|_| unavailable())?;
-        }
-        drop(changes);
-        if old != next || loaded.is_frozen() {
-            self.recover_catalog(next, owner).await?;
-        }
-        let _changes = self.changes.lock().await;
-        let control = self
-            .validate_catalog_authority(owner, term)
-            .await
-            .map_err(|_| unavailable())?;
-        if cold {
-            if control.root().scheduler.coordinator_node.is_some() {
-                return Err(unavailable());
-            }
-            self.new_run.store(true, Ordering::Release);
-            *self.cold_fence.lock().unwrap() = None;
-            self.cold_start.store(false, Ordering::Release);
-        }
-        self.authority_epoch.store(owner.epoch, Ordering::Release);
-        Ok(control)
-    }
-    async fn recover_catalog(&self, fence: CatalogFence, owner: Owner) -> Result<()> {
-        self.storage
-            .recover_table_namespace_checked(
-                fence,
-                |last_name| {
-                    self.recovery_progress
-                        .lock()
-                        .unwrap()
-                        .observe(fence, last_name)
-                },
-                || async {
-                    let changes = self.changes.lock().await;
-                    self.validate_catalog_authority(owner, fence.scheduler_term)
-                        .await?;
-                    Ok(changes)
-                },
-            )
-            .await
-            .map_err(|_| unavailable())?;
-        Ok(())
-    }
-
-    async fn validate_catalog_authority(
-        &self,
-        owner: Owner,
-        term: u64,
-    ) -> std::result::Result<LoadedControl, StorageError> {
-        let current = self.load().await.map_err(|error| match error.code {
-            ErrorCode::ValidationError => StorageError::InvalidCatalog,
-            _ => StorageError::Unavailable,
-        })?;
-        if current.root().controller.owner_id != Some(owner.process_id)
-            || current.root().controller.epoch != owner.epoch
-            || current.root().scheduler.scheduler_term != term
-            || self.guard.lock().unwrap().check(sample())? != owner
-        {
-            return Err(StorageError::Conflict);
-        }
-        Ok(current)
-    }
-
-    async fn publish(
-        &self,
-        loaded: LoadedControl,
-        candidate: super::membership::MembershipCandidate,
-    ) -> Result<LoadedControl> {
-        let observed = {
-            let root = loaded.root().clone();
-            cpu(&self.pool, move |_| {
-                OwnershipObservation::new(&root).map_err(|_| unavailable())
-            })
-            .await?
-        };
-        let prepared = cpu(&self.pool, move |_| {
-            PreparedMembership::prepare(loaded, candidate).map_err(|_| unavailable())
-        })
-        .await?;
-        {
-            let mut guard = self.guard.lock().unwrap();
-            guard.observe(&observed).map_err(|_| unavailable())?;
-            let generation = guard.authorization_generation();
-            guard
-                .authorize(generation, &observed, sample())
-                .map_err(|_| unavailable())?;
-        }
-        let storage = self.storage.clone();
-        let outcome = cpu(&self.pool, move |runtime| {
-            runtime
-                .block_on(prepared.submit(&storage, deadline()))
-                .map_err(|_| unavailable())
-        })
-        .await?;
-        match outcome {
-            OwnershipOutcome::Acknowledged(root) | OwnershipOutcome::ObservedExact(root) => {
-                Ok(root)
-            }
-            _ => Err(unavailable()),
-        }
-    }
-    async fn abort_readiness(&self, loaded: LoadedControl, owner: Owner) {
-        let root = loaded.root().clone();
-        let abort = cpu(&self.pool, move |_| {
-            fence_readiness(&root, owner, ids::uuid_v4()).map_err(|_| unavailable())
-        })
-        .await;
-        if let Ok(abort) = abort {
-            // Match the exact old token. If readiness already won, this
-            // loses. The worker observes whichever root won.
-            let _ = self.publish(loaded, abort).await;
-        }
-    }
-
     async fn enroll(&self, bytes: Vec<u8>, peer: Option<Peer>) -> Result<Vec<u8>> {
         let proof = cpu(&self.pool, move |_| {
             auth::verify_enrollment(&bytes).map_err(|_| failure(ErrorCode::Unauthorized))
@@ -575,15 +149,11 @@ impl Api {
         if self.seat.is_some() && peer.map(|peer| peer.id) != Some(proof.claims().node_id()) {
             return Err(failure(ErrorCode::Unauthorized));
         }
-        self.ownership().await?;
-        let _serial = self.changes.lock().await;
-        let loaded = self.load().await?;
-        let owner = self
-            .guard
-            .lock()
-            .unwrap()
-            .check(sample())
-            .map_err(|_| unavailable())?;
+        let _work = self.lead.work.read().await;
+        self.lead.ownership().await?;
+        let _serial = self.lead.changes.lock().await;
+        let loaded = self.lead.load().await?;
+        let owner = self.lead.owner()?;
         let cluster = proof.claims().cluster_id();
         let node_id = proof.claims().node_id();
         let incarnation = proof.claims().incarnation();
@@ -602,19 +172,25 @@ impl Api {
         {
             return Err(invalid());
         }
-        crate::node::queue_runtime::validate_coordination_capacity(
-            &root,
-            Some((node_id, resource)),
-            None,
-        )?;
+        let replaces = root.nodes.iter().any(|n| {
+            n.node_id == node_id
+                && n.incarnation.is_some_and(|before| before != incarnation)
+                && matches!(n.state, NodeState::Ready | NodeState::Starting)
+        });
         let plan = cpu(&self.pool, move |_| {
             registration_plan(&root, owner, &proof, ids::uuid_v4())
                 .map_err(|_| failure(ErrorCode::Conflict))
         })
-        .await?;
+        .await
+        .inspect_err(|_| {
+            if replaces {
+                self.lead.others.doubt(node_id);
+            }
+        })?;
         let node = match plan {
             RegistrationPlan::Existing(node) => node,
             RegistrationPlan::Change(candidate) => self
+                .lead
                 .publish(loaded, candidate)
                 .await?
                 .root()
@@ -702,14 +278,9 @@ impl Api {
         if answering.is_empty() {
             return Err(unavailable());
         }
-        let serial = self.changes.lock().await;
-        let loaded = self.load().await?;
-        let owner = self
-            .guard
-            .lock()
-            .unwrap()
-            .check(sample())
-            .map_err(|_| unavailable())?;
+        let serial = self.lead.changes.lock().await;
+        let loaded = self.lead.load().await?;
+        let owner = self.lead.owner()?;
         let root = loaded.root().clone();
         let mut waiting = starting(&root);
         waiting.retain(|node| answering.contains(&node.node_id));
@@ -725,7 +296,7 @@ impl Api {
                 // Ready holders exist but no Ready scheduler can copy their
                 // queue (SCHED-1). Repair the assignment; a later probe joins.
                 drop(serial);
-                let _ = self.ensure_catalog_fence(owner).await;
+                let _ = self.lead.ensure_catalog_fence(owner).await;
                 return Err(error);
             }
         };
@@ -767,7 +338,7 @@ impl Api {
                 Err(error) => {
                     // A lost reply may hide a sealed copy. Change the old base
                     // even when we did not receive proof of that seal.
-                    self.abort_readiness(loaded, owner).await;
+                    self.lead.abort_readiness(loaded, owner).await;
                     return Err(error);
                 }
             }
@@ -777,150 +348,21 @@ impl Api {
         })
         .await;
         let published = match candidate {
-            Ok(candidate) => self.publish(loaded.clone(), candidate).await.map(|_| ()),
+            Ok(candidate) => self
+                .lead
+                .publish(loaded.clone(), candidate)
+                .await
+                .map(|_| ()),
             Err(error) => Err(error),
         };
         if let Err(error) = published {
-            self.abort_readiness(loaded, owner).await;
+            self.lead.abort_readiness(loaded, owner).await;
             return Err(error);
         }
         drop(serial);
-        self.ensure_catalog_fence(owner).await?;
-        self.new_run.store(false, Ordering::Release);
+        self.lead.ensure_catalog_fence(owner).await?;
+        self.lead.new_run.store(false, Ordering::Release);
         Ok(())
-    }
-    async fn observe_losses(&self) -> Result<()> {
-        // Machines that fail together are one takeover, not one after another.
-        let mut lost = None;
-        while let Some(owner) = self.publish_loss().await? {
-            lost = Some(owner);
-        }
-        if let Some(owner) = lost {
-            self.ensure_catalog_fence(owner).await?;
-        }
-        Ok(())
-    }
-    async fn publish_loss(&self) -> Result<Option<Owner>> {
-        let _serial = self.changes.lock().await;
-        let loaded = self.load().await?;
-        let root = loaded.root().clone();
-        let owner = self
-            .guard
-            .lock()
-            .unwrap()
-            .check(sample())
-            .map_err(|_| unavailable())?;
-        if root.controller.owner_id != Some(owner.process_id)
-            || root.controller.epoch != owner.epoch
-        {
-            return Err(unavailable());
-        }
-        self.observations
-            .lock()
-            .unwrap()
-            .reconcile_members(&root, time::now())
-            .map_err(|_| unavailable())?;
-        for node in counted_on(&root) {
-            let Some(input) = self.look_at(&root, node).await? else {
-                continue;
-            };
-            let binding = heartbeat_binding(&root, node)?;
-            if !self
-                .observations
-                .lock()
-                .unwrap()
-                .matches_expiry(
-                    &binding,
-                    &input,
-                    time::now(),
-                    super::membership::patience(&root.timing, input.advised),
-                )
-                .map_err(|_| unavailable())?
-            {
-                continue;
-            }
-            let candidate = super::membership::loss_candidate(&root, owner, &input, ids::uuid_v4())
-                .map_err(|_| unavailable())?;
-            self.publish(loaded, candidate).await?;
-            self.note_loss(&root, node.node_id);
-            return Ok(Some(owner));
-        }
-        Ok(None)
-    }
-    /// `root` is the one before the loss. Without a coordinator nobody waits for the member.
-    fn note_loss(&self, root: &Control, node_id: Uuid) {
-        if root.scheduler.coordinator_node.is_some()
-            && root
-                .nodes
-                .iter()
-                .any(|n| n.node_id == node_id && n.state == NodeState::Ready)
-        {
-            self.member_lost.store(true, Ordering::Release);
-        }
-    }
-    /// Reads the heartbeat of a member. `Some` if it is overdue.
-    async fn look_at(
-        &self,
-        root: &Control,
-        node: &Node,
-    ) -> Result<Option<super::membership::ExpiryInput>> {
-        let binding = heartbeat_binding(root, node)?;
-        let heartbeat = load_heartbeat(&self.storage, &binding, deadline()).await;
-        let mut observed = self.observations.lock().unwrap();
-        let now = time::now();
-        let read = heartbeat.is_ok();
-        match heartbeat {
-            Ok(Some(h)) => observed.observe(&binding, h.heartbeat(), now),
-            _ => observed.read_failed(&binding, now),
-        }
-        .map_err(|_| unavailable())?;
-        let advised = if read && self.looks_dead(node.node_id) {
-            let patience = super::membership::patience(&root.timing, true);
-            observed.advised_expiry_input(&binding, now, patience)
-        } else {
-            Ok(None)
-        }
-        .map_err(|_| unavailable())?;
-        if advised.is_some() {
-            return Ok(advised);
-        }
-        let patience = super::membership::patience(&root.timing, false);
-        observed
-            .expiry_input(&binding, now, patience)
-            .map_err(|_| unavailable())
-    }
-    /// What SWIM says. It decides nothing.
-    fn looks_dead(&self, id: Uuid) -> bool {
-        self.seat
-            .as_ref()
-            .is_some_and(|seat| seat.directory.liveness(id) == Some(nabedra_swim::Liveness::Dead))
-    }
-    /// An API that does not lead looks at the members that SWIM holds for dead. If the one that
-    /// leads is among them, the next one knows already since when the others are silent. Returns
-    /// whether there was one.
-    async fn look_ahead(&self) -> Result<bool> {
-        let Some(seat) = &self.seat else {
-            return Ok(false);
-        };
-        let list = seat.directory.members();
-        if !list.machines.iter().any(|m| self.looks_dead(m.id)) {
-            return Ok(false);
-        }
-        let loaded = self.load().await?;
-        let root = loaded.root();
-        self.observations
-            .lock()
-            .unwrap()
-            .reconcile_members(root, time::now())
-            .map_err(|_| unavailable())?;
-        let mut any = false;
-        for node in counted_on(root) {
-            if self.looks_dead(node.node_id) {
-                self.look_at(root, node).await?;
-                any = true;
-            }
-        }
-        Ok(any)
     }
     async fn queue_call(
         &self,
@@ -928,7 +370,7 @@ impl Api {
     ) -> Result<crate::node::queue_runtime::Reply> {
         use crate::node::queue_runtime::Command;
         let submission = matches!(command, Command::Submit { .. });
-        let loaded = self.load().await?;
+        let loaded = self.lead.load().await?;
         let root = loaded.root();
         let node = crate::node::queue_runtime::scheduler(root)?;
         let bytes = serde_json::to_vec(&command).map_err(|_| invalid())?;
@@ -943,7 +385,7 @@ impl Api {
             }
             loop {
                 time::sleep(SCHEDULER_CHECK).await;
-                if let Ok(current) = self.load().await
+                if let Ok(current) = self.lead.load().await
                     && !same_scheduler(root, current.root())
                 {
                     return;
@@ -997,6 +439,7 @@ impl Api {
         disconnected: impl Future + Send,
     ) -> Result<crate::request_queue::RequestRecord> {
         let mutation = protocol::parse_request(&bytes)?.operation.is_mutation();
+        self.is_asked();
         // A caller can withdraw while queued. Once admitted, keep the signed
         // submission independent of its socket so the worker can finish it.
         let _permit = tokio::select! {
@@ -1011,7 +454,12 @@ impl Api {
             })
             .await
         {
-            Ok(crate::node::queue_runtime::Reply::Record { record }) => return Ok(record),
+            Ok(crate::node::queue_runtime::Reply::Record { record }) => {
+                if mutation {
+                    self.lead.owes_clean_up();
+                }
+                return Ok(record);
+            }
             Ok(_) => unknown(),
             Err(error) => error,
         };
@@ -1030,6 +478,7 @@ impl Api {
         request_id: Uuid,
         context: Option<crate::storage::context::RequestContext>,
     ) -> Result<crate::request_queue::Receipt> {
+        self.is_asked();
         let _permit = self.queue_exchanges.acquire(false).await?;
         match self
             .queue_call(crate::node::queue_runtime::Command::Lookup {
@@ -1039,7 +488,13 @@ impl Api {
             })
             .await?
         {
-            crate::node::queue_runtime::Reply::Receipt { receipt } => Ok(receipt),
+            crate::node::queue_runtime::Reply::Receipt { receipt } => {
+                if receipt.state.terminal() {
+                    // It may have been a change that took long.
+                    self.lead.owes_clean_up();
+                }
+                Ok(receipt)
+            }
             _ => Err(invalid()),
         }
     }
@@ -1048,8 +503,36 @@ impl Api {
         bytes: Vec<u8>,
         context: Option<crate::storage::context::RequestContext>,
         staging: crate::scheduling::MemoryCharge,
-        disconnected: oneshot::Receiver<()>,
+        mut disconnected: oneshot::Receiver<()>,
     ) -> Result<EncodedResponse> {
+        let mut staging = Some(staging);
+        let reader = self.seat.as_ref().and_then(|seat| {
+            let reader = seat.reader.lock().unwrap();
+            reader.clone()
+        });
+        let parsed = protocol::parse_request(&bytes)?;
+        let request = parsed.request_id;
+        if let Some(reader) = reader.filter(|_| {
+            context.is_none() && crate::node::reading::is_answered_here(&parsed.operation)
+        }) {
+            drop(parsed);
+            staging = None;
+            let end = time::now() + receipt_observation::OPERATION_TIMEOUT;
+            let answer = tokio::select! {
+                biased;
+                _ = &mut disconnected => return Ok(receipt_observation::unobserved(request, false)),
+                answer = time::timeout_at(end, reader.answer(request, &bytes, end)) => answer,
+            };
+            match answer {
+                Ok(Some(answer)) => {
+                    // Its pins leave records behind.
+                    self.lead.owes_clean_up();
+                    return Ok(answer);
+                }
+                Ok(None) => {}
+                Err(_) => return Ok(receipt_observation::unobserved(request, false)),
+            }
+        }
         receipt_observation::route(self, bytes, context, staging, disconnected).await
     }
 }
@@ -1087,7 +570,8 @@ impl crate::api::stream::Backend for Api {
         context: Option<crate::storage::context::RequestContext>,
     ) -> std::result::Result<crate::node::stream::wire::Reply, crate::node::stream::wire::Error>
     {
-        let control = self.load().await.map_err(|error| {
+        self.is_asked();
+        let control = self.lead.load().await.map_err(|error| {
             if error.code == ErrorCode::StorageUnavailable {
                 failure(ErrorCode::Overloaded)
             } else {
@@ -1097,7 +581,7 @@ impl crate::api::stream::Backend for Api {
         let root = control.root();
         let check_authority = async {
             use crate::node::queue_runtime::scheduler;
-            let current = self.load().await?;
+            let current = self.lead.load().await?;
             let current = current.root();
             let previous_owner = scheduler(root)?;
             let current_owner = scheduler(current)?;
@@ -1125,7 +609,7 @@ impl crate::api::stream::Backend for Api {
         let Ok(_charge) = self.pool.scheduler().charge_memory(0, 32 * 1024) else {
             return false;
         };
-        let Ok(control) = self.load().await else {
+        let Ok(control) = self.lead.load().await else {
             return false;
         };
         crate::node::stream::renew(&self.client, &self.signer, control.root(), token)
@@ -1136,7 +620,7 @@ impl crate::api::stream::Backend for Api {
     async fn release(&self, token: Uuid) {
         if let (Ok(_charge), Ok(control)) = (
             self.pool.scheduler().charge_memory(0, 32 * 1024),
-            self.load().await,
+            self.lead.load().await,
         ) {
             let _ = crate::node::stream::release(&self.client, &self.signer, control.root(), token)
                 .await;
@@ -1214,27 +698,6 @@ fn join_requirement(root: &Control) -> Result<JoinRequirement<'_>> {
     }
 }
 
-/// The members that owe a heartbeat.
-fn counted_on(root: &Control) -> impl Iterator<Item = &Node> {
-    root.nodes.iter().filter(|n| {
-        matches!(n.state, NodeState::Ready | NodeState::Starting)
-            && n.registration != Registration::Unregistered
-    })
-}
-pub(crate) fn heartbeat_binding(root: &Control, node: &Node) -> Result<HeartbeatBinding> {
-    let session = node.session.as_ref().ok_or_else(unavailable)?;
-    Ok(HeartbeatBinding {
-        resources: node.resources,
-        cluster_id: root.cluster_id,
-        node_id: node.node_id,
-        incarnation: node.incarnation.ok_or_else(unavailable)?,
-        session_id: session.id,
-        verifier: session.verifier.clone(),
-        operation_slots: node.operation_slots,
-        partition_slots: node.partition_slots,
-        queue_size: node.queue_size,
-    })
-}
 fn response(value: EncodedResponse) -> Response {
     Response::builder()
         .status(value.status)
@@ -1369,14 +832,14 @@ async fn run_initialization(State(api): State<Arc<Api>>, request: Request) -> Re
             .map_err(|_| unavailable())?;
         // A run that never had a verified queue holder has no queue to copy, also
         // after an API restart before its first worker or a lost create reply.
-        let control = api.load().await?;
+        let control = api.lead.load().await?;
         if loaded.is_frozen() || loaded.owner_cluster() != Some(control.root().cluster_id)
             || loaded.fence().scheduler_term != control.root().scheduler.scheduler_term
         {
             return Err(unavailable());
         }
         let allowed = (control.root().scheduler.coordinator_node.is_none()
-            && api.new_run.load(Ordering::Acquire))
+            && api.lead.new_run.load(Ordering::Acquire))
             || never_held(control.root());
         Ok::<_, protocol::ProtocolError>(EncodedResponse {
             status: 200,
@@ -1509,7 +972,7 @@ pub async fn run_api_configured(
     let channel = supervisor().map_err(|_| "protocol_error")?;
     let start = Start {
         cold: cold_start,
-        after: None,
+        ..Start::default()
     };
     run_api_on(path, channel, start, None).await
 }
@@ -1523,14 +986,9 @@ pub(crate) async fn run_machine_api(
     let start = Start {
         cold: after.is_some(),
         after,
+        new: false,
     };
     run_api_on(path, channel, start, Some(seat)).await
-}
-/// Whether to begin a new run.
-#[derive(Clone, Copy)]
-struct Start {
-    cold: bool,
-    after: Option<Uuid>,
 }
 async fn run_api_on(
     path: PathBuf,
@@ -1569,30 +1027,15 @@ async fn await_catalog_startup(
     // Additional APIs can route once an existing fenced scheduler is ready.
     let startup = async {
         loop {
-            if api.ownership().await.is_ok() {
+            if api.lead.ownership().await.is_ok() {
                 return Ok(());
             }
-            if api.after.is_some()
+            if api.lead.after.is_some()
                 && let Ok(catalog) = api.storage.load_table_namespace().await
             {
-                api.cold(catalog.fence());
+                api.lead.cold(catalog.fence());
             }
-            if !begins
-                && !api.cold_start.load(Ordering::Acquire)
-                && let (Ok(control), Ok(catalog), Ok(now)) = (
-                    api.load().await,
-                    api.storage.load_table_namespace().await,
-                    sample(),
-                )
-                && catalog.owner_cluster() == Some(control.root().cluster_id)
-                && follower_ready(
-                    &control.root().controller,
-                    control.root().scheduler.scheduler_term,
-                    (!catalog.is_frozen()).then(|| catalog.fence()),
-                    now.unix_ms(),
-                    false,
-                )
-            {
+            if !begins && !api.lead.cold_start.load(Ordering::Acquire) && api.lead.look().await {
                 return Ok(());
             }
             time::sleep(Duration::from_millis(100)).await;
@@ -1614,7 +1057,7 @@ async fn await_catalog_startup(
                 }
             }
             _ = time::sleep_until(check_progress) => {
-                let current = api.recovery_progress.lock().unwrap().changed;
+                let current = api.lead.recovery_progress.lock().unwrap().changed;
                 if current != seen {
                     seen = current;
                     inactivity = time::now() + Duration::from_secs(30);
@@ -1731,7 +1174,7 @@ async fn api_process(
     // The connected backend must stay the same object used by attachment identity.
     let storage = Arc::new(Storage::new(local.backend.client.clone(), namespace));
     let initial = Control {
-        version: 1,
+        version: CONTROL_VERSION,
         cluster_id: local.prepared.input.value.cluster_id,
         name: init.name.clone(),
         config: Config {
@@ -1761,6 +1204,8 @@ async fn api_process(
             epoch: 0,
             lease_state: LeaseState::Released,
             lease_until_ms: None,
+            machine: None,
+            cleaned_ms: None,
         },
         scheduler: Scheduler {
             coordinator_node: None,
@@ -1820,6 +1265,26 @@ async fn api_process(
     let bridge = init.bridge;
     let data_coordination =
         crate::node::queue_runtime::coordination_capacity(&attached.root().template)?;
+    let others = others::Machines::new(
+        seat.clone(),
+        client.clone(),
+        signer.clone(),
+        storage.clone(),
+        pool.clone(),
+    );
+    let lead = Lead::new(
+        storage.clone(),
+        Some(pool.clone()),
+        others,
+        process,
+        seat.as_ref().map(Seat::id),
+        Start {
+            new: initialization_new,
+            ..start
+        },
+    );
+    // What a process that stopped left behind.
+    lead.owes_clean_up();
     let api = Arc::new(Api {
         bridge,
         attached,
@@ -1827,27 +1292,15 @@ async fn api_process(
         pool,
         client,
         signer,
-        process,
-        guard: Mutex::new(OwnershipGuard::new(process)),
-        changes: tokio::sync::Mutex::new(()),
-        catalog_recovery: tokio::sync::Mutex::new(()),
-        recovery_progress: Mutex::new(RecoveryProgress::default()),
-        observations: Arc::new(Mutex::new(Observations::new(process, time::now()))),
-        status_observations: Mutex::new(Observations::new(process, time::now())),
+        lead,
         data: Executor::new(data_coordination, 0)?,
         controls: Executor::new(8, 0)?,
         submissions: Executor::new(16, 0)?,
         queue_exchanges: QueueExchanges::new(),
         stream_frontend: crate::api::stream::Frontend::new()?,
         accepting: AtomicBool::new(false),
-        cold_start: AtomicBool::new(start.cold),
-        cold_fence: Mutex::new(None),
-        after: start.after,
         seat,
-        authority_epoch: AtomicU64::new(0),
-        new_run: AtomicBool::new(initialization_new),
-        member_lost: AtomicBool::new(false),
-        lease_ends: AtomicU64::new(0),
+        asked: Mutex::new(time::now()),
         readiness: Mutex::new(None),
     });
     let authorizer = if api.bridge.is_some() {
@@ -1876,9 +1329,10 @@ async fn api_process(
     let owner = api.clone();
     let renewal = task::spawn(async move {
         loop {
-            let _ = owner.ownership_lease().await;
-            let pause = owner.next_lease_look(renewal_interval);
-            tokio::select! { _ = renew_stop.changed() => break, _ = time::sleep(pause) => {} }
+            tokio::select! {
+                _ = renew_stop.changed() => break,
+                () = owner.lead.tend(renewal_interval) => {}
+            }
         }
     });
     let startup = await_catalog_startup(&api, channel, initialization_new, startup_end).await;
@@ -1888,18 +1342,6 @@ async fn api_process(
         return Err(error);
     }
 
-    let cleanup_run = if start.cold && api.new_run.load(Ordering::Acquire) {
-        Some(
-            api.storage
-                .load_table_namespace()
-                .await
-                .map_err(|_| unavailable())?
-                .fence()
-                .run_id,
-        )
-    } else {
-        None
-    };
     let authorizer = authorizer.map(|listener| {
         task::spawn(provider_runtime::authorizer(
             api.clone(),
@@ -1907,37 +1349,21 @@ async fn api_process(
             stop.subscribe(),
         ))
     });
+    let mut lane = 0;
     let maintenance = super::olap::MaintenanceCursor::lanes().map(|mut cursor| {
         let owner = api.clone();
         let mut maintenance_stop = stop.subscribe();
+        let this = lane;
+        lane += 1;
         task::spawn(async move {
             loop {
                 tokio::select! {
                     _ = maintenance_stop.changed() => break,
                     _ = time::sleep(Duration::from_secs(2)) => {}
                 }
-                if owner.guard.lock().unwrap().check(sample()).is_err() {
-                    continue;
-                }
-                let ns = tokio::select! {
+                tokio::select! {
                     _ = maintenance_stop.changed() => break,
-                    result = owner.storage.load_table_namespace() => result,
-                };
-                let Ok(ns) = ns else { continue };
-                let result = tokio::select! {
-                    _ = maintenance_stop.changed() => break,
-                    result = super::olap::sweep_page(
-                        &owner.storage,
-                        Some(owner.attached.root().cluster_id),
-                        ns.fence(),
-                        &mut cursor,
-                        cleanup_run == Some(ns.fence().run_id),
-                    ) => result,
-                };
-                match result {
-                    Ok(()) => {}
-                    Err(StorageError::Conflict) => cursor.reset(),
-                    Err(error) => eprintln!("nabedra-db: OLAP maintenance will retry ({error})"),
+                    () = owner.lead.clean_page(this, &mut cursor) => {}
                 }
             }
         })
@@ -1948,14 +1374,17 @@ async fn api_process(
         loop {
             tokio::select! {
                 _ = repair_stop.changed() => break,
-                _ = time::sleep(renewal_interval) => {}
+                _ = time::sleep(renewal_interval.min(Duration::from_secs(1))) => {}
             }
-            let current = owner.guard.lock().unwrap().check(sample());
-            if let Ok(current) = current {
+            if owner.lead.in_order.load(Ordering::Acquire) {
+                continue;
+            }
+            let _work = owner.lead.work.read().await;
+            if let Ok(current) = owner.lead.owner() {
                 tokio::select! {
                     _ = repair_stop.changed() => break,
                     _ = async {
-                        if let Ok(loaded) = owner.ensure_catalog_fence(current).await {
+                        if let Ok(loaded) = owner.lead.ensure_catalog_fence(current).await {
                             owner.probe_unassigned_holders(loaded).await;
                         }
                     } => {}
@@ -1967,10 +1396,17 @@ async fn api_process(
     let mut registration_stop = stop.subscribe();
     let registrations = task::spawn(async move {
         while !*registration_stop.borrow() {
-            if owner.leads()
-                && let Ok(loaded) = owner.load().await
+            if owner
+                .lead
+                .seen()
+                .is_some_and(|root| !starting(&root).is_empty())
             {
-                owner.join_starting(loaded, &registration_stop).await;
+                let _work = owner.lead.work.read().await;
+                if owner.lead.leads()
+                    && let Ok(loaded) = owner.lead.load().await
+                {
+                    owner.join_starting(loaded, &registration_stop).await;
+                }
             }
             // Let an active warm queue copy publish or abort its seal before
             // stopping, while preventing another probe or retry on shutdown.
@@ -1980,16 +1416,29 @@ async fn api_process(
     let owner = api.clone();
     let mut observation_stop = stop.subscribe();
     let observations = task::spawn(async move {
-        let mut look_ahead = time::now();
+        let mut pace = Pace::new();
         loop {
-            if owner.leads() {
-                let _ = owner.observe_losses().await;
-                let _ = owner.provider_tick().await;
-            } else if time::now() >= look_ahead {
-                let seen = owner.look_ahead().await.unwrap_or(false);
-                look_ahead = time::now() + Duration::from_secs(if seen { 1 } else { 5 });
+            owner
+                .lead
+                .busy
+                .store(owner.provider_waits(), Ordering::Release);
+            if owner.lead.leads() {
+                let _work = owner.lead.work.read().await;
+                let _ = owner.lead.observe_losses().await;
+                let revision = owner.lead.seen().map_or(0, |root| root.revision);
+                if owner.was_asked() || !pace.rests(revision, false) {
+                    pace.looks(revision, false);
+                    let _ = owner.provider_tick().await;
+                }
             }
             tokio::select! { _ = observation_stop.changed() => break, _ = time::sleep(Duration::from_millis(250)) => {} }
+        }
+    });
+    let owner = api.clone();
+    let mut news_stop = stop.subscribe();
+    let news = task::spawn(async move {
+        loop {
+            tokio::select! { _ = news_stop.changed() => break, () = owner.hear() => {} }
         }
     });
     // The first readiness sample exists before the listener accepts a probe.
@@ -1998,9 +1447,30 @@ async fn api_process(
     let owner = api.clone();
     let mut readiness_stop = stop.subscribe();
     let sampler = task::spawn(async move {
+        let mut pace = Pace::new();
         loop {
             tokio::select! { _ = readiness_stop.changed() => break, _ = time::sleep(READINESS_INTERVAL) => {} }
-            let ready = owner.sample_readiness().await;
+            let before = owner
+                .readiness
+                .lock()
+                .unwrap()
+                .is_some_and(|(_, ready)| ready);
+            let asked = owner.was_asked();
+            let Some(root) = owner.lead.seen() else {
+                continue;
+            };
+            let there = root
+                .scheduler
+                .coordinator_node
+                .is_none_or(|node| !owner.lead.others.looks_dead(node));
+            // While nothing changes, the lease looks at the root and the catalog now and then.
+            let calm = there && !asked && owner.lead.in_order.load(Ordering::Acquire);
+            let ready = if before && calm && pace.rests(root.revision, before) {
+                true
+            } else {
+                pace.looks(root.revision, before);
+                owner.sample_readiness().await
+            };
             *owner.readiness.lock().unwrap() = Some((time::now(), ready));
         }
     });
@@ -2052,8 +1522,14 @@ async fn api_process(
     api.controls.stop_accepting();
     api.submissions.stop_accepting();
     stop.send_replace(true);
-    let (renewed, repaired, registered, observed, sampled) =
-        tokio::join!(renewal, fence_repair, registrations, observations, sampler);
+    let (renewed, repaired, registered, observed, heard, sampled) = tokio::join!(
+        renewal,
+        fence_repair,
+        registrations,
+        observations,
+        news,
+        sampler
+    );
     for lane in maintenance {
         let _ = lane.await;
     }
@@ -2065,12 +1541,13 @@ async fn api_process(
     repaired.map_err(|_| unavailable())?;
     registered.map_err(|_| unavailable())?;
     observed.map_err(|_| unavailable())?;
+    heard.map_err(|_| unavailable())?;
     sampled.map_err(|_| unavailable())?;
     if let Some(authorizer) = authorizer {
         authorizer.await.map_err(|_| unavailable())??;
     }
     if api.seat.is_some() {
-        let _ = api.release_lease().await;
+        let _ = api.lead.release_lease().await;
     }
     served
 }
@@ -2152,24 +1629,15 @@ const READINESS_INTERVAL: Duration = Duration::from_secs(2);
 const READINESS_MAX_AGE: Duration = Duration::from_secs(5);
 impl Api {
     /// One bounded, read-only readiness sample: the control root and the catalog
-    /// load, a live controller holds the scheduler, the catalog is fenced at
-    /// that term, and when workers are ready the coordinator proves it is alive.
+    /// load, the catalog is fenced at the term of the root, and when workers are
+    /// ready the coordinator proves it is alive.
     async fn sample_readiness(&self) -> bool {
         let end = time::now() + Duration::from_secs(2);
         let check = async {
-            let control = self.load().await.ok()?;
-            let catalog = self.storage.load_table_namespace().await.ok()?;
-            let now = sample().ok()?;
-            let root = control.root();
-            if catalog.owner_cluster() != Some(root.cluster_id)
-                || !serving(
-                    root,
-                    (!catalog.is_frozen()).then(|| catalog.fence()),
-                    now.unix_ms(),
-                )
-            {
+            if !self.lead.look().await {
                 return None;
             }
+            let root = &*self.lead.seen()?;
             match crate::node::queue_runtime::scheduler(root) {
                 Ok(node) => holder_answers(
                     &self.client,
@@ -2184,9 +1652,8 @@ impl Api {
                 .then_some(()),
                 // No coordinator to probe, so no data request can be served.
                 // Ready only when the policy wants no workers (an
-                // administration-only cluster), and only in the process that
-                // holds the controller lease: a stopped API's lease is not live.
-                Err(_) => administration_only_ready(root, self.process).then_some(()),
+                // administration-only cluster).
+                Err(_) => administration_only_ready(root).then_some(()),
             }
         };
         time::timeout_at(end, check).await.ok().flatten().is_some()
@@ -2207,69 +1674,75 @@ async fn readiness(State(api): State<Arc<Api>>) -> Response {
     response
 }
 /// Readiness without a coordinator: only for a cluster whose policy wants no
-/// workers, in the process that holds the controller lease. A cluster that
-/// wants workers is not ready until one coordinates, because its first data
-/// request would fail.
-fn administration_only_ready(root: &Control, process: Uuid) -> bool {
-    root.policy.desired == 0
-        && root.policy.min_nodes == 0
-        && root.controller.owner_id == Some(process)
+/// workers. A cluster that wants workers is not ready until one coordinates,
+/// because its first data request would fail.
+fn administration_only_ready(root: &Control) -> bool {
+    root.policy.desired == 0 && root.policy.min_nodes == 0
 }
-fn serving(root: &Control, fence: Option<crate::storage::CatalogFence>, now_ms: u64) -> bool {
-    follower_ready(
-        &root.controller,
-        root.scheduler.scheduler_term,
-        fence,
-        now_ms,
-        false,
-    ) && (crate::node::queue_runtime::members(root).is_empty()
-        || crate::node::queue_runtime::scheduler(root).is_ok())
+
+/// How often to look again at something that says by itself when it changes. What is good waits for
+/// the change. For the rest, the longer nothing has changed the longer the next look can wait.
+struct Pace {
+    revision: u64,
+    good: bool,
+    since: Instant,
+    looked: Instant,
 }
-fn follower_ready(
-    controller: &Controller,
-    scheduler_term: u64,
-    fence: Option<crate::storage::CatalogFence>,
-    now_ms: u64,
-    requires_ownership: bool,
-) -> bool {
-    !requires_ownership
-        && controller.owner_id.is_some()
-        && controller.lease_state == LeaseState::Held
-        && controller
-            .lease_until_ms
-            .is_some_and(|until| until > now_ms)
-        && scheduler_term > 0
-        && fence.is_some_and(|fence| fence.scheduler_term == scheduler_term)
+impl Pace {
+    fn new() -> Self {
+        Self {
+            revision: 0,
+            good: false,
+            since: time::now(),
+            looked: time::now(),
+        }
+    }
+    fn rests(&self, revision: u64, good: bool) -> bool {
+        let pause = (time::elapsed(self.since) / 10).min(LOOK_ANYWAY);
+        self.revision == revision
+            && self.good == good
+            && (good || time::elapsed(self.looked) < pause)
+    }
+    fn looks(&mut self, revision: u64, good: bool) {
+        if self.revision != revision || self.good != good {
+            (self.revision, self.good) = (revision, good);
+            self.since = time::now();
+        }
+        self.looked = time::now();
+    }
+}
+/// How long after a request the answers to it still decide whether the cluster is ready.
+const BUSY: Duration = Duration::from_secs(10);
+
+impl Api {
+    fn is_asked(&self) {
+        *self.asked.lock().unwrap() = time::now();
+    }
+    fn was_asked(&self) -> bool {
+        time::elapsed(*self.asked.lock().unwrap()) < BUSY
+    }
+
+    /// One turn of listening for what the other machines say. It asks the bucket only after news.
+    async fn hear(&self) {
+        let Some(seat) = &self.seat else {
+            time::sleep(others::PROBE).await;
+            if let Some(root) = self.lead.seen() {
+                self.lead.others.probe(&root).await;
+            }
+            return;
+        };
+        let mut news = seat.directory.news();
+        let _ = news.changed().await;
+        // Machines that fail together are one piece of news.
+        time::sleep(Duration::from_millis(500)).await;
+        let _ = self.lead.load().await;
+    }
 }
 
 #[cfg(test)]
 mod queue_response_tests {
     use super::*;
     use nabedra_rt::ids;
-    #[test]
-    fn u02_q05_follower_api_attaches_only_to_live_matching_authority() {
-        let mut controller = Controller {
-            owner_id: Some(ids::uuid_v4()),
-            epoch: 3,
-            lease_state: LeaseState::Held,
-            lease_until_ms: Some(2000),
-        };
-        let fence = crate::storage::CatalogFence {
-            run_id: ids::uuid_v4(),
-            scheduler_term: 7,
-        };
-        assert!(follower_ready(&controller, 7, Some(fence), 1000, false));
-        assert!(!follower_ready(&controller, 7, Some(fence), 1000, true));
-        assert!(!follower_ready(&controller, 8, Some(fence), 1000, false));
-        assert!(!follower_ready(&controller, 7, None, 1000, false));
-        assert!(!follower_ready(&controller, 0, Some(fence), 1000, false));
-        assert!(!follower_ready(&controller, 7, Some(fence), 2000, false));
-        controller.lease_state = LeaseState::Released;
-        assert!(!follower_ready(&controller, 7, Some(fence), 1000, false));
-        controller.lease_state = LeaseState::Held;
-        controller.owner_id = None;
-        assert!(!follower_ready(&controller, 7, Some(fence), 1000, false));
-    }
     fn with_endpoint(endpoint: &str) -> Control {
         let mut root = crate::node::queue_runtime::fixture_root(2);
         for node in &mut root.nodes {
@@ -2321,46 +1794,16 @@ mod queue_response_tests {
     }
     #[test]
     fn a_cluster_that_wants_workers_is_not_ready_without_a_coordinator() {
-        let process = ids::uuid_v4();
         let mut root = crate::node::queue_runtime::fixture_root(0);
-        root.controller.owner_id = Some(process);
         // The README path: fixed policy with one local worker, none joined yet.
         root.policy.desired = 1;
         root.policy.min_nodes = 1;
         root.policy.max_nodes = 1;
-        assert!(!administration_only_ready(&root, process));
-        // An administration-only cluster is ready in its controller only.
+        assert!(!administration_only_ready(&root));
         root.policy.desired = 0;
         root.policy.min_nodes = 0;
         root.policy.max_nodes = 0;
-        assert!(administration_only_ready(&root, process));
-        assert!(!administration_only_ready(&root, ids::uuid_v4()));
-    }
-    #[test]
-    fn readiness_requires_live_authority_fenced_catalog_and_coordinator() {
-        let mut root = crate::node::queue_runtime::fixture_root(2);
-        root.controller = Controller {
-            owner_id: Some(ids::uuid_v4()),
-            epoch: 1,
-            lease_state: LeaseState::Held,
-            lease_until_ms: Some(2000),
-        };
-        let fence = Some(crate::storage::CatalogFence {
-            run_id: ids::uuid_v4(),
-            scheduler_term: 1,
-        });
-        assert!(serving(&root, fence, 1000));
-        assert!(!serving(&root, fence, 2000));
-        assert!(!serving(&root, None, 1000));
-        let mut stale = fence;
-        stale.as_mut().unwrap().scheduler_term = 2;
-        assert!(!serving(&root, stale, 1000));
-        let mut lost = root.clone();
-        lost.nodes[0].state = NodeState::Lost;
-        assert!(!serving(&lost, fence, 1000));
-        let mut empty = crate::node::queue_runtime::fixture_root(0);
-        empty.controller = root.controller.clone();
-        assert!(serving(&empty, fence, 1000));
+        assert!(administration_only_ready(&root));
     }
     #[test]
     fn r01_r03_joiner_without_scheduler_is_not_published_ready() {
@@ -2509,34 +1952,39 @@ mod queue_response_tests {
             &attached.local().prepared.auth.admin_token,
         )
         .unwrap();
+        let signer = Arc::new(signer);
+        let client = HttpClient::new(None).unwrap();
+        let others = others::Machines::new(
+            None,
+            client.clone(),
+            signer.clone(),
+            storage.clone(),
+            pool.clone(),
+        );
+        let lead = Lead::new(
+            storage.clone(),
+            Some(pool.clone()),
+            others,
+            process,
+            None,
+            Start::default(),
+        );
         let api = Arc::new(Api {
             bridge: None,
             attached,
             storage,
             pool,
-            client: HttpClient::new(None).unwrap(),
-            signer: Arc::new(signer),
-            process,
-            guard: Mutex::new(OwnershipGuard::new(process)),
-            changes: tokio::sync::Mutex::new(()),
-            catalog_recovery: tokio::sync::Mutex::new(()),
-            recovery_progress: Mutex::new(RecoveryProgress::default()),
-            observations: Arc::new(Mutex::new(Observations::new(process, time::now()))),
-            status_observations: Mutex::new(Observations::new(process, time::now())),
+            client,
+            signer,
+            lead,
             data: Executor::new(1, 0).unwrap(),
             controls: Executor::new(1, 0).unwrap(),
             submissions: Executor::new(1, 0).unwrap(),
             queue_exchanges: QueueExchanges::new(),
             stream_frontend: crate::api::stream::Frontend::new().unwrap(),
             accepting: AtomicBool::new(true),
-            cold_start: AtomicBool::new(false),
-            cold_fence: Mutex::new(None),
-            after: None,
             seat: None,
-            authority_epoch: AtomicU64::new(0),
-            new_run: AtomicBool::new(false),
-            member_lost: AtomicBool::new(false),
-            lease_ends: AtomicU64::new(0),
+            asked: Mutex::new(time::now()),
             readiness: Mutex::new(None),
         });
         let request = |body: Body, length: usize| {

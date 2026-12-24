@@ -1,0 +1,18 @@
+id = "olap-scheduler-process"
+module = "olap"
+kinds = ["R"]
+guarantees = ["SCHED-G04"]
+scenarios = ["R01", "R05", "R06"]
+tiers = ["T1"]
+# Real API and worker processes over a local bucket: exact retries, one decision for each change,
+# and a coordinator that is killed or stands still.
+command = ["bash", "-euc", '''
+target=${CARGO_TARGET_DIR:-server/target}
+cargo build --locked --release --manifest-path server/Cargo.toml --bin nabedra-db
+python3 scripts/acceptance_scheduler.py --binary "$target/release/nabedra-db"
+''']
+cwd = "."
+timeout_s = 3600
+needs = ["python-orm"]
+result_parser = "exit-code"
+env = { CARGO_PROFILE_RELEASE_LTO = "off", CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "16" }

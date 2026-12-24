@@ -36,7 +36,7 @@ use uuid::Uuid;
 /// Somebody without a place on the list can make this machine read it once in this time.
 const READ_AGAIN: Duration = Duration::from_secs(1);
 /// SWIM brings the news of a change. This is for a machine that SWIM does not reach.
-const READ_ANYWAY: Duration = Duration::from_secs(60);
+const READ_ANYWAY: Duration = crate::cluster::leading::LOOK_ANYWAY;
 const CONNECT: Duration = Duration::from_secs(3);
 /// A machine that crashed closes no connection. One that has nothing to say for this long is
 /// asked, and the connection ends when three questions, a second apart, get no answer.
@@ -175,6 +175,18 @@ impl Directory {
 
     pub(crate) fn liveness(&self, id: Uuid) -> Option<Liveness> {
         self.gossip.liveness(id)
+    }
+
+    /// Changes whenever SWIM holds something else for a machine than before, this one included.
+    pub(crate) fn news(&self) -> watch::Receiver<u64> {
+        self.gossip.news()
+    }
+
+    /// Whether at least half of the machines answer, this one included.
+    pub(crate) fn hears_half(&self) -> bool {
+        let list = self.members();
+        let hears = list.machines.iter().filter(|m| self.answers(m.id)).count();
+        2 * hears >= list.machines.len()
     }
 
     pub(super) async fn say_goodbye(&self) {

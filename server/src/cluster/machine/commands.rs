@@ -15,12 +15,15 @@ use crate::{
     cluster::member::NodeState,
     storage::{RuntimeStore, Storage},
 };
+use futures_util::StreamExt;
 use nabedra_rt::time;
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     io::{IsTerminal, Read},
     net::SocketAddr,
     path::PathBuf,
+    pin::pin,
     process::ExitCode,
     sync::Arc,
     time::Duration,
@@ -282,17 +285,36 @@ async fn join(
 
 async fn machines(config: &Config, as_json: bool) -> Outcome<()> {
     let here = Here::new(config).await?;
-    // Any machine that runs knows who answers. This one is asked first.
-    let mut asked: Vec<_> = here.list.machines.iter().collect();
-    asked.sort_by_key(|machine| machine.id != here.identity.id);
+    // Any machine that runs knows who answers. How wrong its clock is, only each one knows.
+    let mut asked: futures_util::stream::FuturesUnordered<_> = here
+        .list
+        .machines
+        .iter()
+        .map(|machine| async {
+            let answer = here.ask(machine, "/machines", None, Duration::from_secs(3));
+            (machine.id, answer.await.ok())
+        })
+        .collect();
     let mut states = Value::Null;
-    for machine in asked.into_iter().take(5) {
-        if let Ok(answer) = here
-            .ask(machine, "/machines", None, Duration::from_secs(3))
-            .await
-        {
-            states = answer;
-            break;
+    let mut clocks = BTreeMap::new();
+    let mut waits = pin!(time::sleep(Duration::from_secs(3)));
+    loop {
+        let (id, answer) = tokio::select! {
+            Some(answer) = asked.next() => answer,
+            () = &mut waits => break,
+            else => break,
+        };
+        let Some(mut answer) = answer else { continue };
+        if let Some(ahead) = answer["clock_ahead_ms"].as_i64() {
+            clocks.insert(id, ahead);
+        }
+        if states.is_null() || id == here.identity.id {
+            states = answer["states"].take();
+        }
+        // The others that run answer about as fast. One that doesn't run keeps nobody waiting.
+        let soon = time::now() + Duration::from_secs(1);
+        if waits.deadline() > soon {
+            waits.as_mut().reset(soon);
         }
     }
     // Who answers is known from the machines, who takes work from the bucket.
@@ -326,6 +348,7 @@ async fn machines(config: &Config, as_json: bool) -> Outcome<()> {
                     "id": machine.id,
                     "address": machine.address,
                     "state": state(machine),
+                    "clock_ahead_ms": clocks.get(&machine.id),
                     "this": machine.id == here.identity.id,
                     "version": machine.version,
                     "threads": machine.threads,
@@ -355,6 +378,14 @@ async fn machines(config: &Config, as_json: bool) -> Outcome<()> {
             } else {
                 ""
             }
+        );
+    }
+    for (id, ahead) in clocks {
+        println!(
+            "\nThe clock of {} is {} the bucket's. Until it is right, that machine deletes no old \
+             files and starts no queries. Set it, for example with: timedatectl set-ntp true",
+            &id.to_string()[..8],
+            crate::storage::apart(ahead)
         );
     }
     Ok(())

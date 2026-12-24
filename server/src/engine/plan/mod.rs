@@ -153,16 +153,7 @@ impl Site {
 
     /// What the threads of this worker may use for one query.
     fn budget(&self, crew: &Crew) -> Arc<Budget> {
-        let resources = self.pool.resources();
-        let task = resources.task_memory_limit_bytes;
-        // Each thread may hold what one task may, and one more task can always start beside them.
-        Budget::new(
-            self.pool.scheduler().clone(),
-            0,
-            self.granted,
-            task.saturating_mul(crew.threads() as u64),
-            task.min(resources.working_bytes() / 8),
-        )
+        Budget::of_job(&self.pool, self.granted, crew.threads() as u64)
     }
 
     fn crew(&self) -> Crew {

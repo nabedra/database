@@ -5,7 +5,7 @@
 //! [`Sorted::meet`] writes them together with the files they touch, as often as the table changes.
 use super::{
     Asked, Query, Running, Site, Store, Tables,
-    budget::Budget,
+    budget::{Budget, StepSpace},
     checked,
     expression::{cast, column},
     tree::{self, Node, Tree},
@@ -241,7 +241,7 @@ impl<S> Asked<'_, S> {
         self.job(Vec::new(), move |site| {
             let mut running = query.start_in_order(site, away)?;
             if meets {
-                let kept = keep(&mut running, &fit)?;
+                let kept = keep(&mut running, &fit, &site.pool)?;
                 running.outlive_job()?;
                 return Ok(Made::Sorted(Some(Sorted { fit, kept, running })));
             }
@@ -364,9 +364,15 @@ fn check_keys(
     }
 }
 
-fn keep(running: &mut Running, fit: &Fit) -> Result<Kept, ProtocolError> {
+/// They stay after the job that ran the query, so their memory is asked of the worker beside that job's,
+/// and without any they go to the disk.
+fn keep(running: &mut Running, fit: &Fit, pool: &WorkerPool) -> Result<Kept, ProtocolError> {
     let schema = Arc::new(columns::table_schema(&fit.table));
-    let (space, temp) = (running.steps[0].space.clone(), Arc::clone(&running.temp));
+    let budget = Budget::of_job(pool, 0, pool.resources().max_threads);
+    let (space, temp) = (
+        StepSpace::new(&budget, &running.disk),
+        Arc::clone(&running.temp),
+    );
     let mut keeper = Keeper::new(&schema, &space.space);
     for batch in checked_rows(running, fit) {
         let kept = keeper.push(batch?);
@@ -619,8 +625,10 @@ impl Sorted {
     ) -> Result<(Self, Vec<Change>), ProtocolError> {
         let (request, bytes) = (pool.request_id(), pool.resources().task_memory_limit_bytes);
         let (store, handle) = (store.clone(), tokio::runtime::Handle::current());
+        // The rows have memory of their own, so the files are written in that of this job.
+        let budget = Budget::of_job(pool, bytes, pool.resources().max_threads);
         pool.submit_request(request, 1, bytes, move |_, runtime| {
-            let changes = self.write(&store, runtime, handle, &shards, equal, to)?;
+            let changes = self.write(&store, runtime, handle, &budget, &shards, equal, to)?;
             Ok((self, changes))
         })
         .await?
@@ -628,11 +636,13 @@ impl Sorted {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn write<B: ObjectStore + 'static, S: Store<B>>(
         &self,
         store: &S,
         runtime: &WorkerRuntime,
         handle: tokio::runtime::Handle,
+        budget: &Arc<Budget>,
         shards: &[IndexedShard],
         equal: Equal,
         to: To,
@@ -641,7 +651,6 @@ impl Sorted {
         let told = |error| super::told(error, &self.running.temp);
         let largest = shards.iter().map(|shard| shard.file.byte_size).max();
         let taken = largest.unwrap_or(0) as usize;
-        let budget = &self.running.budget;
         let mut sender = Sender::new(store, handle, table.id, to, budget, taken)?;
         let mut new = Ahead {
             table,

@@ -259,7 +259,7 @@ export function validate(value: unknown): JsonObject {
   workerLimits(worker)
   workerMemory(worker)
   if (Object.hasOwn(config, "lifecycle")) {
-    const policy = fields(config.lifecycle, [], ["heartbeat_ms", "expiry_ms", "readiness_ms", "drain_ms",
+    const policy = fields(config.lifecycle, [], ["readiness_ms", "drain_ms",
       "lease_ms", "renew_ms", "stabilization_ms", "cooldown_ms", "retry_initial_ms", "retry_max_ms", "max_attempts"])
     for (const value of Object.values(policy)) integer(value, 1, maxInt64)
   }

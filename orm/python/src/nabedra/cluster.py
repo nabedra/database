@@ -22,7 +22,7 @@ _STATUS_KEYS = _POLICY_KEYS | {
 _NODE_KEYS = {
     'node_id', 'incarnation', 'resource_id', 'ownership', 'state',
     'operation_slots', 'partition_slots', 'running_operations', 'running_partitions',
-    'queued_operations', 'queued_partitions', 'heartbeat_age_seconds',
+    'queued_operations', 'queued_partitions', 'answers',
 }
 _NODE_RESOURCE_KEYS = {'resources', 'available_threads', 'available_memory_bytes'}
 _INTENT_KEYS = {'request_id', 'node_id', 'resource_id', 'action', 'state', 'attempts', 'error_code'}
@@ -129,11 +129,7 @@ def _node(value: object) -> dict:
                 raise ValidationError('Worker availability requires validated resource ceilings')
             _integer(threads, 'Available worker threads', 0, resources['max_threads'])
             _integer(memory, 'Available worker memory', 0, working)
-    age = data['heartbeat_age_seconds']
-    # Integers are finite without converting arbitrarily large JSON integers to float.
-    if age is not None and (type(age) not in (int, float) or age < 0
-                            or (type(age) is float and not math.isfinite(age))):
-        raise ValidationError('Heartbeat age must be finite nonnegative seconds or null')
+    _boolean(data['answers'], 'Whether the worker answers')
     return data
 
 

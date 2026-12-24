@@ -493,18 +493,20 @@ impl JobEnvelope {
         Ok(())
     }
 
-    pub(super) async fn validate_table_capture<B: crate::storage::ObjectStore>(
+    /// Returns the storage for the reads of this job. It stops them when the pin of the query ends.
+    pub(super) async fn validate_table_capture<B: crate::storage::ObjectStore + Clone>(
         &self,
-        storage: &crate::storage::Storage<B>,
+        storage: std::sync::Arc<crate::storage::Storage<B>>,
         pool: &crate::worker_pool::WorkerPool,
         fence: crate::storage::CatalogFence,
-    ) -> super::http::Result<()> {
+    ) -> super::http::Result<std::sync::Arc<crate::storage::Storage<B>>> {
         use super::http::unavailable;
         let capture = self
             .snapshot
             .table_capture
             .as_ref()
             .ok_or_else(unavailable)?;
+        let mut reads = storage.clone();
         let snapshot = if let Some(pin_id) = capture.pin_id {
             let pin = storage
                 .load_reader_pin(self.table.id, pin_id)
@@ -519,6 +521,7 @@ impl JobEnvelope {
                 self.count_failure("worker_pin_fence", ErrorCode::StorageUnavailable);
                 return Err(unavailable());
             }
+            reads = std::sync::Arc::new(storage.following(std::slice::from_ref(&pin)));
             pin.snapshot().clone()
         } else {
             // A write can read its current base without a long-lived reader
@@ -538,7 +541,7 @@ impl JobEnvelope {
             return Err(unavailable());
         }
         let index = crate::engine::open_accounted_index(
-            storage,
+            &reads,
             pool,
             self.table.id,
             &snapshot.index,
@@ -580,7 +583,7 @@ impl JobEnvelope {
                 self.count_failure("worker_index_shard", error.code);
             })?;
         }
-        Ok(())
+        Ok(reads)
     }
 
     /// Native jobs use their accepted queue sequence. The full UUID hash is a

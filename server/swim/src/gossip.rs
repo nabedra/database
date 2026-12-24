@@ -7,7 +7,10 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
     time::Duration,
 };
-use tokio::{net::UdpSocket, sync::Notify};
+use tokio::{
+    net::UdpSocket,
+    sync::{Notify, watch},
+};
 use uuid::Uuid;
 
 /// A machine on the list in the bucket.
@@ -47,6 +50,7 @@ struct Shared {
     state: Mutex<State>,
     wake: Notify,
     refresh: Notify,
+    news: watch::Sender<u64>,
 }
 
 struct State {
@@ -67,6 +71,7 @@ impl Gossip {
             }),
             wake: Notify::new(),
             refresh: Notify::new(),
+            news: watch::Sender::new(0),
         });
         let task = task::spawn(run(shared.clone()));
         Self(Arc::new(Inner { shared, task }))
@@ -100,6 +105,12 @@ impl Gossip {
 
     pub fn liveness(&self, id: Uuid) -> Option<Liveness> {
         self.0.shared.state().swim.liveness(id)
+    }
+
+    /// Counts the changes in what this machine holds for the others, and in what they held for it: it
+    /// learns that it was dead for them.
+    pub fn news(&self) -> watch::Receiver<u64> {
+        self.0.shared.news.subscribe()
     }
 
     /// Returns when another machine has a newer list than the one given to [`Self::members`], or
@@ -139,7 +150,7 @@ impl Shared {
                     let _ = self.socket.send_to(&packet, to).await;
                 }
                 Output::Refresh => self.refresh.notify_one(),
-                Output::Changed(_) => {}
+                Output::Changed(_) => self.news.send_modify(|count| *count += 1),
             }
         }
     }
@@ -228,7 +239,15 @@ async fn run(shared: Arc<Shared>) {
             () = time::sleep_until(due) => Input::Tick,
             () = shared.wake.notified() => continue,
         };
-        let out = shared.state().swim.step(shared.now(), input);
+        let (out, refuted) = {
+            let mut state = shared.state();
+            let before = state.swim.me();
+            let out = state.swim.step(shared.now(), input);
+            (out, state.swim.me() != before)
+        };
+        if refuted {
+            shared.news.send_modify(|count| *count += 1);
+        }
         shared.emit(out).await;
     }
 }

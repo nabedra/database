@@ -99,6 +99,15 @@ impl<B: ObjectStore + 'static> Store<B> for Source<B> {
     fn storage(&self) -> &Storage<B> {
         Source::storage(self)
     }
+    fn following(&self, pins: &[ReaderPin]) -> Self {
+        match self {
+            Self::Local(engine) => Self::Local(Store::following(engine, pins)),
+            Self::Worker { storage, database } => Self::Worker {
+                storage: Store::following(storage, pins),
+                database: database.clone(),
+            },
+        }
+    }
     fn kept(&self) -> Option<&Arc<KeptFiles>> {
         match self {
             Self::Local(engine) => engine.kept(),
@@ -157,6 +166,18 @@ trait Driver: Clone + Send + Sync + 'static {
         previous: Option<Version>,
         dependency: Option<Dependency>,
     ) -> impl Future<Output = Result<Arc<Stored>, Error>> + Send;
+    /// Under which coordinator a query is read that came to this process.
+    fn reading(&self) -> impl Future<Output = Result<Authority, ProtocolError>> + Send {
+        self.authority()
+    }
+    /// Keeps the rest of a result. `None` when another process keeps it.
+    fn keep(
+        &self,
+        authority: Authority,
+        entry: Entry,
+    ) -> impl Future<Output = Result<Option<Arc<Stored>>, Error>> + Send {
+        async move { keep_here(self, authority, entry).await.map(Some) }
+    }
     fn may_speculate(&self) -> bool {
         let (_, occupied, bytes) = self.pool().scheduler().usage()[0];
         occupied < self.pool().resources().max_threads
@@ -1050,8 +1071,7 @@ async fn reclaim_expired<D: Driver>(driver: &D, record: Arc<Stored>) -> Result<(
 
 fn awaiting_stream_sweep_cutoff(entry: &Entry, now: u64) -> bool {
     entry.pins().iter().any(|pin| {
-        pin.hard_expires_at().is_some_and(|expiry| now >= expiry)
-            && !pin.past_stream_sweep_cutoff(now)
+        pin.expires_at().is_some_and(|expiry| now >= expiry) && !pin.past_stream_sweep_cutoff(now)
     })
 }
 
@@ -1532,12 +1552,12 @@ async fn answer<D: Driver>(
     };
     let format = format.unwrap_or_default();
     let parts = plan::collected(format);
-    let asked = ask(driver, context.clone(), plan.clone(), pins, others).await?;
+    let asked = ask(driver, context.clone(), plan, pins, others).await?;
     let (part, rest) = asked.read(Place::start(0, 1), parts).await?;
     let next = if part.next.end {
         None
     } else {
-        let next = continue_result(driver, context, plan, pins, parts, &part, rest).await;
+        let next = continue_result(driver, context, &asked, pins, parts, &part, rest).await;
         Some(next.map_err(|error| match error {
             Error::Protocol(error) => error,
             Error::Stream(_) => wire::unavailable(),
@@ -1567,13 +1587,13 @@ async fn ask<'a, D: Driver>(
 async fn continue_result<D: Driver>(
     driver: &D,
     context: Option<RequestContext>,
-    plan: PlanText,
+    asked: &Asked<'_, Source<D::Store>>,
     held: &[ReaderPin],
     parts: Parts,
     part: &Part,
     reader: Option<Reader>,
 ) -> Result<String, Error> {
-    let authority = driver.authority().await?;
+    let authority = driver.reading().await?;
     let scope = Scope::from_context(context.as_ref())?;
     driver.registry().reap(driver.now());
     let source = driver.source(context.clone()).await?;
@@ -1617,7 +1637,7 @@ async fn continue_result<D: Driver>(
     let next = wire::next_token(authority.run, stream.opened.stream_id, 1);
     let entry = Entry {
         key: Key {
-            scope: scope.clone(),
+            scope,
             id: nabedra_rt::ids::uuid_v4(),
         },
         run: authority.run,
@@ -1631,15 +1651,34 @@ async fn continue_result<D: Driver>(
             .expect("32 bytes"),
         accepted_request: None,
         context,
-        scan: Some(Arc::new(PinnedPlan { plan, pins })),
+        scan: Some(Arc::new(PinnedPlan {
+            plan: asked.plan.clone(),
+            pins,
+        })),
         idle_at: stream.idle_deadline(driver.now())?,
         kind: Kind::Stream(stream),
         closed_at: None,
     };
+    if let Some(stored) = driver.keep(authority, entry).await? {
+        // The pins of the request go with it.
+        asked.store.storage().follow(stored.entry.pins());
+        *stored.activity.reader.lock().unwrap() = reader;
+        start_prefetch(driver.clone(), authority, stored);
+    }
+    Ok(next)
+}
+
+/// Keeps a new stream in this process and on the machines that would take over from it.
+async fn keep_here<D: Driver>(
+    driver: &D,
+    authority: Authority,
+    entry: Entry,
+) -> Result<Arc<Stored>, Error> {
+    let scope = entry.key.scope.clone();
     let mut attempts = 0;
-    let stored = loop {
+    loop {
         match driver.commit(authority, entry.clone(), None, None).await {
-            Ok(stored) => break stored,
+            Ok(stored) => return Ok(stored),
             Err(Error::Protocol(error)) if error.code == ErrorCode::Overloaded && attempts < 4 => {
                 attempts += 1;
                 let now = driver.now();
@@ -1648,16 +1687,14 @@ async fn continue_result<D: Driver>(
                     driver.registry().reap(driver.now());
                     continue;
                 }
+                let source = driver.source(entry.context.clone()).await?;
                 release_unused(source.storage(), entry.pins()).await;
                 return Err(error.into());
             }
             // Another worker can have it already, so its pins stay until they expire.
             Err(error) => return Err(error),
         }
-    };
-    *stored.activity.reader.lock().unwrap() = reader;
-    start_prefetch(driver.clone(), authority, stored);
-    Ok(next)
+    }
 }
 
 struct Speculation {

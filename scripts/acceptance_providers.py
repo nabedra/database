@@ -133,7 +133,7 @@ def run(binary, skip_zero=False, stream_drain=False):
             write(root / 'api.json', dict(version=1, cluster_id=cluster, bind='127.0.0.1:0',
                   advertise_url=api_door.url, api_urls=[api_door.url], storage=backend,
                   auth_file='auth', tls=None, worker=worker,
-                  lifecycle=dict(heartbeat_ms=100, expiry_ms=3000, readiness_ms=15000, drain_ms=15000,
+                  lifecycle=dict(readiness_ms=15000, drain_ms=15000,
                                  lease_ms=10000, renew_ms=2000, stabilization_ms=1500, cooldown_ms=500,
                                  retry_initial_ms=100, retry_max_ms=1000, max_attempts=8)))
 
@@ -175,7 +175,6 @@ def run(binary, skip_zero=False, stream_drain=False):
                     selected = next(r for r in resources.values() if r['resource_id'] == resource_id)
                 member = next(n for n in snapshot['nodes'] if n['node_id'] == selected['node_id'])
                 assert member['state'] == 'draining' and member['drain']['confirmed_idle'] is True
-                assert member['drain']['ack_seq'] > 0
                 assert snapshot['scheduler'].get('coordinator_node') != member['node_id']
                 survivors = [n for n in snapshot['nodes'] if n['state'] == 'ready' and n['node_id'] != member['node_id']]
                 if not survivors:

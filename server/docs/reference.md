@@ -21,8 +21,9 @@ returns its state, result, and protocol error. Both interfaces use the data bear
 token. A 202 response confirms replication to all ready workers, never successful
 mutation publication.
 
-In supervised deployments, the synchronous endpoint allows 25 seconds for
-submission and receipt observation after the request body is read. A read
+In supervised deployments, the synchronous endpoint allows 25 seconds after
+the request body is read. The machine that gets an OLAP read answers it itself and
+keeps no receipt; a change is submitted and its receipt observed. A read
 that cannot finish within the server's observation budget can return HTTP 503
 `storage_unavailable` with outcome `not_applied`. Persistent partition read
 failures settle with a storage error. A mutation whose result cannot be
@@ -39,8 +40,9 @@ that run `nabedra database serve` ask each other whether that is so, and then
 begin the new run themselves. An old
 mutation receipt can reconcile a durable success or failure, or report
 abandonment after fencing and proving there was no publication. Storage
-failure can prevent that check temporarily. Heartbeat expiry
-can fence a failed incarnation but never authorizes an automatic cold start.
+failure can prevent that check temporarily. A worker that does not answer is
+fenced and enrolls again when it comes back, but that never authorizes an
+automatic cold start.
 A configured provider can establish a new empty run only after fresh inventory
 proves that every retained member stopped, as described in
 [provider configuration](../../docs/testing/provisioning-adapters.md).
@@ -70,12 +72,9 @@ reports bounded job coordination/prefetch capacity. `resources.max_threads` is t
 compute ceiling. A worker reserves at least two job actors per compute thread
 plus progress capacity, independently of its legacy partition-slot hint.
 
-Each request exposes a frontier of twice the compute capacity of its allowed
-workers. The coordinator validates enough outgoing stream capacity for three
-such frontiers plus progress slots before accepting a worker enrollment or
-scaling policy. An unsupported topology reports the minimum required
-`control_memory_reserve_bytes`; it does not silently restrict the advertised CPU
-capacity. The supervised public `POST /v1/requests` executor has 16 slots.
+A write is calculated on other workers in up to 16 parts at the same time: two for
+each processor of the cluster, and at most a third of the outgoing streams that the
+coordinator has. More workers or processors never make a request fail. The supervised public `POST /v1/requests` executor has 16 slots.
 Worker listeners reserve separate connection classes for job data, 8
 submissions, 8 receipts, 8 ordinary replicas, 4 bootstrap transfers, 8
 control requests, and 24 unclassified header handshakes. Signed queue metadata
@@ -428,7 +427,8 @@ The sweeper can reclaim those files once the stream reaches its original
 30-minute deadline and a four-second clock-skew allowance has elapsed.
 A reader that closes normally releases its protection as soon as its reads settle.
 
-Accepted requests deduplicate by their exact identity and body. An identical
+Accepted requests deduplicate by their exact identity and body. A synchronous OLAP read is not
+accepted: sent twice, it runs twice. An identical
 same-run submission attaches to a retained execution or receipt. A different
 body conflicts. After a read record retires, that ID can execute on a fresh
 snapshot. Mutations also retain durable decisions, so recovery reconciles

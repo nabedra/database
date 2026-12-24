@@ -143,35 +143,8 @@ pub(crate) fn begin_drain(
     result.nodes[index].drain = Some(Drain {
         id: drain_id,
         requested_at_ms: now_ms,
-        ack_seq: None,
         confirmed_idle: false,
     });
-    change(root, owner, observation, proposal, result)
-}
-/// Local invalidation must happen immediately, independently of this durable clear.
-/// Retaining an acknowledgement here grants no authenticated idle or stop proof.
-#[allow(dead_code)] // C06 reconciliation runtime caller is deferred.
-pub(crate) fn clear_idle(
-    root: &Control,
-    owner: Owner,
-    node_id: Uuid,
-    drain_id: Uuid,
-    proposal: Uuid,
-) -> Result<DrainPlan, StorageError> {
-    let (observation, index) = base(root, owner, node_id)?;
-    let node = &root.nodes[index];
-    require(node.state == NodeState::Draining)?;
-    let drain = node.drain.as_ref().ok_or(StorageError::Conflict)?;
-    require(drain.id == drain_id)?;
-    if !drain.confirmed_idle {
-        return Ok(DrainPlan::Existing(DrainBinding { node: node.clone() }));
-    }
-    let mut result = root.clone();
-    result.nodes[index]
-        .drain
-        .as_mut()
-        .ok_or(StorageError::Conflict)?
-        .confirmed_idle = false;
     change(root, owner, observation, proposal, result)
 }
 #[cfg(test)]

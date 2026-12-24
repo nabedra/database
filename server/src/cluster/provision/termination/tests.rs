@@ -17,7 +17,7 @@ fn fixture() -> Value {
         .unwrap()
         .fingerprint()
         .unwrap();
-    json!({"version":1,"cluster_id":id(1),"name":"Fleet_1","config":{"generation":2,"worker_semantic_fingerprint":"d".repeat(64),"storage_fingerprint":"a".repeat(64),"auth_fingerprint":"b".repeat(64),"template_fingerprint":hash,"lifecycle_fingerprint":"c".repeat(64),"adapter_contract":"meshdb.callbacks.v1"},"provisioning":"managed","template":template,"timing":Timing::default(),"revision":1,"change_id":id(2),"policy":{"revision":1,"mode":"fixed","desired":0,"min_nodes":0,"max_nodes":0},"controller":{"owner_id":null,"epoch":0,"lease_state":"released","lease_until_ms":null},"scheduler":{"cooldown_until_ms":0,"backoff_until_ms":0,"failures":0,"low_since_ms":null},"admin_seq":0,"admin_head":null,"nodes":[],"intents":[]})
+    json!({"version":2,"cluster_id":id(1),"name":"Fleet_1","config":{"generation":2,"worker_semantic_fingerprint":"d".repeat(64),"storage_fingerprint":"a".repeat(64),"auth_fingerprint":"b".repeat(64),"template_fingerprint":hash,"lifecycle_fingerprint":"c".repeat(64),"adapter_contract":"meshdb.callbacks.v1"},"provisioning":"managed","template":template,"timing":Timing::default(),"revision":1,"change_id":id(2),"policy":{"revision":1,"mode":"fixed","desired":0,"min_nodes":0,"max_nodes":0},"controller":{"owner_id":null,"epoch":0,"lease_state":"released","lease_until_ms":null},"scheduler":{"cooldown_until_ms":0,"backoff_until_ms":0,"failures":0,"low_since_ms":null},"admin_seq":0,"admin_head":null,"nodes":[],"intents":[]})
 }
 fn owner() -> Owner {
     Owner {
@@ -137,7 +137,6 @@ fn registered_stop() -> Control {
     n.drain = Some(Drain {
         id: id(103),
         requested_at_ms: 11,
-        ack_seq: Some(9),
         confirmed_idle: true,
     });
     c.intents[0].resource_id = Some("resource/one".into());
@@ -201,7 +200,6 @@ async fn late_unregistered_draining_and_phase_only_stopped_need_positive_record(
         c.nodes[0].drain = Some(Drain {
             id: id(103),
             requested_at_ms: 11,
-            ack_seq: None,
             confirmed_idle: false,
         });
         let c = roundtrip(c);

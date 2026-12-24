@@ -1,5 +1,5 @@
 #![allow(clippy::disallowed_methods)] // integration tests drive real processes and real time; the phase 7 seam covers server/src
-use nabedra_database_server::cluster::member::{Heartbeat, Intent, MemberError, Node};
+use nabedra_database_server::cluster::member::{Intent, MemberError, Node};
 use serde_json::{Value, json};
 
 const ID: &str = "11111111-1111-4111-8111-111111111111";
@@ -15,12 +15,6 @@ fn intent() -> Value {
         "resource_id":null,"action":"start","state":"pending","attempts":0,
         "created_at_ms":0,"deadline_ms":0,"retry_at_ms":0,"error_code":null,
         "template_fingerprint":"a".repeat(64),"delivery":null,"outcome":null})
-}
-fn heartbeat() -> Value {
-    json!({"version":1,"cluster_id":ID,"node_id":ID,"incarnation":OTHER,"sequence":1,
-        "operation_slots":4,"partition_slots":4,"queue_size":2,"running_operations":4,
-        "running_partitions":4,"queued_operations":2,"queued_partitions":2,
-        "drain_id":null,"accepting":false})
 }
 fn bytes(v: &Value) -> Vec<u8> {
     serde_json::to_vec(v).unwrap()
@@ -41,7 +35,7 @@ fn lifecycle_records_roundtrip_without_discarding_recovery_state() {
     for state in ["ready", "draining", "lost", "stopped"] {
         let mut v = registered();
         v["state"] = json!(state);
-        v["drain"] = json!({"id":ID,"requested_at_ms":u64::MAX,"ack_seq":1,"confirmed_idle":true});
+        v["drain"] = json!({"id":ID,"requested_at_ms":u64::MAX,"confirmed_idle":true});
         let n = Node::decode(&bytes(&v)).unwrap();
         n.validate().unwrap();
         assert_eq!(Node::decode(&n.encode().unwrap()).unwrap(), n);
@@ -78,8 +72,6 @@ fn lifecycle_records_roundtrip_without_discarding_recovery_state() {
     i["state"] = json!("failed");
     i["outcome"] = json!("not_invoked");
     Intent::decode(&bytes(&i)).unwrap();
-    let h = Heartbeat::decode(&bytes(&heartbeat())).unwrap();
-    assert_eq!(Heartbeat::decode(&h.encode().unwrap()).unwrap(), h);
 }
 #[test]
 fn strict_shapes_required_nulls_and_numeric_spellings() {
@@ -125,17 +117,8 @@ fn strict_shapes_required_nulls_and_numeric_spellings() {
     );
     claimed["delivery"]["extra"] = json!(0);
     assert!(Intent::decode(&bytes(&claimed)).is_err());
-    let mut h = heartbeat();
-    h.as_object_mut().unwrap().remove("drain_id");
-    assert!(Heartbeat::decode(&bytes(&h)).is_err());
     for raw in ["[]", "null", "true", "{}"] {
         assert!(Node::decode(raw.as_bytes()).is_err());
-    }
-    for spelling in ["true", "1.0", "1e0", "-0", "18446744073709551616"] {
-        let raw = String::from_utf8(bytes(&heartbeat()))
-            .unwrap()
-            .replace("\"sequence\":1", &format!("\"sequence\":{spelling}"));
-        assert!(Heartbeat::decode(raw.as_bytes()).is_err(), "{spelling}");
     }
     let mut n = registered();
     for session in [
@@ -182,14 +165,6 @@ fn local_invariants_reject_inconsistent_candidates_on_decode_and_encode() {
         n["retired_incarnations"] = list;
         assert!(Node::decode(&bytes(&n)).is_err());
     }
-    for drain in [
-        json!({"id":ID,"requested_at_ms":0,"ack_seq":0,"confirmed_idle":false}),
-        json!({"id":ID,"requested_at_ms":0,"ack_seq":null,"confirmed_idle":true}),
-    ] {
-        let mut n = registered();
-        n["drain"] = drain;
-        assert!(Node::decode(&bytes(&n)).is_err());
-    }
     for endpoint in [
         "http://host:0/",
         "http://host:65536/",
@@ -226,27 +201,11 @@ fn local_invariants_reject_inconsistent_candidates_on_decode_and_encode() {
         i[field] = value;
         assert!(Intent::decode(&bytes(&i)).is_err(), "{field}");
     }
-    for (field, value) in [
-        ("sequence", json!(0)),
-        ("version", json!(2)),
-        ("running_operations", json!(5)),
-        ("running_partitions", json!(5)),
-        ("queued_operations", json!(3)),
-        ("queued_partitions", json!(3)),
-        ("drain_id", json!(ID)),
-    ] {
-        let mut h = heartbeat();
-        h[field] = value;
-        if field == "drain_id" {
-            h["accepting"] = json!(true);
-        }
-        assert!(Heartbeat::decode(&bytes(&h)).is_err(), "{field}");
-    }
     let mut n = registered();
     n["session"]["verifier"] = json!("B".repeat(64));
     assert!(Node::decode(&bytes(&n)).is_err());
     let mut n = node();
-    n["drain"] = json!({"id":ID,"requested_at_ms":0,"ack_seq":1,"confirmed_idle":true});
+    n["drain"] = json!({"id":ID,"requested_at_ms":0,"confirmed_idle":true});
     assert!(Node::decode(&bytes(&n)).is_err());
     let mut stop = intent();
     stop["action"] = json!("stop");
@@ -259,9 +218,6 @@ fn local_invariants_reject_inconsistent_candidates_on_decode_and_encode() {
     i.attempts = u64::MAX;
     i.error_code = Some("private diagnostic!".into());
     assert!(i.encode().is_err());
-    let mut h = Heartbeat::decode(&bytes(&heartbeat())).unwrap();
-    h.sequence = 0;
-    assert!(h.encode().is_err());
 }
 #[test]
 fn limits_allow_maximum_fields_and_bound_input_before_parsing() {
@@ -317,17 +273,8 @@ fn limits_allow_maximum_fields_and_bound_input_before_parsing() {
         Intent::decode(&padded).unwrap_err(),
         MemberError::LimitExceeded
     );
-    let mut padded = bytes(&heartbeat());
-    padded.resize(8192, b' ');
-    Heartbeat::decode(&padded).unwrap();
-    padded.push(b' ');
-    assert_eq!(
-        Heartbeat::decode(&padded).unwrap_err(),
-        MemberError::LimitExceeded
-    );
     assert!(Node::decode(&vec![b' '; 8193]).is_err());
     assert!(Intent::decode(&vec![b' '; 4097]).is_err());
-    assert!(Heartbeat::decode(&vec![b' '; 8193]).is_err());
     let mut n = registered();
     n["resource_id"] = json!("a".repeat(257));
     assert!(Node::decode(&bytes(&n)).is_err());

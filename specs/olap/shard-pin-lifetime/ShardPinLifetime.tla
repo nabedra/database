@@ -11,9 +11,9 @@ Stages == {"live", "sealed", "unbound", "recreated"}
 Generations == {"original", "replacement"}
 
 VARIABLES now, offsets, term, table, data, pin, activity, open, replica,
-          prefetch, query
+          prefetch
 vars == <<now, offsets, term, table, data, pin, activity, open, replica,
-          prefetch, query>>
+          prefetch>>
 
 Init ==
     /\ now = 0
@@ -26,7 +26,6 @@ Init ==
     /\ open = "idle"
     /\ replica = FALSE
     /\ prefetch = [phase |-> "idle", owner |-> 0]
-    /\ query = "idle"
 
 ReaderClock == now + offsets["reader"]
 SweeperClock == now + offsets["sweeper"]
@@ -43,7 +42,7 @@ AcquireStreamPin ==
     /\ ReaderClock < Deadline
     /\ pin' = [state |-> "held", expires |-> Deadline]
     /\ open' = "local"
-    /\ UNCHANGED <<now, offsets, term, table, data, activity, replica, prefetch, query>>
+    /\ UNCHANGED <<now, offsets, term, table, data, activity, replica, prefetch>>
 
 ReplicateOpen ==
     /\ open = "local"
@@ -51,13 +50,13 @@ ReplicateOpen ==
     /\ term = 1
     /\ BeforeCutoff
     /\ replica' = TRUE
-    /\ UNCHANGED <<now, offsets, term, table, data, pin, activity, open, prefetch, query>>
+    /\ UNCHANGED <<now, offsets, term, table, data, pin, activity, open, prefetch>>
 
 CrashAdmission ==
     /\ open = "local"
     /\ ~replica
     /\ open' = "crashed"
-    /\ UNCHANGED <<now, offsets, term, table, data, pin, activity, replica, prefetch, query>>
+    /\ UNCHANGED <<now, offsets, term, table, data, pin, activity, replica, prefetch>>
 
 QueueOpenReply ==
     /\ open = "local"
@@ -65,13 +64,13 @@ QueueOpenReply ==
     /\ term = 1
     /\ BeforeCutoff
     /\ open' = "in_flight"
-    /\ UNCHANGED <<now, offsets, term, table, data, pin, activity, replica, prefetch, query>>
+    /\ UNCHANGED <<now, offsets, term, table, data, pin, activity, replica, prefetch>>
 
 Takeover ==
     /\ term = 1
     /\ pin.state # "absent"
     /\ term' = 2
-    /\ UNCHANGED <<now, offsets, table, data, pin, activity, open, replica, prefetch, query>>
+    /\ UNCHANGED <<now, offsets, table, data, pin, activity, open, replica, prefetch>>
 
 AcceptOpenReply ==
     /\ open = "in_flight"
@@ -80,13 +79,13 @@ AcceptOpenReply ==
     /\ pin.state = "held"
     /\ activity # "terminal"
     /\ open' = "accepted"
-    /\ UNCHANGED <<now, offsets, term, table, data, pin, activity, replica, prefetch, query>>
+    /\ UNCHANGED <<now, offsets, term, table, data, pin, activity, replica, prefetch>>
 
 DiscardOpenReply ==
     /\ open = "in_flight"
     /\ term # 1 \/ ~BeforeCutoff
     /\ open' = "discarded"
-    /\ UNCHANGED <<now, offsets, term, table, data, pin, activity, replica, prefetch, query>>
+    /\ UNCHANGED <<now, offsets, term, table, data, pin, activity, replica, prefetch>>
 
 ReopenReplicated ==
     /\ term = 2
@@ -96,7 +95,7 @@ ReopenReplicated ==
     /\ pin.state = "held"
     /\ activity # "terminal"
     /\ open' = "reopened"
-    /\ UNCHANGED <<now, offsets, term, table, data, pin, activity, replica, prefetch, query>>
+    /\ UNCHANGED <<now, offsets, term, table, data, pin, activity, replica, prefetch>>
 
 \* Prefetch is split at the durable activity CAS, I/O and publication. A CAS
 \* already submitted can arrive late. Actual I/O and publication recheck
@@ -107,7 +106,7 @@ QueuePrefetch ==
     /\ BeforeCutoff
     /\ pin.state = "held"
     /\ prefetch' = [phase |-> "queued", owner |-> term]
-    /\ UNCHANGED <<now, offsets, term, table, data, pin, activity, open, replica, query>>
+    /\ UNCHANGED <<now, offsets, term, table, data, pin, activity, open, replica>>
 
 RegisterPrefetch ==
     /\ prefetch.phase = "queued"
@@ -117,7 +116,7 @@ RegisterPrefetch ==
     /\ pin' = IF Mutant = "renew_on_activity"
               THEN [pin EXCEPT !.expires = Deadline + 1]
               ELSE pin
-    /\ UNCHANGED <<now, offsets, term, table, data, open, replica, query>>
+    /\ UNCHANGED <<now, offsets, term, table, data, open, replica>>
 
 StartRead ==
     /\ prefetch.phase = "borrowed"
@@ -126,22 +125,22 @@ StartRead ==
     /\ activity # "terminal"
     /\ BeforeCutoff \/ Mutant = "start_expired_read"
     /\ prefetch' = [prefetch EXCEPT !.phase = "reading"]
-    /\ UNCHANGED <<now, offsets, term, table, data, pin, activity, open, replica, query>>
+    /\ UNCHANGED <<now, offsets, term, table, data, pin, activity, open, replica>>
 
 CompleteRead ==
     /\ prefetch.phase = "reading"
     /\ prefetch' = [prefetch EXCEPT !.phase = "ready"]
-    /\ UNCHANGED <<now, offsets, term, table, data, pin, activity, open, replica, query>>
+    /\ UNCHANGED <<now, offsets, term, table, data, pin, activity, open, replica>>
 
 AbandonRead ==
     /\ prefetch.phase = "reading"
     /\ prefetch' = [prefetch EXCEPT !.phase = "abandoned"]
-    /\ UNCHANGED <<now, offsets, term, table, data, pin, activity, open, replica, query>>
+    /\ UNCHANGED <<now, offsets, term, table, data, pin, activity, open, replica>>
 
 SettlePrefetch ==
     /\ prefetch.phase \in {"queued", "borrowed", "reading", "ready"}
     /\ prefetch' = [prefetch EXCEPT !.phase = "settled"]
-    /\ UNCHANGED <<now, offsets, term, table, data, pin, activity, open, replica, query>>
+    /\ UNCHANGED <<now, offsets, term, table, data, pin, activity, open, replica>>
 
 PublishBatch ==
     /\ prefetch.phase = "ready"
@@ -150,36 +149,23 @@ PublishBatch ==
     /\ activity # "terminal"
     /\ BeforeCutoff \/ Mutant = "publish_expired_batch"
     /\ prefetch' = [prefetch EXCEPT !.phase = "published"]
-    /\ UNCHANGED <<now, offsets, term, table, data, pin, activity, open, replica, query>>
-
-\* An ordinary query's pin ends when the query drains. Its lifetime is
-\* independent of both clocks and of stream pin state.
-AcquireQueryPin ==
-    /\ table = "live"
-    /\ query = "idle"
-    /\ query' = "reading"
-    /\ UNCHANGED <<now, offsets, term, table, data, pin, activity, open, replica, prefetch>>
-
-ReleaseQueryPin ==
-    /\ query = "reading"
-    /\ query' = "drained"
-    /\ UNCHANGED <<now, offsets, term, table, data, pin, activity, open, replica, prefetch>>
+    /\ UNCHANGED <<now, offsets, term, table, data, pin, activity, open, replica>>
 
 SealTable ==
     /\ table = "live"
     /\ table' = "sealed"
-    /\ UNCHANGED <<now, offsets, term, data, pin, activity, open, replica, prefetch, query>>
+    /\ UNCHANGED <<now, offsets, term, data, pin, activity, open, replica, prefetch>>
 
 ReleaseName ==
     /\ table = "sealed"
     /\ table' = "unbound"
-    /\ UNCHANGED <<now, offsets, term, data, pin, activity, open, replica, prefetch, query>>
+    /\ UNCHANGED <<now, offsets, term, data, pin, activity, open, replica, prefetch>>
 
 RecreateTable ==
     /\ table = "unbound"
     /\ table' = "recreated"
     /\ data' = data \cup {"replacement"}
-    /\ UNCHANGED <<now, offsets, term, pin, activity, open, replica, prefetch, query>>
+    /\ UNCHANGED <<now, offsets, term, pin, activity, open, replica, prefetch>>
 
 \* Recovery reads the deadline from the durable pin. It conditionally
 \* creates a terminal activity object if none exists. The next step removes
@@ -192,7 +178,7 @@ FenceExpiredPin ==
                       ELSE SweepCutoff
     /\ Mutant # "forget_crashed_admission" \/ open # "crashed"
     /\ activity' = "terminal"
-    /\ UNCHANGED <<now, offsets, term, table, data, pin, open, replica, prefetch, query>>
+    /\ UNCHANGED <<now, offsets, term, table, data, pin, open, replica, prefetch>>
 
 ReleaseExpiredPin ==
     /\ pin.state = "held"
@@ -201,23 +187,21 @@ ReleaseExpiredPin ==
     /\ Mutant # "wait_for_blocked_reader" \/ prefetch.phase # "reading"
     /\ Mutant # "wait_for_abandoned_reader" \/ prefetch.phase # "abandoned"
     /\ pin' = [pin EXCEPT !.state = "released"]
-    /\ UNCHANGED <<now, offsets, term, table, data, activity, open, replica, prefetch, query>>
+    /\ UNCHANGED <<now, offsets, term, table, data, activity, open, replica, prefetch>>
 
 SweepRetiredData ==
     /\ table \in {"unbound", "recreated"}
     /\ "original" \in data
     /\ pin.state # "held"
-    /\ query # "reading"
-       \/ (Mutant = "expire_query_pin" /\ SweeperClock >= Deadline + 2 * PeerSkew)
     /\ data' = IF Mutant = "sweep_replacement" /\ table = "recreated"
                THEN data \ {"replacement"}
                ELSE data \ {"original"}
-    /\ UNCHANGED <<now, offsets, term, table, pin, activity, open, replica, prefetch, query>>
+    /\ UNCHANGED <<now, offsets, term, table, pin, activity, open, replica, prefetch>>
 
 Tick ==
     /\ now < LastTick
     /\ now' = now + 1
-    /\ UNCHANGED <<offsets, term, table, data, pin, activity, open, replica, prefetch, query>>
+    /\ UNCHANGED <<offsets, term, table, data, pin, activity, open, replica, prefetch>>
 
 \* Beyond LastTick every possible clock has passed all modeled cutoffs.
 ClockHorizon ==
@@ -229,7 +213,7 @@ Next ==
     \/ Takeover \/ AcceptOpenReply \/ DiscardOpenReply \/ ReopenReplicated
     \/ QueuePrefetch \/ RegisterPrefetch \/ StartRead \/ CompleteRead
     \/ AbandonRead \/ SettlePrefetch \/ PublishBatch
-    \/ AcquireQueryPin \/ ReleaseQueryPin \/ SealTable \/ ReleaseName \/ RecreateTable
+    \/ SealTable \/ ReleaseName \/ RecreateTable
     \/ FenceExpiredPin \/ ReleaseExpiredPin \/ SweepRetiredData \/ Tick \/ ClockHorizon
 
 \* Fairness comes from the clock and maintenance scans. A blocked reader,
@@ -254,7 +238,6 @@ TypeOK ==
     /\ replica \in BOOLEAN
     /\ prefetch \in [phase : {"idle", "queued", "borrowed", "reading", "ready",
                               "abandoned", "settled", "published"}, owner : 0..2]
-    /\ query \in {"idle", "reading", "drained"}
 
 \* OLAP-STR-G02/G04 (ST04), same-term replies require replicated admission.
 OpenReplyHasReplica == HandleSeen => replica
@@ -280,15 +263,13 @@ ReadAndBatchHonorAuthority ==
 TerminalIsFinal == [][activity = "terminal" => activity' = "terminal"]_vars
 ReleaseRequiresFence == pin.state = "released" => activity = "terminal"
 
-\* OLAP-G04/G05/G06 (T05/T06/U01), seal admission, scope GC to UUID and
-\* retain ordinary pinned-query data until explicit drain.
+\* OLAP-G04/G05/G06 (T05/T06/U01), seal admission and scope GC to UUID. The
+\* pin of an ordinary query has a model of its own, QueryPin.
 DropFencesAdmission ==
     [][(pin.state = "absent" /\ pin.state' = "held") => table = "live"]_vars
 ReplacementHasData == table = "recreated" => "replacement" \in data
-QueryPinHasData == query = "reading" => "original" \in data
 
-\* DROP progress after ordinary queries have drained, including when a
-\* durable stream pin has no replicated handle or retains an old borrow.
+\* DROP progress, including when a durable stream pin has no replicated handle or retains an old borrow.
 RetiredDataEventuallyReclaimed ==
-    (table # "live" /\ query # "reading") ~> ("original" \notin data)
+    table # "live" ~> ("original" \notin data)
 =============================================================================

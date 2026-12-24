@@ -20,7 +20,8 @@ use uuid::Uuid;
 pub(super) const PATH: &str = "/internal/v1/queue";
 pub(super) const MAX_BYTES: usize = 128 * 1024 * 1024;
 const CLAIM_TTL_MS: u64 = 30_000;
-const MAX_CLOCK_SKEW_MS: u64 = 2_000;
+/// One clock too early and one too late, each by what a clock may be wrong.
+const MAX_CLOCK_SKEW_MS: u64 = crate::storage::CLOCK_MARGIN_MS;
 /// Signed queue and stream message format. Version 2 (fx-sched, 2026-11-27)
 /// binds join copy resets to their control-root base, drops the unfenced
 /// `join` command and pages snapshots by bytes. Version 3 joins several
@@ -69,8 +70,8 @@ pub(crate) fn command_class(command: &str) -> Result<&'static str> {
         "lookup" => "receipt",
         "install" => "replica",
         "snapshot" | "bootstrap" => "bootstrap",
-        "stats" | "seal" | "unseal" | "fenced_join" | "stream_release" => "progress",
-        "stream_request" => "ingress",
+        "stats" | "occupancy" | "seal" | "unseal" | "fenced_join" | "stream_release" => "progress",
+        "stream_request" | "stream_keep" => "ingress",
         "stream_install" => "replica",
         "stream_reset" | "stream_page" => "bootstrap",
         _ => return Err(invalid()),
@@ -84,11 +85,13 @@ fn wire_command(bytes: &[u8]) -> Result<&'static str> {
         "snapshot",
         "bootstrap",
         "stats",
+        "occupancy",
         "seal",
         "unseal",
         "fenced_join",
         "stream_request",
         "stream_install",
+        "stream_keep",
         "stream_reset",
         "stream_page",
         "stream_release",
@@ -126,7 +129,7 @@ fn claims(
         public_key: http::hex(&signer.public_key()),
         nonce,
         response,
-        expires_at_ms: super::queue_runtime::now_ms().saturating_add(CLAIM_TTL_MS),
+        expires_at_ms: crate::storage::common_now_ms().saturating_add(CLAIM_TTL_MS),
         digest: http::digest(bytes),
     })
 }
@@ -209,7 +212,7 @@ pub(super) fn preauthenticate(
     seen: &mut ReplayCache,
 ) -> Result<(Uuid, Option<Uuid>, String, String, String)> {
     let c = verify(headers, root, local, pinned, false)?;
-    admit_nonce(&c, seen, super::queue_runtime::now_ms())?;
+    admit_nonce(&c, seen, crate::storage::common_now_ms())?;
     Ok((c.nonce, c.sender_node, c.digest, c.command, c.class))
 }
 
@@ -230,7 +233,7 @@ pub(super) fn preauthenticate_stream(
     seen: &mut ReplayCache,
 ) -> Result<StreamAuthentication> {
     let c = verify(headers, root, local, pinned, true)?;
-    admit_nonce(&c, seen, super::queue_runtime::now_ms())?;
+    admit_nonce(&c, seen, crate::storage::common_now_ms())?;
     Ok(StreamAuthentication {
         nonce: c.nonce,
         sender: c.sender_node,
@@ -242,7 +245,7 @@ pub(super) fn preauthenticate_stream(
 }
 
 /// Live nonces one receiver remembers for at most the 30 s TTL plus
-/// both 2 s skew allowances on its wall clock. At the cap the receiver
+/// both 4 s skew allowances on its wall clock. At the cap the receiver
 /// answers `overloaded`. 65,536 nonces bound the cache to about 5 MiB and
 /// support about 1,900 signed queue and stream messages per second per
 /// receiver at the longest replay window (SCHED-8).
@@ -255,6 +258,8 @@ pub(crate) const MAX_LIVE_NONCES: usize = 65_536;
 pub(crate) struct ReplayCache {
     by_nonce: BTreeMap<Uuid, u64>,
     by_expiry: std::collections::BTreeSet<(u64, Uuid)>,
+    /// Until when nonces were forgotten. A clock that is set back does not make them new again.
+    forgotten_ms: u64,
 }
 
 impl ReplayCache {
@@ -274,6 +279,10 @@ impl ReplayCache {
             }
             self.by_expiry.pop_first();
             self.by_nonce.remove(&old);
+            self.forgotten_ms = expiry;
+        }
+        if expires_at_ms <= self.forgotten_ms {
+            return Err(invalid());
         }
         if self.by_nonce.contains_key(&nonce) {
             return Err(http::failure(ErrorCode::Conflict));
@@ -324,11 +333,11 @@ mod replay_cache_tests {
             br#"{"command":"submit"}"#.as_slice(),
             br#"{"command":"stream_request"}"#,
         ] {
-            for skew_ms in [-2_000, -5, 5, 2_000, 2_001] {
+            for skew_ms in [-4_000, -5, 5, 4_000, 4_001] {
                 let expiry = (receiver_now + 30_000).checked_add_signed(skew_ms).unwrap();
                 let claim = request_claims(body, expiry);
                 let result = admit_nonce(&claim, &mut ReplayCache::new(), receiver_now);
-                if skew_ms <= 2_000 {
+                if skew_ms <= 4_000 {
                     assert!(
                         result.is_ok(),
                         "{} rejected skew {skew_ms} ms",
@@ -344,9 +353,9 @@ mod replay_cache_tests {
     #[test]
     fn u02_skew_grace_retains_used_nonce_until_its_last_acceptable_tick() {
         let receiver_now = 1_000_000;
-        // Sender is two seconds slow. A message arriving after 30 seconds
+        // Sender is four seconds slow. A message arriving after 30 seconds
         // of transit reaches its expiry plus the clock tolerance.
-        let claim = request_claims(br#"{"command":"submit"}"#, receiver_now + 28_000);
+        let claim = request_claims(br#"{"command":"submit"}"#, receiver_now + 26_000);
         let last_tick = receiver_now + 30_000;
         let mut seen = ReplayCache::new();
         admit_nonce(&claim, &mut seen, receiver_now).unwrap();
@@ -661,7 +670,7 @@ fn signed_reply(
         public_key: http::hex(&signer.public_key()),
         nonce,
         response: true,
-        expires_at_ms: super::queue_runtime::now_ms().saturating_add(CLAIM_TTL_MS),
+        expires_at_ms: crate::storage::common_now_ms().saturating_add(CLAIM_TTL_MS),
         digest,
     };
     let (a, s) = signed(signer, &c)?;
@@ -804,7 +813,7 @@ mod observation_http_tests {
             let template = json!({"api_urls":["http://127.0.0.1:1"],"listen":"127.0.0.1:0","storage":{"driver":"http","options":{"base_url":"http://127.0.0.1:1","namespace":"fixture/","token_file":"/synthetic","ca_file":null}},"tls":null,"operation_slots":1,"partition_slots":1,"queue_size":4,"partition_size":"4 KiB"});
             let typed: crate::cluster::configuration::Template =
                 serde_json::from_value(template.clone()).unwrap();
-            let root:Control=serde_json::from_value(json!({"version":1,"cluster_id":id(1),"name":"Fixture","config":{"generation":2,"storage_fingerprint":"a".repeat(64),"auth_fingerprint":"b".repeat(64),"template_fingerprint":typed.fingerprint().unwrap(),"lifecycle_fingerprint":"c".repeat(64),"worker_semantic_fingerprint":"d".repeat(64),"adapter_contract":null},"provisioning":"external","template":template,"timing":crate::cluster::configuration::Timing::default(),"revision":1,"change_id":id(20),"policy":{"revision":1,"mode":"fixed","desired":1,"min_nodes":1,"max_nodes":1},"controller":{"owner_id":null,"epoch":0,"lease_state":"released","lease_until_ms":null},"scheduler":{"coordinator_node":id(3),"scheduler_term":1,"cooldown_until_ms":0,"backoff_until_ms":0,"failures":0,"low_since_ms":null},"admin_seq":0,"admin_head":null,"nodes":[{"node_id":id(3),"launch_id":null,"resource_id":format!("external:{}",id(3)),"ownership":"external","state":"ready","incarnation":id(4),"retired_incarnations":[],"endpoint":endpoint,"operation_slots":1,"partition_slots":1,"queue_size":4,"registration":"verified","session":{"id":id(5),"verifier":"a".repeat(64)},"drain":null}],"intents":[]})).unwrap();
+            let root:Control=serde_json::from_value(json!({"version":2,"cluster_id":id(1),"name":"Fixture","config":{"generation":2,"storage_fingerprint":"a".repeat(64),"auth_fingerprint":"b".repeat(64),"template_fingerprint":typed.fingerprint().unwrap(),"lifecycle_fingerprint":"c".repeat(64),"worker_semantic_fingerprint":"d".repeat(64),"adapter_contract":null},"provisioning":"external","template":template,"timing":crate::cluster::configuration::Timing::default(),"revision":1,"change_id":id(20),"policy":{"revision":1,"mode":"fixed","desired":1,"min_nodes":1,"max_nodes":1},"controller":{"owner_id":null,"epoch":0,"lease_state":"released","lease_until_ms":null},"scheduler":{"coordinator_node":id(3),"scheduler_term":1,"cooldown_until_ms":0,"backoff_until_ms":0,"failures":0,"low_since_ms":null},"admin_seq":0,"admin_head":null,"nodes":[{"node_id":id(3),"launch_id":null,"resource_id":format!("external:{}",id(3)),"ownership":"external","state":"ready","incarnation":id(4),"retired_incarnations":[],"endpoint":endpoint,"operation_slots":1,"partition_slots":1,"queue_size":4,"registration":"verified","session":{"id":id(5),"verifier":"a".repeat(64)},"drain":null}],"intents":[]})).unwrap();
             let app = Router::new().fallback(move || async move {
                 Response::builder()
                     .status(status)

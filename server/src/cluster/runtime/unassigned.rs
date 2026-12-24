@@ -1,9 +1,11 @@
 //! Fill an unassigned scheduler term only with evidence from its live run.
 use super::{
-    Api, CatalogFence, Control, LoadedControl, Node, NodeState, Registration, Result, cpu, ids,
-    sample, time, unavailable,
+    Api, Control, LoadedControl, Node, NodeState, Registration, Result, cpu, ids, time, unavailable,
 };
-use crate::{cluster::membership::unassigned_candidate, node::queue_runtime::probe_queue_run};
+use crate::{
+    cluster::membership::unassigned_candidate, node::queue_runtime::probe_queue_run,
+    storage::CatalogFence,
+};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use std::{
     future::Future,
@@ -40,17 +42,12 @@ impl Api {
 
                 // A probe never holds the changes lock during worker I/O.
                 // Reject any changed ETag, fence, lease, or signed membership view.
-                let changes = self.changes.lock().await;
-                let loaded = self.load().await?;
+                let changes = self.lead.changes.lock().await;
+                let loaded = self.lead.load().await?;
                 if &loaded != base || self.unassigned_fence(loaded.root()).await? != fence {
                     return Err(unavailable());
                 }
-                let owner = self
-                    .guard
-                    .lock()
-                    .unwrap()
-                    .check(sample())
-                    .map_err(|_| unavailable())?;
+                let owner = self.lead.owner()?;
                 let root = loaded.root().clone();
                 let candidate = cpu(&self.pool, move |_| {
                     unassigned_candidate(&root, owner, &input, fence, worker_run, ids::uuid_v4())
@@ -62,21 +59,21 @@ impl Api {
             .await
             .map_err(|_| unavailable())??;
 
-        self.publish(loaded, candidate).await?;
+        self.lead.publish(loaded, candidate).await?;
         if becomes_coordinator {
-            self.new_run.store(false, Ordering::Release);
+            self.lead.new_run.store(false, Ordering::Release);
         }
         Ok(())
     }
 
     pub(super) async fn probe_unassigned_holders(&self, base: LoadedControl) {
-        // Keep this work on the repair task, separate from ordinary heartbeat
-        // loss observation. An unreachable member cannot stall the latter.
+        // Keep this work on the repair task, separate from the observation
+        // of losses. An unreachable member cannot stall the latter.
         let _ = probe_member_groups(
             base,
             ProbeMembers::VacantHolders,
             || false,
-            || self.load(),
+            || self.lead.load(),
             |base, member| async move { self.probe_unassigned(&base, member).await },
         )
         .await;
@@ -102,7 +99,7 @@ impl Api {
             base,
             ProbeMembers::StartingRegistrations,
             || *stop.borrow(),
-            || self.load(),
+            || self.lead.load(),
             |base, member| async move {
                 if base.root().scheduler.coordinator_node.is_some() {
                     return Err(unavailable());

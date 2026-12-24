@@ -26,7 +26,7 @@ def status():
                             ownership='managed', state='starting', operation_slots=4,
                             partition_slots=4, running_operations=0, running_partitions=0,
                             queued_operations=0, queued_partitions=0,
-                            heartbeat_age_seconds=None)],
+                            answers=False)],
                 intents=[dict(request_id=REQUEST_ID, node_id=NODE_ID, resource_id=None,
                               action='start', state='pending', attempts=0, error_code=None)],
                 metrics_fresh=False)
@@ -142,7 +142,7 @@ class ClusterTests(unittest.TestCase):
                  ('slots', lambda d: d['nodes'][0].update(operation_slots=True)),
                  ('running', lambda d: d['nodes'][0].update(running_operations=5)),
                  ('queue', lambda d: d['nodes'][0].update(queued_partitions=4097)),
-                 ('heartbeat', lambda d: d['nodes'][0].update(heartbeat_age_seconds=True)),
+                 ('answers', lambda d: d['nodes'][0].update(answers=1)),
                  ('resource', lambda d: d['nodes'][0].update(resource_id='x\n')),
                  ('intent UUID', lambda d: d['intents'][0].update(request_id='invalid')),
                  ('provider text', lambda d: d['intents'][0].update(error_code='provider failed: secret'))]
@@ -159,7 +159,7 @@ class ClusterTests(unittest.TestCase):
         client = self.client()
         data = status()
         second = dict(data['nodes'][0], node_id=REQUEST_ID, state='stopped',
-                      resource_id='opaque / resource', heartbeat_age_seconds=1.5)
+                      resource_id='opaque / resource', answers=True)
         data['nodes'].insert(0, second)
         data['intents'].insert(0, dict(data['intents'][0], request_id=CLUSTER_ID,
                                       node_id=REQUEST_ID, action='stop', state='completed'))

@@ -159,7 +159,6 @@ async fn claim_rejects_independent_ineligible_valid_roots() {
                 c.nodes[0].drain = Some(Drain {
                     id: id(100),
                     requested_at_ms: 0,
-                    ack_seq: None,
                     confirmed_idle: false,
                 });
             }
@@ -255,7 +254,6 @@ fn registered_draining(c: &mut Control) {
     n.drain = Some(Drain {
         id: id(103),
         requested_at_ms: 11,
-        ack_seq: Some(9),
         confirmed_idle: true,
     });
 }

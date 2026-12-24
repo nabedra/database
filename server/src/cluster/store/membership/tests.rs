@@ -342,7 +342,6 @@ async fn gated_registration_and_readiness_lose_to_takeover_drain_or_replacement(
             winner.nodes[0].drain = Some(Drain {
                 id: id(77),
                 requested_at_ms: 0,
-                ack_seq: None,
                 confirmed_idle: false,
             });
         }

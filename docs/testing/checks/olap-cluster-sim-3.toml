@@ -1,0 +1,13 @@
+id = "olap-cluster-sim-3"
+module = "olap"
+kinds = ["S"]
+guarantees = ["OLAP-G11"]
+scenarios = ["R05"]
+tiers = ["T1"]
+# Shard 3 of 4 of `olap-cluster-sim`, with other seeds and without the negative control.
+command = ["cargo", "test", "--locked", "--no-default-features", "--features", "olap,sim", "--lib", "cluster::sim_tests::being_wrong_about_who_is_alive_costs_time_only", "--", "--test-threads=1", "--nocapture"]
+cwd = "server"
+timeout_s = 7200
+needs = []
+result_parser = "cargo-test"
+env = { NABEDRA_SEED = "251", NABEDRA_CASES = "125", CARGO_TARGET_DIR = "target/sim", RUSTFLAGS = "--cfg tokio_unstable", CARGO_PROFILE_DEV_OPT_LEVEL = "1", CARGO_PROFILE_DEV_DEBUG = "0", CARGO_INCREMENTAL = "0" }

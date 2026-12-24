@@ -11,12 +11,11 @@ use super::{
 };
 use crate::{
     cluster::{
-        heartbeat::{HeartbeatSample, HeartbeatWriteResult, HeartbeatWriter},
         machine::{door::Streams, serve::Seat, tls::Service},
         startup_material::composition::{self, BootstrapReady, StartupError, prepare_bootstrap},
     },
     executor::Executor,
-    protocol::{ErrorCode, ProtocolError},
+    protocol::ErrorCode,
     storage::{Namespace, RuntimeStore, Storage},
     worker_pool::WorkerPool,
 };
@@ -65,7 +64,7 @@ pub(super) struct Worker {
     pub(super) receiver: Arc<Mutex<ReceiverState>>,
     pub(super) pin: [u8; 32],
     process: Arc<PayloadLease>,
-    operations: Executor,
+    pub(super) operations: Executor,
     partitions: Executor,
     controls: Executor,
     sending: Executor,
@@ -163,8 +162,49 @@ impl Worker {
             _ => Err(http::failure(ErrorCode::Unauthorized)),
         }
     }
+    /// Whether the coordinator still runs this accepted request, and on this machine.
+    async fn check_accepted(
+        &self,
+        key: &crate::request_queue::RequestKey,
+        digest: &str,
+    ) -> Result<(crate::request_queue::RequestRecord, DataGrant)> {
+        let record = self.queue.record(key.clone())?;
+        let data = self.queue_data_for_record(&record).await?;
+        let expected = self.queue.checked_execution(key.clone(), digest)?;
+        let root = self.root().await?;
+        let catalog = data
+            .storage()
+            .load_table_namespace()
+            .await
+            .map_err(|_| unavailable())?;
+        if catalog.is_frozen()
+            || (!root.template.mode.is_fixed() && catalog.owner_cluster() != Some(root.cluster_id))
+            || root.scheduler.coordinator_node != self.signer.sender().node_id()
+            || root.scheduler.scheduler_term != expected.scheduler_term
+            || catalog.fence() != expected
+        {
+            return Err(unavailable());
+        }
+        Ok((record, data))
+    }
     pub(super) async fn root(&self) -> Result<crate::cluster::state::Control> {
         http::load_root(&self.storage, &self.control_cpu).await
+    }
+    pub(super) fn occupancy(&self) -> Result<super::queue_runtime::Occupancy> {
+        let (_, used_threads, used_bytes) = self.cpu.scheduler().usage()[0];
+        let resources = self.cpu.resources();
+        let state = self.receiver.lock().unwrap();
+        let local = state.snapshot_locked().local.ok_or_else(unavailable)?;
+        let (running_operations, queued_operations, running_partitions, queued_partitions) =
+            local.occupancy();
+        Ok(super::queue_runtime::Occupancy {
+            running_operations: running_operations as u64,
+            queued_operations: queued_operations as u64,
+            running_partitions: running_partitions as u64,
+            queued_partitions: queued_partitions as u64,
+            available_threads: resources.max_threads.saturating_sub(used_threads),
+            available_memory_bytes: resources.working_bytes().saturating_sub(used_bytes),
+        })
     }
     pub(super) fn api_urls(&self) -> Vec<String> {
         api_urls(self.seat.as_ref(), &self.ready)
@@ -211,6 +251,9 @@ impl Worker {
         let request_key = request
             .extensions_mut()
             .remove::<crate::request_queue::RequestKey>();
+        let here = request
+            .extensions_mut()
+            .remove::<Arc<super::reading::Here>>();
         let deadline = nabedra_rt::time::now() + Duration::from_secs(30);
         let path = request.uri().path().to_owned();
         if request.uri().query().is_some() {
@@ -316,34 +359,23 @@ impl Worker {
                     return Err(http::failure(ErrorCode::Unauthorized));
                 }
                 let request_id = response_auth.operation_id().ok_or_else(invalid)?;
-                let key = request_key.ok_or_else(invalid)?;
-                if key.request_id != request_id {
-                    return Err(invalid());
-                }
-                let record = self.queue.record(key.clone())?;
-                let data = self.queue_data_for_record(&record).await?;
-                let expected = self.queue.checked_execution(
-                    key.clone(),
-                    response_auth.request_digest().ok_or_else(invalid)?,
-                )?;
-                let root = self.root().await?;
-                let catalog = data
-                    .storage()
-                    .load_table_namespace()
-                    .await
-                    .map_err(|_| unavailable())?;
-                if catalog.is_frozen()
-                    || (!root.template.mode.is_fixed()
-                        && catalog.owner_cluster() != Some(root.cluster_id))
-                {
-                    return Err(unavailable());
-                }
-                if root.scheduler.coordinator_node != self.signer.sender().node_id()
-                    || root.scheduler.scheduler_term != expected.scheduler_term
-                    || catalog.fence() != expected
-                {
-                    return Err(unavailable());
-                }
+                let (origin, record, data) = match here {
+                    Some(here) if here.record.request_id == request_id => {
+                        let record = here.record.clone();
+                        let data = self.data_for_record(&record).await?;
+                        (super::coordinator::Origin::Here(here), record, data)
+                    }
+                    Some(_) => return Err(invalid()),
+                    None => {
+                        let key = request_key.ok_or_else(invalid)?;
+                        if key.request_id != request_id {
+                            return Err(invalid());
+                        }
+                        let digest = response_auth.request_digest().ok_or_else(invalid)?;
+                        let (record, data) = self.check_accepted(&key, digest).await?;
+                        (super::coordinator::Origin::Queue(key), record, data)
+                    }
+                };
                 let authority = work.start.clone();
                 let binding = self.start(work.start).await?;
                 let mut account = work.owners.account.ok_or_else(unavailable)?;
@@ -359,7 +391,7 @@ impl Worker {
                 // queue attempt that awaits it.
                 let result = Box::pin(super::coordinator::execute(
                     &self,
-                    key,
+                    origin,
                     data,
                     binding,
                     authority,
@@ -400,15 +432,32 @@ impl Worker {
                 let job = accepted.envelope;
                 let mut lease = accepted.lease;
                 let root = self.root().await?;
-                let record = self.queue.record_for_job(&job).inspect_err(|error| {
-                    job.count_failure("worker_queue_record", error.code);
-                })?;
-                let data = self
-                    .queue_data_for_record(&record)
-                    .await
-                    .inspect_err(|error| {
-                        job.count_failure("worker_data_grant", error.code);
-                    })?;
+                // A read that no queue knows. The pin it names says what it may read.
+                let record = if job.queue_binding.is_none() {
+                    if !root.template.mode.is_fixed()
+                        || matches!(job.task, super::job::Task::Prepare { .. })
+                    {
+                        return Err(invalid());
+                    }
+                    None
+                } else {
+                    Some(self.queue.record_for_job(&job).inspect_err(|error| {
+                        job.count_failure("worker_queue_record", error.code);
+                    })?)
+                };
+                let data = match &record {
+                    Some(record) => {
+                        self.queue_data_for_record(record)
+                            .await
+                            .inspect_err(|error| {
+                                job.count_failure("worker_data_grant", error.code);
+                            })?
+                    }
+                    None => DataGrant {
+                        storage: self.storage.clone(),
+                        _handle: None,
+                    },
+                };
                 let catalog = data
                     .storage()
                     .load_table_namespace()
@@ -422,14 +471,19 @@ impl Worker {
                 }
                 let fence = catalog.fence();
                 if root.scheduler.scheduler_term != fence.scheduler_term
-                    || root.scheduler.coordinator_node != response_auth.sender().node_id()
+                    || record.is_some()
+                        && root.scheduler.coordinator_node != response_auth.sender().node_id()
                 {
                     return Err(unavailable());
                 }
-                self.queue.validate_job(&job, fence).inspect_err(|error| {
-                    job.count_failure("worker_queue_fence", error.code);
-                })?;
-                if !matches!(job.task, super::job::Task::Prepare { .. }) {
+                if record.is_some() {
+                    self.queue.validate_job(&job, fence).inspect_err(|error| {
+                        job.count_failure("worker_queue_fence", error.code);
+                    })?;
+                }
+                if let Some(record) = &record
+                    && !matches!(job.task, super::job::Task::Prepare { .. })
+                {
                     let capture = job
                         .snapshot
                         .table_capture
@@ -437,7 +491,7 @@ impl Worker {
                         .ok_or_else(unavailable)?;
                     if !match capture.pin_id {
                         Some(pin) => {
-                            super::queue_runtime::request_has_pin(&record, job.table.id, pin)?
+                            super::queue_runtime::request_has_pin(record, job.table.id, pin)?
                         }
                         None => false,
                     } {
@@ -445,7 +499,8 @@ impl Worker {
                         return Err(unavailable());
                     }
                 }
-                job.validate_table_capture(&data.storage(), &self.cpu, fence)
+                let reads = job
+                    .validate_table_capture(data.storage(), &self.cpu, fence)
                     .await?;
                 let pin = self.pin;
                 cpu(&self.control_cpu, move |_| {
@@ -464,7 +519,7 @@ impl Worker {
                     }
                 }
                 let Reply::Accepted(result) = lease
-                    .command(Command::ExecuteCaptured(data.storage()))
+                    .command(Command::ExecuteCaptured(reads))
                     .await
                     .inspect_err(|error| job.count_failure("worker_execute", error))
                     .map_err(job_command_error)?
@@ -523,21 +578,10 @@ impl Worker {
                             .unwrap()
                             .sample_barrier(prepared, self.initialization, accepted.owner.key())
                             .map_err(|_| unavailable())?;
-                        let ticket = self
+                        let observation = self
                             .owners
-                            .publish_proof(sample, self.storage.clone(), deadline)
+                            .finish_drain(sample)
                             .map_err(|_| unavailable())?;
-                        self.owners
-                            .wait_proof(&ticket)
-                            .await
-                            .map_err(|_| unavailable())?;
-                        let proof = self
-                            .owners
-                            .take_proof(&ticket, &accepted.owner.key())
-                            .ok_or_else(unavailable)?;
-                        drop(ticket);
-                        let observation =
-                            self.owners.finish_drain(proof).map_err(|_| unavailable())?;
                         let bytes = auth::DrainReply::from_observation(&observation)
                             .encode()
                             .map_err(|_| invalid())?;
@@ -945,48 +989,137 @@ async fn worker_process(
         super::queue_runtime::outgoing_capacity(&input.template)?,
     ));
     let scratch = std::env::temp_dir().join(format!("nabedra-worker-{incarnation}"));
-    let work=async {
-        let path=scratch.clone();cpu(&cpu_pool,move |_|std::fs::create_dir(&path).map_err(|_|unavailable())).await?;
-        let mut process=owners.start_boot(&boot,initialization,scratch.clone(),SpoolLimits::new(2*1024*1024*1024,220_000).map_err(|_|invalid())?).map_err(|_|unavailable())?;
-        let process_ready=process.process_ready().await.map_err(|_|unavailable())?;
-        let configured=super::initialization::InitializedWorker::validate(boot,initialization,ready.clone(),storage.clone(),&cpu_pool).await?;
-        receiver.lock().unwrap().complete_initialization(process_ready,configured).map_err(|_|invalid())?;
-        let tls=crate::runtime::retained_tls(ready.prepared.tls.as_ref())?;
+    let work = async {
+        let path = scratch.clone();
+        cpu(&cpu_pool, move |_| {
+            std::fs::create_dir(&path).map_err(|_| unavailable())
+        })
+        .await?;
+        let mut process = owners
+            .start_boot(
+                &boot,
+                initialization,
+                scratch.clone(),
+                SpoolLimits::new(2 * 1024 * 1024 * 1024, 220_000).map_err(|_| invalid())?,
+            )
+            .map_err(|_| unavailable())?;
+        let process_ready = process.process_ready().await.map_err(|_| unavailable())?;
+        let configured = super::initialization::InitializedWorker::validate(
+            boot,
+            initialization,
+            ready.clone(),
+            storage.clone(),
+            &cpu_pool,
+        )
+        .await?;
+        receiver
+            .lock()
+            .unwrap()
+            .complete_initialization(process_ready, configured)
+            .map_err(|_| invalid())?;
+        let tls = crate::runtime::retained_tls(ready.prepared.tls.as_ref())?;
         crate::engine::plan::prepare()?;
-        let worker=Arc::new(Worker{#[cfg(test)] test_job_barrier:Mutex::new(None),#[cfg(test)] test_terminal_replication_barrier:Mutex::new(None),ready,storage,registry,cpu:partition_pool.clone(),control_cpu:cpu_pool.clone(),control_budget,progress_budget,coordination_slots,signer,client,api_client,seat:seat.clone(),initialization,owners:owners.clone(),receiver,pin,process:Arc::new(process),operations:Executor::new(coordination_slots,0)?,partitions:Executor::new(partition_slots,0)?,controls:Executor::new(8,0)?,sending:Executor::new(partition_slots,0)?,operation_transport:Arc::new(Semaphore::new(coordination_slots)),partition_transport:Arc::new(Semaphore::new(partition_slots)),control_transport:Arc::new(Semaphore::new(8)),accepting:AtomicBool::new(true),queue:super::queue_runtime::QueueRuntime::new(),remote_scheduler:super::coordinator::RemoteScheduler::new()});
+        let worker = Arc::new(Worker {
+            #[cfg(test)]
+            test_job_barrier: Mutex::new(None),
+            #[cfg(test)]
+            test_terminal_replication_barrier: Mutex::new(None),
+            ready,
+            storage,
+            registry,
+            cpu: partition_pool.clone(),
+            control_cpu: cpu_pool.clone(),
+            control_budget,
+            progress_budget,
+            coordination_slots,
+            signer,
+            client,
+            api_client,
+            seat: seat.clone(),
+            initialization,
+            owners: owners.clone(),
+            receiver,
+            pin,
+            process: Arc::new(process),
+            operations: Executor::new(coordination_slots, 0)?,
+            partitions: Executor::new(partition_slots, 0)?,
+            controls: Executor::new(8, 0)?,
+            sending: Executor::new(partition_slots, 0)?,
+            operation_transport: Arc::new(Semaphore::new(coordination_slots)),
+            partition_transport: Arc::new(Semaphore::new(partition_slots)),
+            control_transport: Arc::new(Semaphore::new(8)),
+            accepting: AtomicBool::new(true),
+            queue: super::queue_runtime::QueueRuntime::new(),
+            remote_scheduler: super::coordinator::RemoteScheduler::new(),
+        });
         startup.set_stage("initialize_queue");
         worker.initialize_queue().await.inspect_err(|error| {
             eprintln!("nabedra-db: worker queue initialization failed: {error}");
         })?;
-        let root=worker.root().await?;
-        let node=root.nodes.iter().find(|n|Some(n.node_id)==worker.signer.sender().node_id()).ok_or_else(unavailable)?;
-        let writer=worker.owners.heartbeat_writer();
-        *writer.lock().await=Some(HeartbeatWriter::new(crate::cluster::runtime::heartbeat_binding(&root,node)?).map_err(|_|invalid())?);
-        let (stop,mut stopped)=tokio::sync::watch::channel(false);
-        let queue_owner=worker.clone();let queue_task=nabedra_rt::task::spawn(queue_owner.queue_pump(stop.subscribe()));
-        let heartbeat_interval=Duration::from_millis(root.timing.heartbeat_ms);
-        let owner=worker.clone();
-        let heartbeat=nabedra_rt::task::spawn(async move {
-            loop {
-                owner.owners.reap();
-                let sample={let (_,used_threads,used_bytes)=owner.cpu.scheduler().usage()[0];let state=owner.receiver.lock().unwrap();let snap=state.snapshot_locked();let local=snap.local.ok_or_else(unavailable)?;let (ro,qo,rp,qp)=local.occupancy();HeartbeatSample{available_threads:Some(owner.cpu.resources().max_threads.saturating_sub(used_threads)),available_memory_bytes:Some(owner.cpu.resources().working_bytes().saturating_sub(used_bytes)),running_operations:ro as u64,queued_operations:qo as u64,running_partitions:rp as u64,queued_partitions:qp as u64,drain_id:local.drain_id(),accepting:owner.accepting.load(Ordering::Acquire)&&local.drain_id().is_none()}};
-                let outcome=writer.lock().await.as_mut().ok_or_else(unavailable)?.publish(&owner.storage,sample,nabedra_rt::time::now()+Duration::from_secs(5)).await;
-                if matches!(outcome,Ok(HeartbeatWriteResult::Exhausted)){owner.accepting.store(false,Ordering::Release);}
-                tokio::select!{_=stopped.changed()=>break,_=nabedra_rt::time::sleep(heartbeat_interval)=>{}}
-            }
-            Ok::<(),ProtocolError>(())
-        });
-        let mut app=Router::new();for path in ["operations","jobs","readiness","dependencies/open","dependencies/close","drain"]{app=app.route(&format!("/internal/v1/{path}"),post(internal));}
-        let app=app.route(super::queue_transport::PATH,post(super::queue_runtime::handler)).route(super::stream::PATH,post(super::stream::handler)).route("/health/live",get(||async{"true"})).with_state(worker.clone());
+        let (stop, _) = tokio::sync::watch::channel(false);
+        let queue_owner = worker.clone();
+        let queue_task = nabedra_rt::task::spawn(queue_owner.queue_pump(stop.subscribe()));
+        let mut app = Router::new();
+        for path in [
+            "operations",
+            "jobs",
+            "readiness",
+            "dependencies/open",
+            "dependencies/close",
+            "drain",
+        ] {
+            app = app.route(&format!("/internal/v1/{path}"), post(internal));
+        }
+        let alive = [(http::INCARNATION, incarnation.to_string())];
+        let app = app
+            .route(
+                super::queue_transport::PATH,
+                post(super::queue_runtime::handler),
+            )
+            .route(super::stream::PATH, post(super::stream::handler))
+            .route("/health/live", get(|| async { (alive, "true") }))
+            .with_state(worker.clone());
         startup.set_stage("serve");
-        let stop_serving=async{match &seat{Some(seat)=>seat.stopped().await,None=>crate::runtime::shutdown_signal().await}worker.accepting.store(false,Ordering::Release);worker.operations.stop_accepting();worker.partitions.stop_accepting();worker.controls.stop_accepting();};
-        let served=match listener{Ingress::Own(listener)=>crate::runtime::serve_router_with_budget(listener,app,tls,partition_slots,stop_serving).await,Ingress::Door(streams)=>crate::network::serve_streams(streams,app,partition_slots,stop_serving).await}.map_err(|_|unavailable());
-        worker.operations.drain().await;worker.partitions.drain().await;worker.controls.drain().await;worker.sending.drain().await;
+        if let Some(seat) = &seat {
+            *seat.reader.lock().unwrap() = Some(Arc::new(super::reading::Reader::of(&worker)));
+        }
+        let stop_serving = async {
+            match &seat {
+                Some(seat) => seat.stopped().await,
+                None => crate::runtime::shutdown_signal().await,
+            }
+            worker.accepting.store(false, Ordering::Release);
+            worker.operations.stop_accepting();
+            worker.partitions.stop_accepting();
+            worker.controls.stop_accepting();
+        };
+        let served = match listener {
+            Ingress::Own(listener) => {
+                crate::runtime::serve_router_with_budget(
+                    listener,
+                    app,
+                    tls,
+                    partition_slots,
+                    stop_serving,
+                )
+                .await
+            }
+            Ingress::Door(streams) => {
+                crate::network::serve_streams(streams, app, partition_slots, stop_serving).await
+            }
+        }
+        .map_err(|_| unavailable());
+        worker.operations.drain().await;
+        worker.partitions.drain().await;
+        worker.controls.drain().await;
+        worker.sending.drain().await;
         worker.queue.streams.stop();
-        stop.send_replace(true);queue_task.await.map_err(|_|unavailable())??;heartbeat.await.map_err(|_|unavailable())??;
+        stop.send_replace(true);
+        queue_task.await.map_err(|_| unavailable())??;
         drop(worker);
         served
-    }.await;
+    }
+    .await;
     let drained = owners.close_and_drain().await.map_err(|_| {
         eprintln!("nabedra-db: payload shutdown failed");
         unavailable()

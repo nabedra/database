@@ -113,9 +113,8 @@ class ElectionCluster(LocalCluster):
         return {"host": host, "port": port}
 
     def control(self):
-        value = self.read_object(CONTROL)
-        assert value is not None, "control root absent"
-        return value
+        # A read that meets a write of the store says "locked", which is not "absent".
+        return wait_for(lambda: self.read_object(CONTROL), "control root absent", 5)
 
     def namespace_root(self):
         value = self.read_object(CATALOG)

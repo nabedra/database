@@ -188,22 +188,22 @@ def ordinary_work(cluster, table, rows, rate, first_batch, stop):
 
 
 def observed_resources(observer, start, end):
-    os_samples, heartbeat_samples = defaultdict(list), defaultdict(list)
+    os_samples, occupancy_samples = defaultdict(list), defaultdict(list)
     for sample in observer.samples:
         if start <= sample['time'] <= end:
             os_samples[sample['node']].append(sample)
-    for sample in observer.heartbeats:
+    for sample in observer.occupancy:
         if start <= sample['time'] <= end:
-            heartbeat_samples[sample['node']].append(sample)
+            occupancy_samples[sample['node']].append(sample)
     return {node: {
         'ps_samples': len(os_samples[node]),
-        'heartbeat_samples': len(heartbeat_samples[node]),
+        'occupancy_samples': len(occupancy_samples[node]),
         'peak_rss_bytes': max((sample['rss_bytes'] for sample in os_samples[node]), default=None),
-        'peak_charged_working_bytes': max((sample['charged_bytes'] for sample in heartbeat_samples[node]), default=None),
-        'peak_occupied_slots': max((sample['used_threads'] for sample in heartbeat_samples[node]), default=None),
+        'peak_charged_working_bytes': max((sample['charged_bytes'] for sample in occupancy_samples[node]), default=None),
+        'peak_occupied_slots': max((sample['used_threads'] for sample in occupancy_samples[node]), default=None),
         'mean_sampled_active_slot_fraction': (
-            sum(sample['used_threads'] / sample['max_threads'] for sample in heartbeat_samples[node])
-            / len(heartbeat_samples[node]) if heartbeat_samples[node] else None),
+            sum(sample['used_threads'] / sample['max_threads'] for sample in occupancy_samples[node])
+            / len(occupancy_samples[node]) if occupancy_samples[node] else None),
     } for node in observer.cluster.workers}
 
 

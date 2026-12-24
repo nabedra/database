@@ -28,6 +28,9 @@ use std::{
 };
 use uuid::Uuid;
 
+/// In the answer of a worker to `/health/live`: which worker it is. Not signed, so it is advice.
+pub(crate) const INCARNATION: &str = "x-nabedra-incarnation";
+
 pub(crate) type Result<T> = std::result::Result<T, ProtocolError>;
 pub(crate) fn failure(code: ErrorCode) -> ProtocolError {
     operation_error(code, "cluster exchange failed")

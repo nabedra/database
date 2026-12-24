@@ -282,7 +282,7 @@ fn constructed_candidates_enforce_paths_capacities_and_encoded_limits() {
 #[test]
 fn full_timing_defaults_and_relations_are_checked_on_decode_and_encode() {
     let t = Timing::default();
-    let expected = json!({"heartbeat_ms":5000,"expiry_ms":15000,"readiness_ms":300000,"drain_ms":300000,"lease_ms":15000,"renew_ms":5000,"stabilization_ms":60000,"cooldown_ms":30000,"retry_initial_ms":1000,"retry_max_ms":30000,"max_attempts":8});
+    let expected = json!({"readiness_ms":300000,"drain_ms":300000,"lease_ms":15000,"renew_ms":5000,"stabilization_ms":60000,"cooldown_ms":30000,"retry_initial_ms":1000,"retry_max_ms":30000,"max_attempts":8});
     assert_eq!(
         serde_json::from_slice::<Value>(&t.encode().unwrap()).unwrap(),
         expected
@@ -320,9 +320,6 @@ fn full_timing_defaults_and_relations_are_checked_on_decode_and_encode() {
         t.renew_ms = renew;
         assert_eq!(t.validate().is_ok(), valid);
     }
-    let mut bad = t.clone();
-    bad.heartbeat_ms = bad.expiry_ms;
-    assert!(bad.encode().is_err());
     let mut bad = t;
     bad.retry_initial_ms = bad.retry_max_ms + 1;
     assert!(bad.encode().is_err());

@@ -55,13 +55,13 @@ fn valid_records_and_lifecycle_expansion() {
         decode_api(lifecycle("{}").as_bytes()).unwrap().lifecycle,
         Timing::default()
     );
-    let t = decode_api(lifecycle(r#"{"heartbeat_ms":1000,"max_attempts":3}"#).as_bytes())
+    let t = decode_api(lifecycle(r#"{"drain_ms":1000,"max_attempts":3}"#).as_bytes())
         .unwrap()
         .lifecycle;
     assert_eq!(
         t,
         Timing {
-            heartbeat_ms: 1000,
+            drain_ms: 1000,
             max_attempts: 3,
             ..Timing::default()
         }
@@ -69,7 +69,7 @@ fn valid_records_and_lifecycle_expansion() {
     for patch in [
         "null",
         "[]",
-        r#"{"heartbeat_ms":15000}"#,
+        r#"{"heartbeat_ms":1000}"#,
         r#"{"renew_ms":7500}"#,
         r#"{"retry_initial_ms":30001}"#,
         r#"{"drain_ms":0}"#,

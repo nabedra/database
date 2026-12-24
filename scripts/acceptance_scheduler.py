@@ -414,14 +414,18 @@ class Cluster:
                 row = db.execute('SELECT body FROM objects WHERE key=?', ('scheduler/' + key,)).fetchone()
                 assert row is not None, key
                 return json.loads(row[0])
-            cursor = load('catalog.json')['decision_head']
+            heads = [key for key, in db.execute(
+                "SELECT key FROM objects WHERE key LIKE 'scheduler/table-control/heads/%'")]
             seen, count = set(), 0
-            while cursor is not None:
-                assert cursor not in seen, 'durable decision cycle'
-                seen.add(cursor)
-                decision = load('decisions/' + cursor + '.json')
-                count += decision['request_id'] == identity
-                cursor = decision['parent']
+            for key in heads:
+                head = load(key.removeprefix('scheduler/'))
+                table, cursor = key.rsplit('/', 1)[1].removesuffix('.json'), head['decision_head']
+                while cursor is not None:
+                    assert cursor not in seen, 'durable decision cycle'
+                    seen.add(cursor)
+                    decision = load(f'table-control/decisions/{table}/{cursor}.json')
+                    count += decision['request_id'] == identity
+                    cursor = decision['parent']
             return count
 
     def partition_objects(self):
@@ -627,13 +631,26 @@ def run(binary):
                 assert uncertain['error']['outcome'] == 'unknown', uncertain
             wait_for(lambda: cluster.control()['scheduler']['coordinator_node'] != old,
                      'scheduler was not replaced after unacknowledged submission', 50)
-            status, recovered = request(cluster.api_door.url, 'POST', '/v1/requests',
-                                        cluster.auth['data_token'], unacknowledged_body)
-            assert status == 202, (status, recovered)
-            assert cluster.terminal(recovered)['state'] == 'succeeded'
-            assert cluster.decision_count(unacknowledged_id) == 1
+            def answered():
+                # The next owner says that it isn't ready yet, for as long as it recovers the catalog.
+                answer_of_retry[:] = request(cluster.api_door.url, 'POST', '/v1/requests',
+                                             cluster.auth['data_token'], unacknowledged_body)
+                return answer_of_retry[0] != 503
+            answer_of_retry = []
+            wait_for(answered, 'the next owner never answered', 30)
+            status, recovered = answer_of_retry
+            # The mutation was bound to the term of the killed owner, and the takeover ended that term. So the
+            # same identity is refused for good, and only a new one runs.
+            if status == 202:
+                assert cluster.terminal(recovered)['state'] == 'succeeded'
+                assert cluster.decision_count(unacknowledged_id) == 1
+            else:
+                assert status == 404 and recovered['error']['outcome'] == 'not_applied', (status, recovered)
+                assert cluster.decision_count(unacknowledged_id) == 0
+                again = cluster.submit('table.update', unacknowledged_body['payload'])
+                assert cluster.terminal(again)['state'] == 'succeeded'
             cluster.start_worker(uuid.UUID(old).int, old_threads)
-            evidence.append('Q03: no acceptance before complete-copy ACK; owner SIGKILL and exact-body retry recovered one durable decision')
+            evidence.append('Q03: no acceptance before complete-copy ACK; owner SIGKILL and exact-body retry got one definite outcome')
             # R05: a paused owner loses authority; resuming it cannot publish a second mutation.
             paused_id = str(uuid.uuid4())
             pause_gate = cluster.gate(paused_id)

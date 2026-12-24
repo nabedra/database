@@ -1,5 +1,8 @@
 //! What a query may use: memory out of the worker's budget, and temporary files on its disk.
-use crate::scheduling::{MemoryCharge, ResourceScheduler};
+use crate::{
+    scheduling::{MemoryCharge, ResourceScheduler},
+    worker_pool::WorkerPool,
+};
 use nabedra_columnar::operators::{Disk, Memory, Space};
 use std::sync::{
     Arc, Condvar, Mutex, MutexGuard, PoisonError,
@@ -35,7 +38,7 @@ impl Granted {
 
 impl Budget {
     /// `own` bytes are granted already, to the job that runs the query.
-    pub fn new(
+    fn new(
         scheduler: ResourceScheduler,
         node: u64,
         own: u64,
@@ -52,6 +55,16 @@ impl Budget {
                 ..Granted::default()
             }),
         })
+    }
+
+    /// For a job of the pool that has `own` bytes.
+    pub fn of_job(pool: &WorkerPool, own: u64, threads: u64) -> Arc<Self> {
+        let resources = pool.resources();
+        let task = resources.task_memory_limit_bytes;
+        // Each thread may hold what one task may, and one more task can always start beside them.
+        let limit = task.saturating_mul(threads);
+        let headroom = task.min(resources.working_bytes() / 8);
+        Self::new(pool.scheduler().clone(), 0, own, limit, headroom)
     }
 
     fn state(&self) -> MutexGuard<'_, Granted> {

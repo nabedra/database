@@ -163,7 +163,23 @@ pub(super) struct DurableView {
     boot: Arc<ReceiverIdentity>,
     observation: OwnershipObservation,
     local: Eligibility,
-    coordinators: Vec<Arc<Sender>>,
+    /// Machines that gave this one parts of their work, each checked when it did.
+    senders: Vec<Arc<Sender>>,
+    /// Every machine that may do so now.
+    members: Vec<Boot>,
+}
+/// One start of a machine.
+type Boot = (Option<Uuid>, Option<Uuid>, Option<Uuid>);
+fn boot_of(sender: &Sender) -> Boot {
+    (sender.node_id(), sender.incarnation(), sender.session_id())
+}
+fn members(root: &crate::cluster::state::Control) -> Vec<Boot> {
+    let work = root.nodes.iter().filter(|n| super::auth::verified_work(n));
+    work.map(|node| {
+        let session = node.session.as_ref().map(|session| session.id);
+        (Some(node.node_id), node.incarnation, session)
+    })
+    .collect()
 }
 /// No Clone or caller-visible constructor. R04c2 owns retained-start issuance.
 #[allow(dead_code)] // R04c will issue the receipt outside the receiver lock.
@@ -283,7 +299,7 @@ impl LocalAdmission {
     fn initialized(&self) -> bool {
         matches!(self.init, InitState::Initialized { .. })
     }
-    pub(super) fn observe(&mut self, view: DurableView) -> Result<(), Refusal> {
+    pub(super) fn observe(&mut self, mut view: DurableView) -> Result<(), Refusal> {
         if self.integrity_failed {
             return Err(Refusal::Ineligible);
         }
@@ -308,15 +324,40 @@ impl LocalAdmission {
         if let Eligibility::Draining(id) | Eligibility::RegisteredDraining(id) = view.local {
             self.observe_drain(&view.boot, id)?;
         }
+        // Several machines give out parts at the same time.
+        for sender in self.durable.iter().flat_map(|old| &old.senders) {
+            if view.members.contains(&boot_of(sender)) && !view.senders.contains(sender) {
+                view.senders.push(sender.clone());
+            }
+        }
+        view.senders.sort_unstable_by_key(|sender| boot_of(sender));
         if self.durable.as_ref().is_none_or(|old| {
             old.observation != view.observation
                 || old.local != view.local
-                || old.coordinators != view.coordinators
+                || old.senders != view.senders
         }) {
             self.evidence.admit()?;
             self.durable = Some(view);
+            self.forget_senders();
         }
         Ok(())
+    }
+    /// A machine that is gone closes nothing any more, so its permits close here.
+    fn forget_senders(&mut self) {
+        let Some(view) = &self.durable else {
+            return;
+        };
+        let mut gone = Vec::new();
+        for d in self.dependencies.iter_mut().flatten() {
+            let sender = &d.binding.coordinator;
+            if *sender != self.coordinator && !view.members.contains(&boot_of(sender)) {
+                d.closing = true;
+                gone.push(d.key);
+            }
+        }
+        for key in gone {
+            self.reap_dependency(key);
+        }
     }
     pub(super) fn observe_drain(
         &mut self,
@@ -348,7 +389,7 @@ impl LocalAdmission {
             return Err(Refusal::Closed);
         }
         if let Some(b) = binding
-            && !v.coordinators.contains(&b.coordinator)
+            && !v.senders.contains(&b.coordinator)
             // Verified local eligibility also proves this boot as coordinator.
             && b.coordinator != self.coordinator
         {
@@ -780,7 +821,7 @@ mod ownership_tests {
                 .unwrap()
                 .fingerprint()
                 .unwrap();
-            let value = json!({"version":1,"cluster_id":id(1),"name":"Synthetic","config":{"generation":2,"worker_semantic_fingerprint":"d".repeat(64),"storage_fingerprint":"a".repeat(64),"auth_fingerprint":"b".repeat(64),"template_fingerprint":fingerprint,"lifecycle_fingerprint":"c".repeat(64),"adapter_contract":null},"provisioning":"external","template":template,"timing":Timing::default(),"revision":1,"change_id":id(20),"policy":{"revision":1,"mode":"fixed","desired":1,"min_nodes":1,"max_nodes":1},"controller":{"owner_id":null,"epoch":0,"lease_state":"released","lease_until_ms":null},"scheduler":{"cooldown_until_ms":0,"backoff_until_ms":0,"failures":0,"low_since_ms":null},"admin_seq":0,"admin_head":null,"nodes":[{"node_id":id(3),"launch_id":null,"resource_id":format!("external:{}",id(3)),"ownership":"external","state":"ready","incarnation":id(4),"retired_incarnations":[],"endpoint":"http://worker/","operation_slots":4,"partition_slots":4,"queue_size":64,"registration":"verified","session":{"id":id(5),"verifier":hex(&worker_verifier(id(1),id(3),id(4),id(5),&key.public_key()))},"drain":null}],"intents":[]});
+            let value = json!({"version":2,"cluster_id":id(1),"name":"Synthetic","config":{"generation":2,"worker_semantic_fingerprint":"d".repeat(64),"storage_fingerprint":"a".repeat(64),"auth_fingerprint":"b".repeat(64),"template_fingerprint":fingerprint,"lifecycle_fingerprint":"c".repeat(64),"adapter_contract":null},"provisioning":"external","template":template,"timing":Timing::default(),"revision":1,"change_id":id(20),"policy":{"revision":1,"mode":"fixed","desired":1,"min_nodes":1,"max_nodes":1},"controller":{"owner_id":null,"epoch":0,"lease_state":"released","lease_until_ms":null},"scheduler":{"cooldown_until_ms":0,"backoff_until_ms":0,"failures":0,"low_since_ms":null},"admin_seq":0,"admin_head":null,"nodes":[{"node_id":id(3),"launch_id":null,"resource_id":format!("external:{}",id(3)),"ownership":"external","state":"ready","incarnation":id(4),"retired_incarnations":[],"endpoint":"http://worker/","operation_slots":4,"partition_slots":4,"queue_size":64,"registration":"verified","session":{"id":id(5),"verifier":hex(&worker_verifier(id(1),id(3),id(4),id(5),&key.public_key()))},"drain":null}],"intents":[]});
             let root = Control::decode(&serde_json::to_vec(&value).unwrap()).unwrap();
             let sender = Arc::new(Self::sender(&key, id(3), id(4), id(5)));
             Self {
@@ -873,13 +914,14 @@ mod ownership_tests {
                 boot: Arc::new(self.boot()),
                 observation: OwnershipObservation::new(&root).unwrap(),
                 local,
-                coordinators: std::iter::once(&self.sender)
+                senders: std::iter::once(&self.sender)
                     .chain(&self.peers)
                     .filter(|sender| {
                         current(sender).is_some_and(|n| n.state != NodeState::Starting)
                     })
                     .cloned()
                     .collect(),
+                members: members(&root),
             }
         }
         fn core(&self, operations: usize, partitions: usize, queue: usize) -> LocalAdmission {
@@ -1356,7 +1398,6 @@ mod ownership_tests {
             f.root.nodes[0].drain = Some(crate::cluster::member::Drain {
                 id: id(71),
                 requested_at_ms: 0,
-                ack_seq: None,
                 confirmed_idle: false,
             });
             a.observe(f.view()).unwrap();
@@ -1440,7 +1481,7 @@ mod ownership_tests {
         let f = Fixture::new();
         let local = f.core(1, 1, 0);
         let view = checked_view(&f, "operation", &f.root, local.boot()).unwrap();
-        assert!(view.durable.coordinators.is_empty());
+        assert!(view.durable.senders.is_empty());
         assert!(view.eligible.auth().route() == super::super::auth::Route::Operations);
         let binding = Binding {
             coordinator: Arc::new((*f.sender).clone()),
@@ -1534,7 +1575,6 @@ mod ownership_tests {
             f.root.nodes[0].drain = Some(crate::cluster::member::Drain {
                 id: id(99),
                 requested_at_ms: 0,
-                ack_seq: None,
                 confirmed_idle: false,
             });
             let view = checked_view(&f, "drain", &f.root, boot.clone()).unwrap();
@@ -1858,7 +1898,6 @@ impl LocalAdmission {
     }
 }
 impl LocalSnapshot {
-    #[allow(dead_code)] // R04c supplies these derived counts to heartbeat samples.
     pub(super) fn occupancy(&self) -> (usize, usize, usize, usize) {
         (
             self.operations.running,
@@ -1924,11 +1963,11 @@ impl DurableRequestView {
             }
             _ => Eligibility::Denied,
         };
-        let mut coordinators = Vec::with_capacity(1);
+        let mut senders = Vec::with_capacity(1);
         if eligible.auth().sender().role() == super::auth::Role::Worker {
             let sender = eligible.auth().sender();
             if super::auth::checked_worker(root, sender).is_ok_and(super::auth::verified_work) {
-                coordinators.push(Arc::new(sender.clone()));
+                senders.push(Arc::new(sender.clone()));
             }
         }
         let membership =
@@ -1940,7 +1979,8 @@ impl DurableRequestView {
                 boot,
                 observation,
                 local,
-                coordinators,
+                senders,
+                members: members(root),
             },
         })
     }
@@ -2200,7 +2240,8 @@ impl StartSubject {
             boot,
             observation,
             local,
-            coordinators: vec![binding.coordinator.clone()],
+            senders: vec![binding.coordinator.clone()],
+            members: members(root),
         };
         Ok(CheckedStart {
             subject: StartSubject {
@@ -2505,7 +2546,6 @@ impl LocalAdmission {
 pub(super) struct BarrierPreparation {
     boot: Arc<ReceiverIdentity>,
     observation: OwnershipObservation,
-    binding: crate::cluster::heartbeat::HeartbeatBinding,
     drain: Uuid,
 }
 impl BarrierPreparation {
@@ -2520,22 +2560,9 @@ impl BarrierPreparation {
         if node.state != NodeState::Draining || node.registration != Registration::Verified {
             return Err(Refusal::Ineligible);
         }
-        let session = node.session.as_ref().ok_or(Refusal::Invalid)?;
-        let binding = crate::cluster::heartbeat::HeartbeatBinding {
-            resources: node.resources,
-            cluster_id: root.cluster_id,
-            node_id: node.node_id,
-            incarnation: node.incarnation.ok_or(Refusal::Invalid)?,
-            session_id: session.id,
-            verifier: session.verifier.clone(),
-            operation_slots: node.operation_slots,
-            partition_slots: node.partition_slots,
-            queue_size: node.queue_size,
-        };
         Ok(Self {
             boot,
             observation,
-            binding,
             drain: node.drain.as_ref().ok_or(Refusal::Invalid)?.id,
         })
     }
@@ -2549,7 +2576,6 @@ pub(super) struct BarrierSample {
     observer: super::payload_owner::ControlKey,
     authority: Arc<std::sync::OnceLock<RetainedRequestAuthority>>,
     generation: u64,
-    heartbeat: crate::cluster::heartbeat::HeartbeatSample,
 }
 impl std::fmt::Debug for BarrierSample {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -2557,18 +2583,8 @@ impl std::fmt::Debug for BarrierSample {
     }
 }
 impl BarrierSample {
-    pub(super) fn proof_observer_matches(&self, key: &super::payload_owner::ControlKey) -> bool {
-        self.observer == *key
-    }
-
-    pub(super) fn binding(&self) -> &crate::cluster::heartbeat::HeartbeatBinding {
-        &self.prepared.binding
-    }
     pub(super) fn request_binding(&self) -> &super::auth::RequestBinding {
         &self.authority.get().expect("checked authority").binding
-    }
-    pub(super) fn heartbeat(&self) -> &crate::cluster::heartbeat::HeartbeatSample {
-        &self.heartbeat
     }
 }
 impl ReceiverState {
@@ -2580,29 +2596,17 @@ impl ReceiverState {
         observer: super::payload_owner::ControlKey,
     ) -> Result<BarrierSample, Refusal> {
         let local = self.local().ok_or(Refusal::Invalid)?;
-        let generation = 0;
         let authority = self
             .payload
             .control_authority(&observer)
             .ok_or(Refusal::Stale)?;
-        let snapshot = local.snapshot();
         let mut sample = BarrierSample {
             prepared,
             process,
             init: local.init,
             observer,
             authority,
-            generation,
-            heartbeat: crate::cluster::heartbeat::HeartbeatSample {
-                available_threads: None,
-                available_memory_bytes: None,
-                running_operations: snapshot.operations.running as u64,
-                running_partitions: snapshot.partitions.running as u64,
-                queued_operations: snapshot.operations.queued as u64,
-                queued_partitions: snapshot.partitions.queued as u64,
-                drain_id: snapshot.drain_id(),
-                accepting: false,
-            },
+            generation: 0,
         };
         if !self.barrier_facts_match(&sample) {
             return Err(Refusal::Stale);
@@ -2690,12 +2694,12 @@ impl ReceiverState {
     }
 }
 
-/// A local, one-use result retaining the original authenticated request and cycle.
-/// It supplies no controller or process termination authority.
+/// What this process says about its own drain: the original authenticated request, and whether any
+/// work was left at that moment. The barrier never opens again for this incarnation, so `idle` stays
+/// true once it is.
 pub(super) struct DrainObservation {
-    proof: super::drain_observation::ReapedProof,
+    sample: BarrierSample,
     idle: bool,
-    sequence: u64,
 }
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum DrainRefusal {
@@ -2710,64 +2714,43 @@ impl std::fmt::Debug for DrainObservation {
 impl DrainObservation {
     pub(super) fn finish(
         receiver: &std::sync::Mutex<ReceiverState>,
-        proof: super::drain_observation::ReapedProof,
+        sample: BarrierSample,
     ) -> Result<Self, DrainRefusal> {
-        // Keep proof destruction outside ReceiverState, including every refusal.
-        let checked = {
-            let state = receiver.lock().unwrap();
-            state.check_drain_completion(&proof)
-        };
-        let (idle, sequence) = checked?;
+        let checked = receiver.lock().unwrap().check_drain_completion(&sample);
         Ok(Self {
-            proof,
-            idle,
-            sequence,
+            idle: checked?,
+            sample,
         })
     }
     pub(super) fn request_binding(&self) -> &super::auth::RequestBinding {
-        self.proof.sample().request_binding()
+        self.sample.request_binding()
     }
     pub(super) fn drain_id(&self) -> Uuid {
-        self.proof.sample().prepared.drain
+        self.sample.prepared.drain
     }
     pub(super) fn idle(&self) -> bool {
         self.idle
     }
-    pub(super) fn sequence(&self) -> u64 {
-        self.sequence
-    }
 }
 impl ReceiverState {
-    fn check_drain_completion(
-        &self,
-        proof: &super::drain_observation::ReapedProof,
-    ) -> Result<(bool, u64), DrainRefusal> {
-        let sample = proof.sample();
-        let ack = proof.acknowledgement().ok_or(DrainRefusal::Unavailable)?;
-        if ack.sequence() == 0
-            || ack.binding() != sample.binding()
-            || ack.sample() != sample.heartbeat()
-        {
-            return Err(DrainRefusal::Invalid);
-        }
+    fn check_drain_completion(&self, sample: &BarrierSample) -> Result<bool, DrainRefusal> {
         if !self.barrier_facts_match(sample) {
             return Err(DrainRefusal::Invalid);
         }
         let local = self.local().ok_or(DrainRefusal::Invalid)?;
         let generation = local.evidence.settled().ok_or(DrainRefusal::Unavailable)?;
-        let owners =
-            self.payload
-                .drain_work_for_reaped(sample.process, &sample.observer, local, proof);
+        let owners = self
+            .payload
+            .drain_work_answering(sample.process, &sample.observer, local);
         if owners == super::payload_owner::DrainWork::InvalidOwner {
             return Err(DrainRefusal::Invalid);
         }
         if local.evidence.settled() != Some(generation) {
             return Err(DrainRefusal::Unavailable);
         }
-        Ok((
+        Ok(
             generation == sample.generation
                 && owners == super::payload_owner::DrainWork::ExemptOnly,
-            ack.sequence(),
-        ))
+        )
     }
 }

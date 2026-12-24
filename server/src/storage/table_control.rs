@@ -29,6 +29,7 @@ pub use namespace_snapshot::{NamespaceMembershipPage, NamespaceSweepCursor};
 #[cfg(test)]
 pub(crate) use pins::ProtectionEpoch;
 pub(crate) use pins::StreamProtectionOwner;
+pub(crate) use pins::{EXTEND_BELOW_MS, HeldPin, PinLeases};
 pub use pins::{ReaderPin, SweepOutcome};
 
 const CONTROL_FORMAT: u32 = 1;

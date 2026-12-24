@@ -7,14 +7,13 @@ fn canonical_metadata_allowlist() {
         "decisions/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.json",
         "control-decisions/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.json",
         "cluster/control.json",
-        "cluster/heartbeats/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.json",
     ] {
         assert_eq!(ObjectKey::parse_relative(path).unwrap().as_str(), path);
     }
     for path in [
         "decisions/AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA.json",
         "cluster/other.json",
-        "cluster/heartbeats/no.json",
+        "cluster/heartbeats/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.json",
     ] {
         assert!(ObjectKey::parse_relative(path).is_err());
     }
@@ -395,10 +394,7 @@ async fn actual_service_cas_restart_bounds_and_guards() {
             .unwrap_err(),
         StorageError::Conflict
     );
-    for key in [
-        ObjectKey::control(),
-        ObjectKey::heartbeat(uuid::Uuid::new_v4()),
-    ] {
+    for key in [ObjectKey::control(), ObjectKey::bootstrap()] {
         let tag = store
             .put(&key, vec![], WriteCondition::Create)
             .await

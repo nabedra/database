@@ -226,9 +226,7 @@ fn small_body_shapes_and_enrollment_reply_are_separate() {
         Drain::decode(drain.as_bytes()).unwrap().encode().unwrap(),
         drain.as_bytes()
     );
-    let reply = format!(
-        r#"{{"version":1,"drain_id":"{id}","barrier":true,"idle":false,"heartbeat_sequence":1}}"#
-    );
+    let reply = format!(r#"{{"version":1,"drain_id":"{id}","barrier":true,"idle":false}}"#);
     assert_eq!(
         DrainReply::decode(reply.as_bytes())
             .unwrap()
@@ -238,8 +236,7 @@ fn small_body_shapes_and_enrollment_reply_are_separate() {
     );
     for s in [
         reply.replace("\"barrier\":true", "\"barrier\":false"),
-        reply.replace("\"idle\":false,", ""),
-        reply.replace("\"heartbeat_sequence\":1", "\"heartbeat_sequence\":0"),
+        reply.replace(",\"idle\":false", ""),
     ] {
         assert!(DrainReply::decode(s.as_bytes()).is_err());
     }

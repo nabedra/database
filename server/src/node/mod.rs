@@ -16,10 +16,9 @@ pub(crate) use payload_owner::LocalOutput;
 
 mod initialization;
 
-mod drain_observation;
-
 mod coordinator;
 pub(crate) mod http;
+pub(crate) mod reading;
 pub mod runtime;
 
 pub(crate) mod queue_runtime;

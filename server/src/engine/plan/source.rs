@@ -33,6 +33,8 @@ use uuid::Uuid;
 /// Something that keeps a connection to the bucket.
 pub(crate) trait Store<B: ObjectStore>: Clone + Send + Sync + 'static {
     fn storage(&self) -> &Storage<B>;
+    /// The same, with reads that stop when these pins end.
+    fn following(&self, pins: &[ReaderPin]) -> Self;
     /// Where the files that were read stay, if this server keeps them.
     fn kept(&self) -> Option<&Arc<KeptFiles>> {
         None
@@ -43,6 +45,9 @@ impl<B: ObjectStore + 'static> Store<B> for Engine<B> {
     fn storage(&self) -> &Storage<B> {
         Engine::storage(self)
     }
+    fn following(&self, pins: &[ReaderPin]) -> Self {
+        Engine::following(self, pins)
+    }
     fn kept(&self) -> Option<&Arc<KeptFiles>> {
         self.kept_files()
     }
@@ -51,6 +56,9 @@ impl<B: ObjectStore + 'static> Store<B> for Engine<B> {
 impl<B: ObjectStore + 'static> Store<B> for Arc<Storage<B>> {
     fn storage(&self) -> &Storage<B> {
         self
+    }
+    fn following(&self, pins: &[ReaderPin]) -> Self {
+        Arc::new(Storage::following(self, pins))
     }
 }
 

@@ -100,6 +100,7 @@ impl<'a, S> Asked<'a, S> {
     where
         S: Store<B>,
     {
+        let store = store.following(pins);
         let tables = tables(store.storage(), pool, pins, plan.plan()).await?;
         Ok(Self {
             store,

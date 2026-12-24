@@ -154,7 +154,7 @@ impl Entry {
     }
 
     /// The rest of a collected result, which nobody closes.
-    fn continued(&self) -> bool {
+    pub(super) fn continued(&self) -> bool {
         matches!(&self.kind, Kind::Stream(stream) if stream.continued)
     }
 
@@ -656,6 +656,11 @@ impl Registry {
         }
     }
 
+    /// Nothing is open here that somebody may still read or that has to be cleaned up.
+    pub(in crate::node) fn is_idle(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state.entries.is_empty() && state.deliveries.is_empty()
+    }
     pub(in crate::node) fn scheduler_owner(&self, owned: bool) {
         if self.owns_scheduling.swap(owned, Ordering::AcqRel) && !owned {
             self.eviction.fetch_add(1, Ordering::AcqRel);
@@ -841,7 +846,7 @@ impl State {
         if entry
             .pins()
             .iter()
-            .filter_map(ReaderPin::hard_expires_at)
+            .filter_map(ReaderPin::expires_at)
             .any(|expiry| expiry != entry.hard_expires_at())
         {
             return Err(wire::conflict());

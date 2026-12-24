@@ -136,8 +136,6 @@ macro_rules! lifecycle_fields {
     }
 }
 lifecycle_fields!(
-    heartbeat_ms,
-    expiry_ms,
     readiness_ms,
     drain_ms,
     lease_ms,

@@ -27,7 +27,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, UNIX_EPOCH},
 };
 use uuid::Uuid;
@@ -202,6 +205,8 @@ pub(crate) enum Command {
         context: Option<crate::storage::context::RequestContext>,
     },
     Stats,
+    /// What this worker has to do and what it has free.
+    Occupancy,
     Seal,
     Lookup {
         run_id: Uuid,
@@ -265,6 +270,7 @@ impl Command {
             Self::Snapshot { .. } => "snapshot",
             Self::Bootstrap { .. } => "bootstrap",
             Self::Stats => "stats",
+            Self::Occupancy => "occupancy",
             Self::Seal => "seal",
             Self::FencedJoin { .. } => "fenced_join",
             Self::Unseal { .. } => "unseal",
@@ -373,6 +379,17 @@ fn validate_command_class(command: &Command, expected: &str, class: &str) -> Res
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Occupancy {
+    pub(crate) running_operations: u64,
+    pub(crate) queued_operations: u64,
+    pub(crate) running_partitions: u64,
+    pub(crate) queued_partitions: u64,
+    pub(crate) available_threads: u64,
+    pub(crate) available_memory_bytes: u64,
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Reply {
     Record {
@@ -392,6 +409,9 @@ pub(crate) enum Reply {
         oldest_wait_ms: u64,
         queue_bytes: u64,
         result_bytes: u64,
+    },
+    Occupancy {
+        occupancy: Occupancy,
     },
     Joined {
         token: Uuid,
@@ -500,6 +520,12 @@ pub(super) struct QueueRuntime {
     bootstrap: Arc<tokio::sync::Semaphore>,
     progress: Arc<tokio::sync::Semaphore>,
     outgoing: Mutex<BTreeMap<Uuid, Arc<tokio::sync::Semaphore>>>,
+    /// This worker runs the accepted requests, as far as it knows.
+    owner: AtomicBool,
+    /// When a request arrived last.
+    stirred: Mutex<tokio::time::Instant>,
+    /// The control root counts on this worker, and this worker is in its term.
+    settled: AtomicBool,
 }
 
 enum SealRelease {
@@ -543,6 +569,9 @@ impl QueueRuntime {
             bootstrap: Arc::new(tokio::sync::Semaphore::new(4)),
             progress: Arc::new(tokio::sync::Semaphore::new(8)),
             outgoing: Mutex::new(BTreeMap::new()),
+            owner: AtomicBool::new(false),
+            stirred: Mutex::new(nabedra_rt::time::now()),
+            settled: AtomicBool::new(false),
         }
     }
     #[cfg(test)]
@@ -928,7 +957,18 @@ pub(crate) enum QueueCapture {
 pub(crate) struct ReadCapture {
     pub table: Uuid,
     pub pin: Uuid,
+    /// When the pin ends if nobody extends it, in Unix milliseconds.
+    pub ends_at: u64,
     pub index: crate::storage::RangeIndexHead,
+}
+impl ReadCapture {
+    pub(crate) fn held(&self) -> crate::storage::HeldPin {
+        crate::storage::HeldPin {
+            table: self.table,
+            pin: self.pin,
+            end: self.ends_at,
+        }
+    }
 }
 
 pub(crate) fn queue_capture(record: &RequestRecord) -> Result<Option<QueueCapture>> {
@@ -939,13 +979,16 @@ pub(crate) fn queue_capture(record: &RequestRecord) -> Result<Option<QueueCaptur
         .transpose()
 }
 
-/// Whether the request holds this pin of a table.
+/// Whether the request may read by this pin of a table. A read has its pins since it was accepted. A
+/// save takes them when it runs, so only the pin itself can say what it is for.
 pub(super) fn request_has_pin(record: &RequestRecord, table: Uuid, pin: Uuid) -> Result<bool> {
     Ok(match queue_capture(record)? {
         Some(QueueCapture::Reader { tables }) => tables
             .iter()
             .any(|held| (held.table, held.pin) == (table, pin)),
-        _ => false,
+        _ => crate::protocol::parse_request(&record.body)?
+            .operation
+            .is_mutation(),
     })
 }
 
@@ -958,7 +1001,7 @@ pub(super) fn request_mutation_schema(
     })
 }
 
-/// The pins of the tables that a request reads, in the order it names them.
+/// The pins of the tables that a request reads, as `reader_tables` lists them.
 pub(super) async fn request_reader_pins(
     record: &RequestRecord,
     storage: &Storage<RuntimeStore>,
@@ -1029,6 +1072,7 @@ where
             http::operation_error(crate::protocol::ErrorCode::NotFound, "table not found")
         }
         StorageError::Conflict => http::failure(crate::protocol::ErrorCode::Conflict),
+        StorageError::ClockWrong => crate::storage::clock_wrong(),
         _ => unavailable(),
     };
     let release = |pins: Vec<ReaderPin>| async move {
@@ -1210,13 +1254,16 @@ pub(crate) async fn capture_request<B: ObjectStore>(
             storage.pin_table_reader(table, fence, nabedra_rt::ids::uuid_v4())
         })
         .await?;
-        let tables = pins.iter().map(|pin| ReadCapture {
-            table: pin.snapshot().descriptor.id,
-            pin: pin.pin_id(),
-            index: pin.snapshot().index.clone(),
+        let tables = pins.iter().map(|pin| {
+            Ok(ReadCapture {
+                table: pin.snapshot().descriptor.id,
+                pin: pin.pin_id(),
+                ends_at: pin.expires_at().ok_or_else(unavailable)?,
+                index: pin.snapshot().index.clone(),
+            })
         });
         return Ok(QueueCapture::Reader {
-            tables: tables.collect(),
+            tables: tables.collect::<Result<_>>()?,
         });
     }
     Ok(QueueCapture::NoSnapshot)
@@ -1263,7 +1310,7 @@ async fn authorize_retained_read(
     Ok(())
 }
 
-pub(super) async fn release_pin<B: ObjectStore>(storage: &Storage<B>, table: Uuid, pin: Uuid) {
+pub(crate) async fn release_pin<B: ObjectStore>(storage: &Storage<B>, table: Uuid, pin: Uuid) {
     if let Err(error) = storage.release_reader_pin(table, pin).await {
         eprintln!("nabedra-db: OLAP reader pin release for {table} will need recovery ({error})");
     }
@@ -1280,7 +1327,7 @@ pub(crate) async fn release_capture<B: ObjectStore>(
     }
 }
 /// A replay at a later term cannot drain a read begun under the pin's
-/// original fence. Leave that durable pin available to old physical I/O.
+/// original fence. That pin stays for old physical I/O until it ends.
 pub(crate) async fn release_settled_capture<B: ObjectStore>(
     storage: &Storage<B>,
     capture: Option<QueueCapture>,
@@ -1707,63 +1754,19 @@ pub(crate) fn coordination_bytes(
     }
     Ok(bytes)
 }
-pub(crate) fn validate_coordination_capacity(
+/// The parts of one write that other machines calculate at the same time: two for each processor of the
+/// cluster, as far as this machine has streams for them. A machine that joins never makes a request
+/// fail, however many processors the others have.
+pub(crate) fn write_width(
     root: &Control,
-    joining: Option<(Uuid, crate::config::WorkerResources)>,
-    desired: Option<u64>,
+    own: &crate::cluster::configuration::Template,
 ) -> Result<usize> {
-    let coordinator = root
-        .scheduler
-        .coordinator_node
-        .and_then(|id| root.nodes.iter().find(|n| n.node_id == id))
-        .and_then(|n| n.resources)
-        .or_else(|| {
-            root.nodes
-                .iter()
-                .find(|n| n.state == NodeState::Ready)
-                .and_then(|n| n.resources)
-        })
-        .or_else(|| joining.map(|(_, r)| r))
-        .unwrap_or(root.template.worker_resources());
-    let outgoing = (coordinator.control_memory_reserve_bytes / 8 / (32 << 10)).min(8192) as usize;
-    let cap = root.template.execution.max_workers_per_request as usize;
-    let mut threads = root
-        .nodes
-        .iter()
-        .filter(|n| n.state == NodeState::Ready && joining.is_none_or(|(id, _)| id != n.node_id))
-        .map(|n| n.resources.map_or(n.partition_slots, |r| r.max_threads) as usize)
-        .collect::<Vec<_>>();
-    if let Some((_, resource)) = joining {
-        threads.push(resource.max_threads as usize);
-    }
-    if let Some(desired) = desired {
-        while threads.len() < (desired as usize).min(cap) {
-            threads.push(root.template.worker_resources().max_threads as usize);
-        }
-    }
-    threads.sort_unstable_by(|a, b| b.cmp(a));
-    let cpu = threads
-        .into_iter()
-        .take(cap)
-        .try_fold(0usize, |sum, n| sum.checked_add(n))
-        .ok_or_else(invalid)?;
-    let frontier = cpu.checked_mul(2).ok_or_else(invalid)?;
-    if frontier > outgoing.saturating_sub(2) / 3 {
-        let minimum = cpu
-            .checked_mul(6)
-            .and_then(|n| n.checked_add(2))
-            .and_then(|n| n.checked_mul(32 << 10))
-            .and_then(|n| n.checked_mul(8))
-            .ok_or_else(invalid)?;
-        return Err(crate::protocol::ProtocolError::new(
-            crate::protocol::ErrorCode::UnsupportedOperation,
-            format!(
-                "coordinator control_memory_reserve_bytes must be at least {minimum} for the advertised worker capacity"
-            ),
-            crate::protocol::Outcome::NotApplied,
-        ));
-    }
-    Ok(frontier.max(1))
+    let ready = root.nodes.iter().filter(|n| n.state == NodeState::Ready);
+    let threads = ready
+        .map(|n| n.resources.map_or(n.partition_slots, |r| r.max_threads))
+        .fold(0, u64::saturating_add);
+    let streams = outgoing_capacity(own)?.saturating_sub(2) / 3;
+    Ok(usize::try_from(threads.saturating_mul(2)).map_or(streams, |width| width.min(streams)))
 }
 pub(crate) fn progress_bytes(template: &crate::cluster::configuration::Template) -> u64 {
     (template.worker_resources().control_memory_reserve_bytes / 8).min(16 << 20)
@@ -2555,6 +2558,9 @@ impl Worker {
                     result_bytes: result_bytes as u64,
                 })
             }
+            Command::Occupancy => Ok(Reply::Occupancy {
+                occupancy: self.occupancy()?,
+            }),
             Command::Seal => {
                 if sender.is_some()
                     || Some(scheduler(root)?.node_id) != self.signer.sender().node_id()
@@ -2827,6 +2833,11 @@ impl Worker {
                     .as_ref()
                     .map(|grant| grant.storage())
                     .unwrap_or_else(|| self.storage.clone());
+                if self.queue.fence()?.scheduler_term != root.scheduler.scheduler_term {
+                    // The cluster changed while this worker had nothing to do.
+                    let _serial = self.queue.lock_changes().await;
+                    self.refresh_queue(root).await?;
+                }
                 let fence = self.queue.fence()?;
                 let ready = data
                     .load_table_namespace()
@@ -3372,7 +3383,6 @@ impl Worker {
                     Some(root.cluster_id),
                     namespace.fence(),
                     &mut cursor,
-                    false,
                 )
                 .await
             };
@@ -3381,10 +3391,121 @@ impl Worker {
                 swept = page => swept,
             };
             match swept {
-                Ok(()) => {}
+                Ok(_) => {}
                 Err(StorageError::Conflict) => cursor.reset(),
                 Err(error) => eprintln!("nabedra-db: OLAP scoped maintenance will retry ({error})"),
             }
+        }
+    }
+
+    /// Follows the control root for a while. What makes a worker look is a request, whoever sends
+    /// it, so a cluster without requests does not ask the bucket.
+    pub(super) fn stir(&self) {
+        *self.queue.stirred.lock().unwrap() = nabedra_rt::time::now();
+        self.queue.changed.notify_waiters();
+    }
+
+    /// Whether this worker can wait for the next request before it reads the control root again.
+    fn rests(&self, looked: tokio::time::Instant) -> bool {
+        let stirred = *self.queue.stirred.lock().unwrap();
+        self.queue.settled.load(Ordering::Acquire)
+            && nabedra_rt::time::elapsed(stirred) >= STIRRED
+            && nabedra_rt::time::elapsed(looked) < crate::cluster::leading::LOOK_ANYWAY
+            && self.queue.streams.is_idle()
+            && self.queue.seals.lock().unwrap().is_empty()
+            && self.queue.active.lock().unwrap().is_empty()
+            && self.queue.queue.lock().unwrap().as_ref().is_some_and(|q| {
+                q.pending() == 0
+                    && q.records()
+                        .all(|record| record.state.terminal() && q.ready(record.identity()))
+            })
+    }
+
+    /// Whether the root counts on this worker, and its queue is in the term of the root.
+    fn is_settled(&self, root: &Control) -> bool {
+        let own = self.signer.sender().node_id();
+        own.is_some_and(|own| members(root).contains(&own))
+            && scheduler(root).is_ok()
+            && self
+                .queue
+                .fence()
+                .is_ok_and(|fence| fence.scheduler_term == root.scheduler.scheduler_term)
+    }
+
+    /// Waits until this worker is in the term of the root, if the cluster changed while it had
+    /// nothing to do.
+    pub(super) async fn caught_up(&self, root: &Control) {
+        let end = nabedra_rt::time::now() + Duration::from_secs(3);
+        while !self.is_settled(root) && nabedra_rt::time::now() < end {
+            nabedra_rt::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Extends the pins of the reads that this worker accepted and has not finished, those that
+    /// wait included. Without unfinished reads it asks the bucket for nothing.
+    async fn extend_pins(self: Arc<Self>, mut stop: tokio::sync::watch::Receiver<bool>) {
+        use crate::storage::{EXTEND_BELOW_MS, StorageError};
+        use futures_util::StreamExt;
+        let mut ends = BTreeMap::new();
+        loop {
+            tokio::select! {
+                _ = stop.changed() => return,
+                _ = nabedra_rt::time::sleep(Duration::from_secs(5)) => {}
+            }
+            if !self.queue.owner.load(Ordering::Acquire) {
+                ends.clear();
+                continue;
+            }
+            let unfinished: Vec<_> = {
+                let queue = self.queue.queue.lock().unwrap();
+                queue
+                    .iter()
+                    .flat_map(|q| q.records())
+                    .filter(|record| record.accepted && !record.state.terminal())
+                    .filter_map(|record| match queue_capture(record) {
+                        Ok(Some(QueueCapture::Reader { tables })) => {
+                            Some((tables, record.identity()))
+                        }
+                        _ => None,
+                    })
+                    .flat_map(|(tables, id)| {
+                        tables
+                            .into_iter()
+                            .map(move |table| (table.held(), id.clone()))
+                    })
+                    .map(|(mut held, id)| {
+                        held.end = ends.get(&held.pin).copied().unwrap_or(held.end);
+                        (held, id)
+                    })
+                    .collect()
+            };
+            ends = unfinished
+                .iter()
+                .map(|(held, _)| (held.pin, held.end))
+                .collect();
+            let late = now_ms().saturating_add(EXTEND_BELOW_MS);
+            let extended: Vec<_> = futures_util::stream::iter(
+                unfinished
+                    .into_iter()
+                    .filter(|(held, _)| held.end < late)
+                    .map(|(held, id)| {
+                        let worker = &self;
+                        async move {
+                            let record = worker.queue.record(id).ok()?;
+                            let data = worker.queue_data_for_record(&record).await.ok()?;
+                            match data.storage().extend_reader_pin(held.table, held.pin).await {
+                                Ok(end) => Some((held.pin, end)),
+                                // Nothing brings it back. Its query fails at its next read.
+                                Err(StorageError::PinEnded) => Some((held.pin, u64::MAX)),
+                                Err(_) => None,
+                            }
+                        }
+                    }),
+            )
+            .buffer_unordered(16)
+            .collect()
+            .await;
+            ends.extend(extended.into_iter().flatten());
         }
     }
 
@@ -3404,7 +3525,9 @@ impl Worker {
             })
         });
         let stream_reaper = super::stream::start_pin_reaper(&self, stop.clone());
+        let pins = nabedra_rt::task::spawn(self.clone().extend_pins(stop.clone()));
         let mut tasks = tokio::task::JoinSet::new();
+        let mut looked = nabedra_rt::time::now();
         loop {
             if *stop.borrow() {
                 break;
@@ -3416,13 +3539,22 @@ impl Worker {
                 self.queue.streams.evict_speculation();
             }
             let _ = self.queue.reap_timed_seals();
-            if let Ok(root) = self.root().await
+            if self.rests(looked) {
+                tokio::select! {_=stop.changed()=>{},_=self.queue.changed.notified()=>{},_=nabedra_rt::time::sleep(Duration::from_millis(100))=>{}}
+                continue;
+            }
+            looked = nabedra_rt::time::now();
+            let root = self.root().await;
+            let settled = root.as_ref().is_ok_and(|root| self.is_settled(root));
+            self.queue.settled.store(settled, Ordering::Release);
+            if let Ok(root) = root
                 && self.resolve_fenced_join(&root).await.is_ok()
                 && self.queue.fenced_join().is_none()
                 && self.owns_queue_scheduler(&root)
                 && self.refresh_queue(&root).await.is_ok()
             {
                 self.queue.streams.scheduler_owner(true);
+                self.queue.owner.store(true, Ordering::Release);
                 let records = {
                     let q = self.queue.queue.lock().unwrap();
                     let active = self.queue.active.lock().unwrap();
@@ -3538,11 +3670,13 @@ impl Worker {
                 }
             } else if self.queue.fenced_join().is_none() {
                 self.queue.streams.scheduler_owner(false);
+                self.queue.owner.store(false, Ordering::Release);
             }
             tokio::select! {_=stop.changed()=>{},_=self.queue.changed.notified()=>{},_=tasks.join_next(),if !tasks.is_empty()=>{},_=nabedra_rt::time::sleep(Duration::from_millis(100))=>{}}
         }
         while tasks.join_next().await.is_some() {}
         let _ = stream_reaper.await;
+        let _ = pins.await;
         if let Some(sweeper) = sweeper {
             let _ = sweeper.await;
         }
@@ -3645,45 +3779,25 @@ impl Worker {
         let parsed = crate::protocol::parse_request(&record.body)?;
         let read = !parsed.operation.is_mutation();
         let mut version = record.version;
-        let ids = super::auth::RequestIds {
-            operation: Some(parsed.request_id),
-            digest: Some(http::digest(&record.body)),
-            ..Default::default()
-        };
-        let context = self.signer.context(
-            &root,
-            node,
-            super::auth::Route::Operations,
-            ids,
-            record.body,
-        )?;
-        let mut request = self.signer.request(
-            node.endpoint.as_ref().ok_or_else(unavailable)?,
-            &context,
-            Body::from(context.initial_bytes().to_vec()),
-            false,
-        )?;
-        request.extensions_mut().insert(id.clone());
         let transport = self
             .operation_transport
             .clone()
             .acquire_owned()
             .await
             .map_err(|_| unavailable())?;
-        let response = self.clone().dispatch(request, transport).await?;
-        let status = response.status().as_u16();
-        let body = axum::body::to_bytes(response.into_body(), crate::protocol::MAX_BODY_BYTES)
-            .await
-            .map_err(|_| unavailable())?
-            .to_vec();
+        let (status, body) = self
+            .ask_itself(&root, node, record.body, id.clone(), transport)
+            .await?;
         // Retry a refused job with its original diagnostic. A 503 after
         // acceptance still has unknown outcome until settlement.
         if matches!(status, 429 | 503) {
             let mut error = http::decode_operation_error(id.request_id, status, &body)?;
-            if status == 503 {
-                error.outcome = crate::protocol::Outcome::Unknown;
+            if !(read && crate::storage::is_final(&error)) {
+                if status == 503 {
+                    error.outcome = crate::protocol::Outcome::Unknown;
+                }
+                return Err(error);
             }
-            return Err(error);
         }
         let current = storage
             .load_table_namespace()
@@ -3784,6 +3898,7 @@ pub(super) async fn handler(
     request: Request<Body>,
 ) -> Response<Body> {
     let mut submit_started = false;
+    worker.stir();
     let result = async {
         let headers = request.headers().clone();
         let root = worker.root().await?;
@@ -3893,6 +4008,9 @@ pub(super) async fn handler(
     })
 }
 
+/// How long a worker follows the control root after a request.
+const STIRRED: Duration = Duration::from_secs(10);
+
 /// A control root with Ready, Verified workers `Uuid::from_u128(10 + i)`,
 /// coordinator 10, cluster 1, revision 1 and scheduler term 1.
 #[cfg(test)]
@@ -3907,7 +4025,7 @@ pub(crate) fn fixture_root(ready: usize) -> Control {
         let node = id(index as u128 + 10);
         json!({"node_id":node,"launch_id":null,"resource_id":format!("external:{node}"),"ownership":"external","state":"ready","incarnation":id(index as u128 + 100),"retired_incarnations":[],"endpoint":"http://worker/","operation_slots":256,"partition_slots":256,"resources":crate::config::WorkerResources::default(),"queue_size":16,"registration":"verified","session":{"id":id(index as u128 + 200),"verifier":"a".repeat(64)},"drain":null})
     }).collect::<Vec<_>>();
-    let wire = json!({"version":1,"cluster_id":id(1),"name":"Fixture","config":{"generation":2,"storage_fingerprint":"a".repeat(64),"auth_fingerprint":"b".repeat(64),"template_fingerprint":typed.fingerprint().unwrap(),"lifecycle_fingerprint":"c".repeat(64),"worker_semantic_fingerprint":"d".repeat(64),"adapter_contract":null},"provisioning":"external","template":template,"timing":crate::cluster::configuration::Timing::default(),"revision":1,"change_id":id(2),"policy":{"revision":1,"mode":"fixed","desired":ready.max(1),"min_nodes":ready.max(1),"max_nodes":ready.max(1)},"controller":{"owner_id":null,"epoch":0,"lease_state":"released","lease_until_ms":null},"scheduler":{"coordinator_node":if ready > 0 {Some(id(10))} else {None},"scheduler_term":1,"cooldown_until_ms":0,"backoff_until_ms":0,"failures":0,"low_since_ms":null},"admin_seq":0,"admin_head":null,"nodes":nodes,"intents":[]});
+    let wire = json!({"version":2,"cluster_id":id(1),"name":"Fixture","config":{"generation":2,"storage_fingerprint":"a".repeat(64),"auth_fingerprint":"b".repeat(64),"template_fingerprint":typed.fingerprint().unwrap(),"lifecycle_fingerprint":"c".repeat(64),"worker_semantic_fingerprint":"d".repeat(64),"adapter_contract":null},"provisioning":"external","template":template,"timing":crate::cluster::configuration::Timing::default(),"revision":1,"change_id":id(2),"policy":{"revision":1,"mode":"fixed","desired":ready.max(1),"min_nodes":ready.max(1),"max_nodes":ready.max(1)},"controller":{"owner_id":null,"epoch":0,"lease_state":"released","lease_until_ms":null},"scheduler":{"coordinator_node":if ready > 0 {Some(id(10))} else {None},"scheduler_term":1,"cooldown_until_ms":0,"backoff_until_ms":0,"failures":0,"low_since_ms":null},"admin_seq":0,"admin_head":null,"nodes":nodes,"intents":[]});
     Control::decode(&serde_json::to_vec(&wire).unwrap()).unwrap()
 }
 
@@ -4754,58 +4872,6 @@ mod join_tests {
             assert_eq!(copied, n);
             println!("join-copy n={n} snapshot_page={paged:?} sequence_order={ordered:?}");
         }
-    }
-}
-
-#[cfg(test)]
-mod capacity_tests {
-    use super::*;
-    use serde_json::json;
-    #[test]
-    fn c01_c02_c07_coordination_budget_exposes_cpu_frontier_or_rejects_before_enrollment() {
-        let id = |n| Uuid::from_u128(n);
-        let template = json!({"api_urls":["http://api/"],"listen":"127.0.0.1:0","operation_slots":1,"partition_slots":1,"queue_size":16,"partition_size":"4 KiB","storage":{"driver":"http","options":{"base_url":"http://store/","namespace":"capacity/","token_file":"/token","ca_file":null}},"tls":null});
-        let template_typed: crate::cluster::configuration::Template =
-            crate::cluster::configuration::Template::decode(
-                &serde_json::to_vec(&template).unwrap(),
-            )
-            .unwrap();
-        let nodes=[1,2,4].into_iter().enumerate().map(|(index,threads)|{
-            let node=id(index as u128+10);let resources=crate::config::WorkerResources{max_threads:threads,..Default::default()};
-            json!({"node_id":node,"launch_id":null,"resource_id":format!("external:{node}"),"ownership":"external","state":"ready","incarnation":id(index as u128+100),"retired_incarnations":[],"endpoint":"http://worker/","operation_slots":256,"partition_slots":256,"resources":resources,"queue_size":16,"registration":"verified","session":{"id":id(index as u128+200),"verifier":"a".repeat(64)},"drain":null})
-        }).collect::<Vec<_>>();
-        let wire = json!({"version":1,"cluster_id":id(1),"name":"Capacity","config":{"generation":2,"storage_fingerprint":"a".repeat(64),"auth_fingerprint":"b".repeat(64),"template_fingerprint":template_typed.fingerprint().unwrap(),"lifecycle_fingerprint":"c".repeat(64),"worker_semantic_fingerprint":"d".repeat(64),"adapter_contract":null},"provisioning":"external","template":template,"timing":crate::cluster::configuration::Timing::default(),"revision":1,"change_id":id(2),"policy":{"revision":1,"mode":"fixed","desired":3,"min_nodes":3,"max_nodes":3},"controller":{"owner_id":null,"epoch":0,"lease_state":"released","lease_until_ms":null},"scheduler":{"coordinator_node":id(10),"scheduler_term":1,"cooldown_until_ms":0,"backoff_until_ms":0,"failures":0,"low_since_ms":null},"admin_seq":0,"admin_head":null,"nodes":nodes,"intents":[]});
-        let root = Control::decode(&serde_json::to_vec(&wire).unwrap()).unwrap();
-        assert_eq!(
-            validate_coordination_capacity(&root, None, None).unwrap(),
-            14
-        );
-        let error = validate_coordination_capacity(
-            &root,
-            Some((
-                id(400),
-                crate::config::WorkerResources {
-                    max_threads: 200,
-                    ..Default::default()
-                },
-            )),
-            None,
-        )
-        .unwrap_err();
-        assert_eq!(error.code, crate::protocol::ErrorCode::UnsupportedOperation);
-        assert!(
-            error
-                .message
-                .contains("control_memory_reserve_bytes must be at least")
-        );
-        assert_eq!(root.nodes.len(), 3);
-        let mut independent = template_typed;
-        independent.resources = Some(crate::config::WorkerResources {
-            max_threads: 4,
-            ..Default::default()
-        });
-        assert!(independent.validate().is_ok());
-        assert!(job_coordination_capacity(&independent).unwrap() >= 10);
     }
 }
 
