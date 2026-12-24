@@ -66,6 +66,7 @@ class SQL:
 
     def __init__(self, tables: dict[str, str]) -> None:
         self.tables = tables
+        self.windowed = False
 
     def query(self, plan: dict[str, Any]) -> str:
         rows = self.rows(plan)
@@ -193,7 +194,10 @@ class SQL:
         if last := window.get("last"):
             parts.append(f"ROWS BETWEEN {last['rows'] - 1} PRECEDING AND CURRENT ROW" if "rows" in last else
                          f"RANGE BETWEEN INTERVAL {last['seconds']} SECOND PRECEDING AND CURRENT ROW")
-        return f"{self.value(total)} OVER ({' '.join(parts)})"
+        self.windowed = True
+        made = f"{self.value(total)} OVER ({' '.join(parts)})"
+        self.windowed = False
+        return made
 
     def of_when(self, *parts: list[Any]) -> str:
         made = [self.value(each) for each in parts]
@@ -321,14 +325,23 @@ class SQL:
                 whole = " AND ".join(f"{each} IS NOT NULL" for each in several)
                 return f"count(DISTINCT CASE WHEN {whole} THEN row({', '.join(several)}) END)"
             case "percentile", [x, part]:
-                return f"quantile_cont(CAST({x} AS DOUBLE), {part})"
+                # Between an infinity and another number is what PySpark works out, low + (high - low) * part. The list
+                # holds the two around the place, and DuckDB's own answer is right when both are finite.
+                at = f"((count({x}) - 1) * {part})"
+                around = [f"quantile_disc(CAST({x} AS DOUBLE), least(1, ({which}({at}) + 0.5) / greatest(count({x}), 1)))"
+                          for which in ("floor", "ceil")]
+                return f"quantile_cont(CAST({x} AS DOUBLE), {part})" if self.windowed else (
+                    f"list_transform([[{', '.join(around)}, {at} - floor({at}), quantile_cont(CAST({x} AS DOUBLE), {part})]], lambda l: "
+                    f"CASE WHEN isfinite(l[1]) AND isfinite(l[2]) OR l[1] = l[2] OR l[3] = 0 THEN l[4] ELSE l[1] + (l[2] - l[1]) * l[3] END)[1]")
             case "stddev", [x]:
                 return f"stddev_samp({x})"
             case "variance", [x]:
                 return f"var_samp({x})"
             case "correlation", [x, y]:
                 # Empty when a column never changes, as in PySpark. DuckDB gives NaN.
-                return f"nullif(corr({x}, {y}), 'NaN'::DOUBLE)"
+                still = " OR ".join(f"isfinite(min({one}) FILTER ({other} IS NOT NULL)) AND min({one}) FILTER ({other} IS NOT NULL) "
+                                    f"= max({one}) FILTER ({other} IS NOT NULL)" for one, other in ((x, y), (y, x)))
+                return f"CASE WHEN NOT ({still}) THEN corr({x}, {y}) END"
             case "any", [x]:
                 return f"bool_or({x})"
             case "all", [x]:

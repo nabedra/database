@@ -619,6 +619,33 @@
       "result": [["odd", "bool"], ["visits", "int"], ["most", "float"]]
     },
     {
+      "name": "infinities in totals",
+      "python": "\"\"\"Between two infinities there is no number, and a column that never changes goes with no other.\"\"\"\nhigh, low = float(\"inf\"), float(\"-inf\")\nreturn db.table(Visit).select(\n    up=when(Visit.paid, high).otherwise(Visit.seconds).percentile(0.5),\n    down=when(Visit.paid, low).otherwise(Visit.seconds).percentile(0.5),\n    both=when(Visit.paid, high).otherwise(low).percentile(0.3), all=when(Visit.paid, high).percentile(0.25),\n    still=(Visit.id - Visit.id).correlation(when(Visit.paid, high).otherwise(Visit.seconds)),\n    moves=Visit.id.correlation(when(Visit.paid, high).otherwise(Visit.seconds)))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000003", "columns": ["id", "started", "ended", "page", "seconds", "weight", "paid", "tags", "address", "body"]},
+        "steps": [
+          {"do": "select", "columns": [["up", ["percentile", ["when", ["col", 6], ["float", "Infinity"], ["col", 4]], 0.5]], ["down", ["percentile", ["when", ["col", 6], ["float", "-Infinity"], ["col", 4]], 0.5]], ["both", ["percentile", ["when", ["col", 6], ["float", "Infinity"], ["float", "-Infinity"]], 0.3]], ["all", ["percentile", ["when", ["col", 6], ["float", "Infinity"]], 0.25]], ["still", ["correlation", ["sub", ["col", 0], ["col", 0]], ["when", ["col", 6], ["float", "Infinity"], ["col", 4]]]], ["moves", ["correlation", ["col", 0], ["when", ["col", 6], ["float", "Infinity"], ["col", 4]]]]]}
+        ]
+      },
+      "result": [["up", "float?"], ["down", "float?"], ["both", "float?"], ["all", "float?"], ["still", "float?"], ["moves", "float?"]]
+    },
+    {
+      "name": "a filter after what fails",
+      "python": "\"\"\"The visit with id 1 divides by zero, and the filter removes it, whatever the server does first.\"\"\"\nreturn (db.table(Visit).with_columns(share=Visit.id / (Visit.id - 1), place=row_number().over(order_by=Visit.id))\n    .explode(Visit.tags).where(Visit.id.to_float().ceil() > 1).select(col.share, col.place))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000003", "columns": ["id", "started", "ended", "page", "seconds", "weight", "paid", "tags", "address", "body"]},
+        "steps": [
+          {"do": "select", "columns": [["id", ["col", 0]], ["started", ["col", 1]], ["ended", ["col", 2]], ["page", ["col", 3]], ["seconds", ["col", 4]], ["weight", ["col", 5]], ["paid", ["col", 6]], ["tags", ["col", 7]], ["address", ["col", 8]], ["body", ["col", 9]], ["share", ["div", ["col", 0], ["sub", ["col", 0], ["int", "1"]]]], ["place", ["over", ["row_number"], {"order": [["asc", ["col", 0]]]}]]]},
+          {"do": "explode", "column": 7},
+          {"do": "where", "all": [["gt", ["ceil", ["to_float", ["col", 0]]], ["int", "1"]]]},
+          {"do": "select", "columns": [["share", ["col", 10]], ["place", ["col", 11]]]}
+        ]
+      },
+      "result": [["share", "float"], ["place", "int"]]
+    },
+    {
       "name": "windows over values",
       "python": "nan = float(\"nan\")\nreturn db.table(Visit).select(\n    Visit.id, place=row_number().over(order_by=[Visit.seconds == nan, Visit.id]),\n    total=Visit.weight.fill_null(nan).sum().over(Visit.page))",
       "plan": {

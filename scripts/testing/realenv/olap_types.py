@@ -119,12 +119,18 @@ KINDS = {
               lambda r: [{"price": decimals(9, 2)[3](r), "tags": [text(r, 4) for _ in range(r.randint(0, 2))]}
                          for _ in range(r.randint(0, 2))]),
 }
-# Longer than what a file keeps of a minimum or a maximum, so it has to cut them.
+# Only for `journey`. The first two are longer than what a file keeps of a minimum or a maximum, so it has to cut them.
+# The last has fields that can't be empty in a record that can: nothing may count or keep a value of an empty one.
 CUT = {
     "cut_words": ("text", pa.string(), [LONG], lambda r: r.choice("añ漢") * r.randint(20, 70) + "\U0010ffff" * r.randint(0, 3)
                   + text(r, 4)),
     "cut_raw": ("bytes", pa.binary(), [b"\0" * 100], lambda r: bytes([r.choice((1, 127, 254))]) * r.randint(60, 70)
                 + b"\xff" * r.randint(0, 9)),
+    "spot": ("record{floor: int16, at: timestamp, tags: list(int)}",
+             pa.struct([pa.field("floor", pa.int16(), nullable=False), pa.field("at", pa.timestamp("us", "UTC"), nullable=False),
+                        pa.field("tags", pa.list_(pa.field("element", pa.int64(), nullable=False)), nullable=False)]),
+             [{"floor": -2**15, "at": FIRST, "tags": [2**63 - 1]}],
+             lambda r: {"floor": number(r, 16), "at": moment(r), "tags": [number(r, 64) for _ in range(r.randint(0, 2))]}),
 }
 # The ones above can be empty in the table. These can't.
 FULL = {"full_real": "real", "full_words": "words", "full_exact": "exact", "full_at": "at"}

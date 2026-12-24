@@ -330,6 +330,23 @@ def not_a_number_as_a_value(db: Database) -> Query[Row]:
     return db.table(Visit).select(odd=Visit.seconds.is_in([nan]), visits=count(), most=when(Visit.paid, nan).otherwise(0.0).max())
 
 
+def infinities_in_totals(db: Database) -> Query[Row]:
+    """Between two infinities there is no number, and a column that never changes goes with no other."""
+    high, low = float("inf"), float("-inf")
+    return db.table(Visit).select(
+        up=when(Visit.paid, high).otherwise(Visit.seconds).percentile(0.5),
+        down=when(Visit.paid, low).otherwise(Visit.seconds).percentile(0.5),
+        both=when(Visit.paid, high).otherwise(low).percentile(0.3), all=when(Visit.paid, high).percentile(0.25),
+        still=(Visit.id - Visit.id).correlation(when(Visit.paid, high).otherwise(Visit.seconds)),
+        moves=Visit.id.correlation(when(Visit.paid, high).otherwise(Visit.seconds)))
+
+
+def a_filter_after_what_fails(db: Database) -> Query[Row]:
+    """The visit with id 1 divides by zero, and the filter removes it, whatever the server does first."""
+    return (db.table(Visit).with_columns(share=Visit.id / (Visit.id - 1), place=row_number().over(order_by=Visit.id))
+        .explode(Visit.tags).where(Visit.id.to_float().ceil() > 1).select(col.share, col.place))
+
+
 def windows_over_values(db: Database) -> Query[Row]:
     nan = float("nan")
     return db.table(Visit).select(

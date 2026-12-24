@@ -132,6 +132,12 @@ def rows(seed: int, count: int) -> pa.Table:
         micros = rng.choice([0, 0, rng.randrange(1_000_000), rng.randrange(1000) * 1000])
         return day() * DAY + rng.randrange(86_400) * 1_000_000 + micros
 
+    def foreign_number():
+        """A number in the digits of another script, or in two of them."""
+        zeros = [chr(at) for at in range(0x660, 0xFFFF) if chr(at).isdecimal() and int(chr(at)) == 0]
+        zero = rng.choice(zeros)
+        return "".join(chr(ord(zero) + int(char)) if char in "0123456789" and rng.random() < 0.9 else char for char in number_text())
+
     def date_text():
         kind = rng.randrange(8)
         date = datetime.date.fromordinal(rng.randint(1, 3_652_059))
@@ -229,6 +235,7 @@ def rows(seed: int, count: int) -> pa.Table:
     columns["lt"] = column(pa.list_(pa.string()), items(short))
     columns["lf"] = column(pa.list_(pa.float64()), items(lambda: rng.choice([1.5, 0.0, math.nan])))
     columns["number"] = column(pa.string(), number_text)
+    columns["digits"] = column(pa.string(), foreign_number)
     columns["datet"] = column(pa.string(), date_text)
     columns["tst"] = column(pa.string(), moment_text)
     columns["boolt"] = column(pa.string(), bool_text)
@@ -262,6 +269,19 @@ class Columns:
 
     def __getattr__(self, name):
         return ["col", self.names.index(name)]
+
+
+def round_half_up(value: D) -> D:
+    return value.quantize(D(1), rounding=decimal.ROUND_HALF_UP)
+
+
+def within(low, high):
+    return None if low is None or high is None else low <= high
+
+
+def both(a, b):
+    """And, when either can be empty."""
+    return False if a is False or b is False else None if a is None or b is None else True
 
 
 def cases(c) -> list[Case]:
@@ -359,6 +379,8 @@ def cases(c) -> list[Case]:
             add(f"{name} {left} {right}", [name, getattr(c, left), getattr(c, right)], f"{left} {symbol} {right}")
         exact = lambda row, ours, *_, test=getattr(operator, name): ours == test(row["w38a"], row["w38b"])
         add(f"{name} w38 w38", [name, c.w38a, c.w38b], f"w38a {symbol} w38b", note=wide, differs=exact)
+        exact = lambda row, ours, *_, test=getattr(operator, name): ours == test(round_half_up(row["d38a"]), row["d38a"])
+        add(f"{name} rounded", [name, ["round", c.d38a], c.d38a], f"round(d38a) {symbol} d38a", note=wide, differs=exact)
         add(f"{name} text constant", [name, c.sa, text("a")], f"sa {symbol} 'a'")
         add(f"{name} int constant", [name, c.i8a, integer(1000)], f"i8a {symbol} 1000")
         add(f"{name} decimal constant", [name, c.d10a, dec("0.050")], f"d10a {symbol} 0.050BD")
@@ -382,6 +404,13 @@ def cases(c) -> list[Case]:
     add("between constants", ["between", c.n, integer(0), integer(3)], "n between 0 and 3")
     add("between empty", ["between", c.n, integer(0), ["null", "int"]], "n between 0 and null")
     add("between dates", ["between", c.tsa, ["date", 0], ["date", 20_000]], "tsa between date'1970-01-01' and date_add(date'1970-01-01', 20000)")
+    # These rounded in silence.
+    add("between w38", ["between", c.w38b, c.w38a, c.d38a], "w38b between w38a and d38a", note=wide,
+        differs=lambda row, ours, *_: ours == both(within(row["w38a"], row["w38b"]), within(row["w38b"], row["d38a"])))
+    add("is_in w38", ["is_in", c.w38b, dec("0"), dec("98765432109876543210")], "w38b in (0BD, 98765432109876543210BD)", note=wide,
+        differs=lambda row, ours, *_: ours == (row["w38b"] == 0))
+    add("null_if w38", ["null_if", c.w38a, c.w38b], "nullif(w38a, w38b)", note=wide,
+        differs=lambda row, ours, *_: ours == (None if row["w38a"] == row["w38b"] else row["w38a"]))
     add("is_in ints", ["is_in", c.n, integer(1), integer(5), integer(-2)], "n in (1, 5, -2)")
     add("is_in small ints", ["is_in", c.i8a, integer(1), integer(-128)], "i8a in (1, -128)")
     add("is_in texts", ["is_in", c.sa, text("a"), text("ñ"), text("")], "sa in ('a', 'ñ', '')")
@@ -502,19 +531,21 @@ def cases(c) -> list[Case]:
     longer = lambda row, ours, theirs, *_: ours is not None and theirs is not None and "E" in theirs + "E" and float_texts_equal(ours, theirs)
     for column in ["i64a", "i32a", "i8a", "d10a", "d38a", "w38b", "boola", "datea", "tsa", "ta", "utf8", "lia", "lt", "farday", "farts"]:
         add(f"to_text {column}", ["to_text", getattr(c, column)], f"cast({column} as string)")
+    # PySpark keeps bytes that are no text until it hands them over, and only then writes them as this.
+    add("to_text bytesa", ["to_text", c.bytesa], "decode(bytesa, 'UTF-8')")
     for column in ["f64a", "f32a", "lf", "reca"]:
         add(f"to_text {column}", ["to_text", getattr(c, column)], f"cast({column} as string)", note=java, differs=longer)
     saturates = "A float of exactly 2^63 is refused as an `int`. PySpark makes it 2^63 - 1."
-    for column in ["i64a", "i32a", "i8a", "f64a", "f32a", "d10a", "d38a", "boola", "tsa", "number"]:
+    for column in ["i64a", "i32a", "i8a", "f64a", "f32a", "d10a", "d38a", "boola", "tsa", "number", "digits"]:
         options = dict(note=saturates, differs=lambda row, ours, theirs, *_: theirs == 2**63 - 1) if column[0] == "f" else {}
         add(f"to_int {column}", ["to_int", getattr(c, column)], f"cast({column} as bigint)", **options)
         add(f"to_int null {column}", ["to_int", getattr(c, column), "null"], f"try_cast({column} as bigint)", **options)
-    for column in ["i64a", "i32a", "f64a", "f32a", "d10a", "d38a", "w38a", "w38b", "boola", "tsa", "number"]:
-        options = dict(note="`to_float` refuses the texts that only Java takes for a number: `2f`, `2d` and `0x1p3`.", differs=lambda row, ours, *_: ours is None and row["number"].strip().lower()[-1:] in ("d", "f", "3")) if column == "number" else {}
+    for column in ["i64a", "i32a", "f64a", "f32a", "d10a", "d38a", "w38a", "w38b", "boola", "tsa", "number", "digits"]:
+        options = dict(note="`to_float` refuses the texts that only Java takes for a number: `2f`, `2d` and `0x1p3`.", differs=lambda row, ours, *_, at=column: ours is None and row[at].strip().lower()[-1:] in ("d", "f", "3")) if column in ("number", "digits") else {}
         add(f"to_float {column}", ["to_float", getattr(c, column)], f"cast({column} as double)", **options)
         add(f"to_float null {column}", ["to_float", getattr(c, column), "null"], f"try_cast({column} as double)", **options)
     no_digits = "`to_decimal` refuses a float that is infinite or not a number, where PySpark gives an empty value. It reads the digits that `to_text` writes."
-    for column in ["i64a", "i8a", "f64a", "f32a", "d10a", "d38a", "w38b", "boola", "tsa", "number"]:
+    for column in ["i64a", "i8a", "f64a", "f32a", "d10a", "d38a", "w38b", "boola", "tsa", "number", "digits"]:
         options = {}
         if column[0] == "f":
             options = dict(note=no_digits, differs=lambda row, ours, theirs, our_error, their_error: our_error and theirs is None or ours is not None and theirs is not None and float(ours) == float(theirs))
@@ -647,6 +678,8 @@ class Spark:
             .config("spark.ui.enabled", "false")
             .config("spark.driver.memory", "3g")
             .config("spark.sql.shuffle.partitions", "1")
+            # `decode` shows bytes that aren't text as `collect` does, instead of refusing them.
+            .config("spark.sql.legacy.codingErrorAction", "true")
             # A calculation shared by two results would run outside of what catches its error.
             .config("spark.sql.subexpressionElimination.enabled", "false")
             .config("spark.driver.bindAddress", "127.0.0.1")

@@ -793,6 +793,7 @@ fn write_bytes(out: &mut Writer, mut bytes: &[u8]) {
         let wrong = match rest {
             // Half of a pair of UTF-16 is one wrong character, and not three wrong bytes.
             [0xed, 0xa0..=0xbf, 0x80..=0xbf, ..] => 3,
+            [0xed, 0xa0..=0xbf, ..] => 2,
             _ => error.error_len().unwrap_or(rest.len()),
         };
         bytes = &rest[wrong..];

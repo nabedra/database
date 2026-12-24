@@ -203,6 +203,18 @@ export const queries = {
   "not a number as a value": (db: Database) => db.table(Visit).select({
     odd: Visit.seconds.isIn([NaN]), visits: count(), most: when(Visit.paid, NaN).otherwise(0).max(),
   }),
+  "infinities in totals": (db: Database) => {
+    const paid = (yes: number) => when(Visit.paid, yes)
+    return db.table(Visit).select({
+      up: paid(Infinity).otherwise(Visit.seconds).percentile(0.5).optional(), down: paid(-Infinity).otherwise(Visit.seconds).percentile(0.5).optional(),
+      both: paid(Infinity).otherwise(-Infinity).percentile(0.3).optional(), all: paid(Infinity).percentile(0.25).optional(),
+      still: Visit.id.sub(Visit.id).correlation(paid(Infinity).otherwise(Visit.seconds)).optional(),
+      moves: Visit.id.correlation(paid(Infinity).otherwise(Visit.seconds)).optional(),
+    })
+  },
+  "a filter after what fails": (db: Database) => db.table(Visit)
+    .withColumns({ share: Visit.id.div(Visit.id.sub(1)), place: rowNumber().over({ orderBy: Visit.id }) })
+    .explode(s => s.tags).where(Visit.id.toFloat().ceil().gt(1)).select(s => ({ share: s.share, place: s.place })),
   "windows over values": (db: Database) => db.table(Visit).select({
     id: Visit.id, place: rowNumber().over({ orderBy: [Visit.seconds.eq(NaN), Visit.id] }),
     total: Visit.weight.fillNull(NaN).sum().over({ per: Visit.page }),
