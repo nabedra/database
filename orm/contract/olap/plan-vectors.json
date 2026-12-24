@@ -4,7 +4,7 @@
     "orders": {"name": "orders", "model": "Order", "id": "00000000-0000-0000-0000-000000000001", "columns": [["id", "text"], ["customer_id", "text"], ["country", "text"], ["price", "decimal(12,2)"], ["quantity", "int"], ["at", "date"], ["coupon", "text?"]], "key": "id"},
     "customers": {"name": "customers", "model": "Customer", "id": "00000000-0000-0000-0000-000000000002", "columns": [["id", "text"], ["name", "text"], ["country", "text"]], "key": "id"},
     "visits": {"name": "visits", "model": "Visit", "id": "00000000-0000-0000-0000-000000000003", "columns": [["id", "int"], ["started", "timestamp"], ["ended", "timestamp?"], ["page", "text"], ["seconds", "float"], ["weight", "float?"], ["paid", "bool"], ["tags", "list(text)"], ["address", "record{city: text, zip: text?}"], ["body", "bytes"]], "key": "id"},
-    "readings": {"name": "readings", "model": "Reading", "id": "00000000-0000-0000-0000-000000000004", "columns": [["id", "int"], ["place", "int16"], ["level", "int32"], ["heat", "float32"]], "key": "id"},
+    "readings": {"name": "readings", "model": "Reading", "id": "00000000-0000-0000-0000-000000000004", "columns": [["id", "int"], ["place", "int16"], ["level", "int32"], ["heat", "float32"], ["near", "list(int8)"], ["marks", "list(int8?)"]], "key": "id"},
     "tpch region": {"name": "region", "model": "Region", "id": "00000000-0000-0000-0000-000000000005", "columns": [["regionkey", "int"], ["name", "text"]], "key": "regionkey"},
     "tpch nation": {"name": "nation", "model": "Nation", "id": "00000000-0000-0000-0000-000000000006", "columns": [["nationkey", "int"], ["name", "text"], ["regionkey", "int"]], "key": "nationkey"},
     "tpch supplier": {"name": "supplier", "model": "Supplier", "id": "00000000-0000-0000-0000-000000000007", "columns": [["suppkey", "int"], ["name", "text"], ["address", "text"], ["nationkey", "int"], ["phone", "text"], ["acctbal", "decimal(15,2)"], ["comment", "text"]], "key": "suppkey"},
@@ -555,19 +555,162 @@
           {"do": "select", "columns": [["plus", ["add", ["col", 3], ["decimal", "1"]]], ["minus", ["sub", ["decimal", "1"], ["col", 3]]], ["times", ["mul", ["col", 3], ["decimal", "1.21"]]], ["over", ["div", ["col", 3], ["decimal", "3"]]], ["rest", ["mod", ["col", 3], ["decimal", "10"]]], ["half", ["floordiv", ["col", 4], ["int", "2"]]], ["ratio", ["div", ["col", 4], ["int", "2"]]], ["taxed", ["mul", ["col", 4], ["decimal", "0.21"]]], ["negative", ["neg", ["col", 3]]], ["size", ["abs", ["col", 3]]], ["whole", ["round", ["col", 3]]], ["tenths", ["round", ["col", 3], {"digits": 1}]], ["floor", ["floor", ["col", 3]]], ["ceil", ["ceil", ["col", 3]]], ["sign", ["sign", ["col", 3]]]]}
         ]
       },
-      "result": [["plus", "decimal(13,2)"], ["minus", "decimal(13,2)"], ["times", "decimal(16,4)"], ["over", "decimal(16,6)"], ["rest", "decimal(4,2)"], ["half", "int"], ["ratio", "float"], ["taxed", "decimal(23,2)"], ["negative", "decimal(12,2)"], ["size", "decimal(12,2)"], ["whole", "decimal(12,2)"], ["tenths", "decimal(12,2)"], ["floor", "int"], ["ceil", "int"], ["sign", "int"]]
+      "result": [["plus", "decimal(13,2)"], ["minus", "decimal(13,2)"], ["times", "decimal(16,4)"], ["over", "decimal(16,6)"], ["rest", "decimal(4,2)"], ["half", "int"], ["ratio", "float"], ["taxed", "decimal(23,2)"], ["negative", "decimal(12,2)"], ["size", "decimal(12,2)"], ["whole", "decimal(11,0)"], ["tenths", "decimal(12,1)"], ["floor", "int"], ["ceil", "int"], ["sign", "int"]]
     },
     {
       "name": "math on small numbers",
       "python": "place, heat = Reading.place, Reading.heat\nreturn db.table(Reading).select(\n    half=place // 2, more=place + 1, less=1000 - place, times=place * 3, rest=place % 10, ratio=place / 2,\n    both=Reading.level // place, part=place * 0.5, exact=place * Decimal(\"0.05\"), total=place.sum().over(),\n    most=greatest(place, 5), filled=place.null_if(100000).fill_null(0), kind=when(place > 100000, 1).otherwise(place),\n    warm=heat * 0.5, warmer=heat + 1, cold=heat / 2)",
       "plan": {
         "version": 2,
-        "from": {"table": "00000000-0000-0000-0000-000000000004", "columns": ["id", "place", "level", "heat"]},
+        "from": {"table": "00000000-0000-0000-0000-000000000004", "columns": ["id", "place", "level", "heat", "near", "marks"]},
         "steps": [
           {"do": "select", "columns": [["half", ["floordiv", ["col", 1], ["int", "2"]]], ["more", ["add", ["col", 1], ["int", "1"]]], ["less", ["sub", ["int", "1000"], ["col", 1]]], ["times", ["mul", ["col", 1], ["int", "3"]]], ["rest", ["mod", ["col", 1], ["int", "10"]]], ["ratio", ["div", ["col", 1], ["int", "2"]]], ["both", ["floordiv", ["col", 2], ["col", 1]]], ["part", ["mul", ["col", 1], ["float", 0.5]]], ["exact", ["mul", ["col", 1], ["decimal", "0.05"]]], ["total", ["over", ["sum", ["col", 1]], {}]], ["most", ["greatest", ["col", 1], ["int", "5"]]], ["filled", ["fill_null", ["null_if", ["col", 1], ["int", "100000"]], ["int", "0"]]], ["kind", ["when", ["gt", ["col", 1], ["int", "100000"]], ["int", "1"], ["col", 1]]], ["warm", ["mul", ["col", 3], ["float", 0.5]]], ["warmer", ["add", ["col", 3], ["float", 1]]], ["cold", ["div", ["col", 3], ["float", 2]]]]}
         ]
       },
       "result": [["half", "int16"], ["more", "int16"], ["less", "int16"], ["times", "int16"], ["rest", "int16"], ["ratio", "float"], ["both", "int32"], ["part", "float"], ["exact", "decimal(8,2)"], ["total", "int"], ["most", "int16"], ["filled", "int16"], ["kind", "int16"], ["warm", "float32"], ["warmer", "float32"], ["cold", "float32"]]
+    },
+    {
+      "name": "rounding a decimal",
+      "python": "\"\"\"9999999999.99 rounds to 10000000000, which has a digit more. What comes after keeps that type.\"\"\"\nreturn db.table(Order).select(\n    whole=Order.price.round(), tens=Order.price.round(-1), same=Order.price.round(5), mean=Order.price.round().avg().over(),\n    up=Order.price.round() > Order.price, either=when(Order.quantity > 1, Order.price.round()).otherwise(Order.price))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
+        "steps": [
+          {"do": "select", "columns": [["whole", ["round", ["col", 3]]], ["tens", ["round", ["col", 3], {"digits": -1}]], ["same", ["round", ["col", 3], {"digits": 5}]], ["mean", ["over", ["avg", ["round", ["col", 3]]], {}]], ["up", ["gt", ["round", ["col", 3]], ["col", 3]]], ["either", ["when", ["gt", ["col", 4], ["int", "1"]], ["round", ["col", 3]], ["col", 3]]]]}
+        ]
+      },
+      "result": [["whole", "decimal(11,0)"], ["tens", "decimal(11,0)"], ["same", "decimal(13,2)"], ["mean", "decimal(15,4)"], ["up", "bool"], ["either", "decimal(13,2)"]]
+    },
+    {
+      "name": "lists of small numbers",
+      "python": "\"\"\"Two lists of one item type are one type, also when only one of them can have empty items.\"\"\"\nnear, marks = Reading.near, Reading.marks\nreturn db.table(Reading).select(\n    has=marks.list_contains(7), never=marks.list_contains(300), first=near.list_get(0), same=near == marks, alike=marks.same_as(near),\n    either=when(Reading.place > 0, near).otherwise(marks), other=when(Reading.place > 0, marks).otherwise(near),\n    before=near.list_get(0).previous(default=0).over(order_by=Reading.id))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000004", "columns": ["id", "place", "level", "heat", "near", "marks"]},
+        "steps": [
+          {"do": "select", "columns": [["has", ["list_contains", ["col", 5], ["int", "7"]]], ["never", ["list_contains", ["col", 5], ["int", "300"]]], ["first", ["list_get", ["col", 4], ["int", "0"]]], ["same", ["eq", ["col", 4], ["col", 5]]], ["alike", ["same_as", ["col", 5], ["col", 4]]], ["either", ["when", ["gt", ["col", 1], ["int", "0"]], ["col", 4], ["col", 5]]], ["other", ["when", ["gt", ["col", 1], ["int", "0"]], ["col", 5], ["col", 4]]], ["before", ["over", ["previous", ["list_get", ["col", 4], ["int", "0"]], {"default": ["int", "0"]}], {"order": [["asc", ["col", 0]]]}]]]}
+        ]
+      },
+      "result": [["has", "bool?"], ["never", "bool?"], ["first", "int8?"], ["same", "bool"], ["alike", "bool"], ["either", "list(int8?)"], ["other", "list(int8?)"], ["before", "int8?"]]
+    },
+    {
+      "name": "union of lists",
+      "python": "return (db.table(Reading).select(Reading.id, seen=Reading.near)\n    .union(db.table(Reading).select(Reading.id, seen=Reading.marks)))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000004", "columns": ["id", "place", "level", "heat", "near", "marks"]},
+        "steps": [
+          {"do": "select", "columns": [["id", ["col", 0]], ["seen", ["col", 4]]]},
+          {"do": "union", "with": {"from": {"table": "00000000-0000-0000-0000-000000000004", "columns": ["id", "place", "level", "heat", "near", "marks"]}, "steps": [{"do": "select", "columns": [["id", ["col", 0]], ["seen", ["col", 5]]]}]}}
+        ]
+      },
+      "result": [["id", "int"], ["seen", "list(int8?)"]]
+    },
+    {
+      "name": "not a number as a value",
+      "python": "\"\"\"A value alone is a column too: as a group, and in what over() looks at.\"\"\"\nnan = float(\"nan\")\nreturn db.table(Visit).select(odd=Visit.seconds.is_in([nan]), visits=count(), most=when(Visit.paid, nan).otherwise(0.0).max())",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000003", "columns": ["id", "started", "ended", "page", "seconds", "weight", "paid", "tags", "address", "body"]},
+        "steps": [
+          {"do": "select", "columns": [["odd", ["is_in", ["col", 4], ["float", "NaN"]]], ["visits", ["count_rows"]], ["most", ["max", ["when", ["col", 6], ["float", "NaN"], ["float", 0]]]]]}
+        ]
+      },
+      "result": [["odd", "bool"], ["visits", "int"], ["most", "float"]]
+    },
+    {
+      "name": "infinities in totals",
+      "python": "\"\"\"Between two infinities there is no number, and a column that never changes goes with no other.\"\"\"\nhigh, low = float(\"inf\"), float(\"-inf\")\nreturn db.table(Visit).select(\n    up=when(Visit.paid, high).otherwise(Visit.seconds).percentile(0.5),\n    down=when(Visit.paid, low).otherwise(Visit.seconds).percentile(0.5),\n    both=when(Visit.paid, high).otherwise(low).percentile(0.3), all=when(Visit.paid, high).percentile(0.25),\n    still=(Visit.id - Visit.id).correlation(when(Visit.paid, high).otherwise(Visit.seconds)),\n    moves=Visit.id.correlation(when(Visit.paid, high).otherwise(Visit.seconds)))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000003", "columns": ["id", "started", "ended", "page", "seconds", "weight", "paid", "tags", "address", "body"]},
+        "steps": [
+          {"do": "select", "columns": [["up", ["percentile", ["when", ["col", 6], ["float", "Infinity"], ["col", 4]], 0.5]], ["down", ["percentile", ["when", ["col", 6], ["float", "-Infinity"], ["col", 4]], 0.5]], ["both", ["percentile", ["when", ["col", 6], ["float", "Infinity"], ["float", "-Infinity"]], 0.3]], ["all", ["percentile", ["when", ["col", 6], ["float", "Infinity"]], 0.25]], ["still", ["correlation", ["sub", ["col", 0], ["col", 0]], ["when", ["col", 6], ["float", "Infinity"], ["col", 4]]]], ["moves", ["correlation", ["col", 0], ["when", ["col", 6], ["float", "Infinity"], ["col", 4]]]]]}
+        ]
+      },
+      "result": [["up", "float?"], ["down", "float?"], ["both", "float?"], ["all", "float?"], ["still", "float?"], ["moves", "float?"]]
+    },
+    {
+      "name": "a filter after what fails",
+      "python": "\"\"\"The visit with id 1 divides by zero, and the filter removes it, whatever the server does first.\"\"\"\nreturn (db.table(Visit).with_columns(share=Visit.id / (Visit.id - 1), place=row_number().over(order_by=Visit.id))\n    .explode(Visit.tags).where(Visit.id.to_float().ceil() > 1).select(col.share, col.place))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000003", "columns": ["id", "started", "ended", "page", "seconds", "weight", "paid", "tags", "address", "body"]},
+        "steps": [
+          {"do": "select", "columns": [["id", ["col", 0]], ["started", ["col", 1]], ["ended", ["col", 2]], ["page", ["col", 3]], ["seconds", ["col", 4]], ["weight", ["col", 5]], ["paid", ["col", 6]], ["tags", ["col", 7]], ["address", ["col", 8]], ["body", ["col", 9]], ["share", ["div", ["col", 0], ["sub", ["col", 0], ["int", "1"]]]], ["place", ["over", ["row_number"], {"order": [["asc", ["col", 0]]]}]]]},
+          {"do": "explode", "column": 7},
+          {"do": "where", "all": [["gt", ["ceil", ["to_float", ["col", 0]]], ["int", "1"]]]},
+          {"do": "select", "columns": [["share", ["col", 10]], ["place", ["col", 11]]]}
+        ]
+      },
+      "result": [["share", "float"], ["place", "int"]]
+    },
+    {
+      "name": "an empty condition before what fails",
+      "python": "return (db.table(Order).where(Order.coupon != \"X\").where(Order.quantity / Order.coupon.fill_null(\"\").length() > 1)\n        .select(Order.id))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
+        "steps": [
+          {"do": "where", "all": [["ne", ["col", 6], ["text", "X"]]]},
+          {"do": "where", "all": [["gt", ["div", ["col", 4], ["length", ["fill_null", ["col", 6], ["text", ""]]]], ["float", 1]]]},
+          {"do": "select", "columns": [["id", ["col", 0]]]}
+        ]
+      },
+      "result": [["id", "text"]]
+    },
+    {
+      "name": "a filter on one side of a full join",
+      "python": "return (db.table(Order).with_columns(share=Order.quantity / (Order.quantity - 1))\n        .join(db.table(Customer), on=Order.customer_id == Customer.id, how=\"full\")\n        .where(Order.quantity.to_float() > 1, Order.quantity.fill_null(0) > 1).select(Order.id, col.share))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
+        "steps": [
+          {"do": "select", "columns": [["id", ["col", 0]], ["customer_id", ["col", 1]], ["country", ["col", 2]], ["price", ["col", 3]], ["quantity", ["col", 4]], ["at", ["col", 5]], ["coupon", ["col", 6]], ["share", ["div", ["col", 4], ["sub", ["col", 4], ["int", "1"]]]]]},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000002", "columns": ["id", "name", "country"]}, "steps": []}, "on": ["eq", ["col", 1], ["col", 8]], "how": "full"},
+          {"do": "where", "all": [["gt", ["to_float", ["col", 4]], ["float", 1]], ["gt", ["fill_null", ["col", 4], ["int", "0"]], ["int", "1"]]]},
+          {"do": "select", "columns": [["id", ["col", 0]], ["share", ["col", 7]]]}
+        ]
+      },
+      "result": [["id", "text?"], ["share", "float?"]]
+    },
+    {
+      "name": "a full join that asks one side only",
+      "python": "\"\"\"A customer without an order has neither of the two columns, though the join wants them equal.\"\"\"\nreturn (db.table(Order).join(db.table(Customer), on=Order.coupon == Order.country, how=\"full\")\n        .select(name=Customer.name, either=Order.coupon.fill_null(Order.country)))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
+        "steps": [
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000002", "columns": ["id", "name", "country"]}, "steps": []}, "on": ["eq", ["col", 6], ["col", 2]], "how": "full"},
+          {"do": "select", "columns": [["name", ["col", 8]], ["either", ["fill_null", ["col", 6], ["col", 2]]]]}
+        ]
+      },
+      "result": [["name", "text?"], ["either", "text?"]]
+    },
+    {
+      "name": "a value next to a total",
+      "python": "\"\"\"The value is no group, so there is one row also without orders, and the total can be empty.\"\"\"\nreturn (db.table(Order).where(Order.quantity > 1000)\n        .select(label=concat(\"all \", \"orders\"), revenue=Order.price.sum().optional(), orders=count()))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
+        "steps": [
+          {"do": "where", "all": [["gt", ["col", 4], ["int", "1000"]]]},
+          {"do": "select", "columns": [["label", ["concat", ["text", "all "], ["text", "orders"]]], ["revenue", ["sum", ["col", 3]]], ["orders", ["count_rows"]]]}
+        ]
+      },
+      "result": [["label", "text"], ["revenue", "decimal(38,2)?"], ["orders", "int"]]
+    },
+    {
+      "name": "windows over values",
+      "python": "nan = float(\"nan\")\nreturn db.table(Visit).select(\n    Visit.id, place=row_number().over(order_by=[Visit.seconds == nan, Visit.id]),\n    total=Visit.weight.fill_null(nan).sum().over(Visit.page))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000003", "columns": ["id", "started", "ended", "page", "seconds", "weight", "paid", "tags", "address", "body"]},
+        "steps": [
+          {"do": "select", "columns": [["id", ["col", 0]], ["place", ["over", ["row_number"], {"order": [["asc", ["eq", ["col", 4], ["float", "NaN"]]], ["asc", ["col", 0]]]}]], ["total", ["over", ["sum", ["fill_null", ["col", 5], ["float", "NaN"]]], {"per": [["col", 3]]}]]]}
+        ]
+      },
+      "result": [["id", "int"], ["place", "int"], ["total", "float"]]
     },
     {
       "name": "math on floats",
@@ -1261,6 +1404,12 @@
       "name": "a list that has other items",
       "python": "db.table(Visit).where(Visit.tags.list_contains(3))",
       "message": "An item of \"tags\" is text, so it can't be compared with 3. Write \"3\"."
+    },
+    {
+      "name": "a column with too many digits",
+      "python": "class Price(Model, table=\"prices\", key=\"id\"):\n    id: Column[int]\n    amount: Column[Decimal] = column(digits=39, scale=0)\n\ndb.create_table(Price)",
+      "message": "The type of \"amount\" isn't possible. A decimal has 1 to 38 digits, and its scale is part of them. 39 and 0 don't fit. Write {0}.",
+      "names": [["column(digits=12, scale=2)", "decimal(12, 2)"]]
     },
     {
       "name": "the length of a list that is a text",

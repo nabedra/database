@@ -172,7 +172,9 @@ def vectors(peer: Peer, given: argparse.Namespace) -> int:
                                     for at in range(20, 80)],
             plan_queries.Visit: visit_rows(rng, 300, numbers),
             plan_queries.Reading: [{"id": at, "place": rng.choice([-9999, -7, 1, 2, 10, rng.randrange(1, 9999)]),
-                                    "level": rng.randrange(-10**9, 10**9), "heat": rng.randrange(-400, 400) / 8}
+                                    "level": rng.randrange(-10**9, 10**9), "heat": rng.randrange(-400, 400) / 8,
+                                    "near": [rng.randrange(-9, 9) for _ in range(rng.randrange(4))],
+                                    "marks": [rng.choice([None, 7, rng.randrange(-9, 9)]) for _ in range(rng.randrange(4))]}
                                    for at in range(200)]}
         for model, some in rows.items():
             peer.make(model, some)

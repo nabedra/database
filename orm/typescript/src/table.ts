@@ -2,7 +2,7 @@
 import type { Flat, KindOf, NewRow, RowOf, Shape, Typed } from "./column.js"
 import { LimitExceededError, ProtocolError, ValidationError } from "./errors.js"
 import { Expression, type Owner } from "./expression.js"
-import { checkName, encodeOptional, encodeValue, example, inWords, isInteger, parseType, shown, typeText, withEmpty, type InputOf, type Kind, type Type } from "./kinds.js"
+import { checkName, encodeOptional, encodeValue, example, inWords, isInteger, isRecord, oddField, parseType, shown, typeText, withEmpty, type InputOf, type Kind, type Type } from "./kinds.js"
 import { quoted, refuse, suggest } from "./mistakes.js"
 import type { KeyOf } from "./model.js"
 import { Plan, baseStep, fitted, stepColumn, type Connection, type StepColumn, type TableDescription } from "./plan.js"
@@ -89,6 +89,11 @@ function encoded(name: string, type: Type, value: unknown, row: number | null): 
   if (isInteger(type) && (typeof value === "bigint" || Number.isSafeInteger(value))) {
     return refuseRow(`${quoted(name)} is an int of ${type.name === "int" ? "64" : type.name.slice(3)} bits, and ${String(value)}${where} doesn't fit.`)
   }
+  if (type.name === "text" && typeof value === "string") {
+    return refuseRow(`${quoted(name)} has a text with half a character in it${where}, which can't be saved. Clean it first with value.toWellFormed().`)
+  }
+  const odd = oddField(name, value, type)
+  if (odd !== null) return refuseRow(`${quoted(odd[0])} has no field ${quoted(odd[1])}. ${suggest(odd[1], odd[2])}`)
   return refuseRow(`${quoted(name)} is ${inWords(type)}, and row${row === null ? "" : ` ${row + 1}`} has ${shown(value)}. Write ${example(type)}.`)
 }
 
@@ -240,10 +245,10 @@ export class Table<S extends Shape> extends Query<S> {
 
   #checkNames(row: unknown, index: number | null): void {
     const { label, columns } = this.#owner
-    if (typeof row !== "object" || row === null || Array.isArray(row)) {
+    if (!isRecord(row)) {
       refuseRow(`${label} takes rows as objects, not ${shown(row)}. Write { ${columns[0][0]}: ${example(columns[0][1])}, ... }.`)
     }
-    for (const name of Object.keys(row as object)) {
+    for (const name of Object.keys(row)) {
       if (columns.some(([each]) => each === name)) continue
       refuseRow(`${label} has no column ${quoted(name)}${index === null ? "" : `, which row ${index + 1} has`}. ${suggest(name, columns.map(([each]) => each))}`)
     }

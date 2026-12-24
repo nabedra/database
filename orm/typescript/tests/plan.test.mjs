@@ -13,7 +13,7 @@ import { tpch } from "../build/planTpch.js"
 
 const contract = name => JSON.parse(readFileSync(new URL(`../../contract/olap/${name}`, import.meta.url), "utf8"))
 const vectors = contract("plan-vectors.json")
-const kinds = { text: "string", int: "bigint", int32: "number", int16: "number", float: "number", float32: "number", bool: "boolean", decimal: "string", date: "string", timestamp: "string" }
+const kinds = { text: "string", int: "bigint", int32: "number", int16: "number", int8: "number", float: "number", float32: "number", bool: "boolean", decimal: "string", date: "string", timestamp: "string" }
 
 test("each question sends its plan and reads its answer", async t => {
   const cases = new Map(vectors.queries.map(each => [each.name, each]))

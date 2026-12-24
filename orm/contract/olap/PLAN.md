@@ -63,6 +63,11 @@ it was read is an error that says to run the query again.
   or none.
 - **Columns** go by name, in any order. One that a file lacks is empty when its type ends with `?`, and an error
   otherwise. Others that the file has are left out. `files.describe` puts the columns of all files together.
+- **Old dates in Parquet** files of Spark 2 follow another calendar before October 15, 1582, and the end of the file says
+  so. They are read as the day that Spark wrote. A timestamp in such a file that can't be known exactly, one before 1900 in
+  a zone whose clock changed, is an error with the name of its column.
+- **Parquet columns without a type here**, such as a duration, a period or an interval, are an error with their name and
+  not the number that the file keeps. Leave the column out of `columns`, or write it as an `int` in what makes the file.
 - **CSV and JSON** follow DuckDB in what a value is. A row that doesn't fit the types of `columns` is a bad row.
 
 ## Steps
@@ -73,7 +78,7 @@ in the result and in messages, so two tables can have the same names.
 | Step | Leaves |
 | --- | --- |
 | `{"do": "where", "all": [condition…]}` | The same columns, the rows for which every condition is true |
-| `{"do": "select", "columns": [[name, expression]…]}` | These columns. If one holds a total, those without a total are the groups |
+| `{"do": "select", "columns": [[name, expression]…]}` | These columns. If one holds a total, those without a total are the groups. What reads no column is the same for all rows and is no group |
 | `{"do": "join", "with": {"from", "steps"}, "on": condition, "how": "inner", "left", "right", "full", "semi" or "anti"}` | The left columns, then the right ones. `semi` and `anti` leave the left ones. In `on`, the right columns come after the left ones |
 | `{"do": "sort", "by": [["asc" or "desc", expression, "first"?]…]}` | The same, in order. Empty values are last unless `"first"` |
 | `{"do": "limit", "rows": n, "skip": n?, "per": [expression…]?}` | The first rows, or the first for each value of `per` |
@@ -111,8 +116,9 @@ What a step can hold:
 
 A value takes the type of the column it meets: with a decimal column `10` is `["decimal", "10"]`, and with a
 float one `["float", 10]`. It takes its size too, so an `int16` divided with `floordiv` by `2` is an `int16`. A whole
-number too large for that size is refused where it would be part of the answer. A decimal or a float that meets an int column keeps its own type. Without a column,
-as in `when(a, 1).otherwise(0)`, the values decide together. `"NaN"`, `"Infinity"` and `"-Infinity"` are floats.
+number too large for that size is refused where it would be part of the answer. The item that `list_contains` looks for
+and the `default` of `previous` and `next` are such values too. A decimal or a float that meets an int column keeps
+its own type. Without a column, as in `when(a, 1).otherwise(0)`, the values decide together. `"NaN"`, `"Infinity"` and `"-Infinity"` are floats.
 
 **Arguments and options.** What can be a column is an expression, such as the length in `slice`. The rest are
 plain values after the arguments: a unit, a pattern, a zone, the name of a field, the new text in
@@ -153,7 +159,8 @@ bits.
 | `mul` | scale `s1+s2`, digits `p1+p2+1` |
 | `div` | scale `s = max(6, s1+p2+1)`, digits `p1-s1+s2+s` |
 | `mod` | scale `s = max(s1,s2)`, digits `min(p1-s1, p2-s2) + s` |
-| `when`, `fill_null`, `greatest`, `least`, `union` | The type that holds all: scale `s = max(s1,s2)`, digits `max(p1-s1, p2-s2) + s` |
+| `when`, `fill_null`, `greatest`, `least`, `union` | The type that holds all: scale `s = max(s1,s2)`, digits `max(p1-s1, p2-s2) + s`. Past 38 digits the scale gives way, and the digits before the point stay |
+| `round(d)` of a decimal `(p,s)` | scale `min(s, d)`, digits `p-s + min(s, d) + 1`, because 9.99 rounds to 10.0. With `d` below 0, scale 0 and digits `max(p-s, -d) + 1` |
 | `sum` | `int` for any int, `float` for any float, `decimal(38, same scale)` |
 | `avg`, `percentile` | `float`, or a decimal with 4 more digits and 4 more scale, up to 38 |
 
@@ -161,12 +168,15 @@ bits.
   value has the digits it is written with: `0.05` is `(2,2)`.
 - With more than 38 digits, the scale becomes `max(38 - (digits - scale), min(scale, 6))` and the digits 38. The
   value is rounded, a half away from zero. These rules are PySpark's.
+- Two lists of the same items are one type, whether or not an item can be empty, and the result says that it can.
+  The same holds for the fields of a record.
 
 **When a result can be empty.** When an argument can, apart from these:
 
 | Function | Can be empty |
 | --- | --- |
 | `null_if`, `ln`, `log10`, `log2`, `extract`, `list_get`, anything with `"errors": "null"`, `when` without a last value | Always |
+| `list_contains` | Also when an item of the list can be: when no item is the value and one is empty, nobody knows |
 | `previous`, `next` | Always without a `default`. With one, as their column |
 | `stddev`, `variance`, `correlation` | Always, because they need two values |
 | `fill_null` | As its second argument |
@@ -221,6 +231,7 @@ These are the documented rules the records ask for. Where PySpark 4 and DuckDB d
 - Sums are exact. For floats that means the exact sum, rounded once, so it doesn't depend on the order.
 - An empty value equals nothing in a condition or a join, and is one value of its own in a group, a
   `distinct` and a sort.
+- A row that a filter removes gives no error either, wherever the server works the filter out.
 - Different from both: empty values sort last in either direction.
 - Texts compare by their UTF-8 bytes.
 - The server checks every type again. A plan it doesn't accept is refused before any file is read, with
@@ -233,13 +244,20 @@ These are the documented rules the records ask for. Where PySpark 4 and DuckDB d
 
 | Function | Here |
 | --- | --- |
+| A value next to a `float32` column | Is a `float32` too, so `where(col.h == 0.1)` finds the rows that were written as `0.1`, and `col.h + 0.1` is a `float32`. PySpark compares with the 64-bit `0.1`, which no `float32` is. For that, write `col.h.to_float() == 0.1` |
+| A value next to a small int column | Has the column's size, so `col.e * 100` of an `int8` is an error when it doesn't fit, never another number. PySpark works it out as an `int`. For that, write `col.e.to_int() * 100` |
+| Comparing decimals, and decimals with ints | Is exact. PySpark rounds both to one type of 38 digits first, so there `1 < 1.0000000001` can be false |
+| `percentile` between two floats whose distance no float holds | Is the value between them. PySpark gives `Infinity` |
+| `stddev`, `variance`, `correlation` of floats whose squares no float holds | Are the right number, or an error when no float holds it either. PySpark gives `Infinity`, `NaN` or 0 |
 | `floor`, `ceil`, `sign` | Give an `int`, and refuse a float that has none, such as `NaN` or `1e300` |
 | `extract` without a match, `list_get` outside the list | An empty value |
 | `split` | Cuts at a text, not at a pattern |
 | `add_days`, `add_months` | A timestamp keeps its time |
 | `to_text` | Writes the shortest digits that give the same float back |
-| `to_float` | Refuses `2f` and `0x1p3` |
+| `to_float` | Refuses texts that only Java reads as a number: `1d`, `2f` and `0x1p3` |
+| `to_timestamp` | Refuses a time without a day, such as `12:30`. PySpark takes the day on which it runs, so its answer changes. For a day of your own, write `concat("2026-12-22 ", col.s).to_timestamp()` |
 | `to_decimal` | Refuses `NaN` and infinity |
+| `lower`, `upper` | Both are done when both are written: `upper().lower()` of `ß` is `ss`. PySpark leaves the first one out |
 | Patterns of text | `$` is the very end. Looking ahead or behind, group references and possessive repetition are refused |
 | `in_zone` | Uses the time zone rules of 2024a |
 | `floordiv` | Keeps the size of its ints, and refuses the one answer that doesn't fit: the smallest number by -1 |

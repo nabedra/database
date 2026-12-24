@@ -178,6 +178,31 @@ const largerInteger = (left: Type, right: Type): Type =>
   scalar(integerSizes[Math.max(integerSizes.indexOf(left.name as ScalarName), integerSizes.indexOf(right.name as ScalarName))])
 const float = scalar("float")
 
+/** The decimal that holds several. Past 38 digits the ones before the point stay. */
+function bounded(whole: number, scale: number): Type {
+  const kept = Math.min(scale, maxDigits - whole)
+  return decimalType(whole + kept, kept)
+}
+
+/** Two types of one shape, where an item can be empty if it can in one of them, or null. */
+function eitherEmpty(left: Type, right: Type): Type | null {
+  const empty = left.empty || right.empty
+  if (left.item !== undefined && right.item !== undefined) {
+    const item = eitherEmpty(left.item, right.item)
+    return item === null ? null : { name: "list", item, empty }
+  }
+  if (left.fields === undefined || right.fields === undefined) return sameType(left, right) ? withEmpty(left, empty) : null
+  if (left.fields.length !== right.fields.length) return null
+  const fields: [string, Type][] = []
+  for (const [index, [name, field]] of left.fields.entries()) {
+    const other = right.fields[index]
+    const wide = name === other[0] ? eitherEmpty(field, other[1]) : null
+    if (wide === null) return null
+    fields.push([name, wide])
+  }
+  return { name: "record", fields, empty }
+}
+
 /** The type that holds both, or null. Integers mix with decimals and floats, and those two don't mix. */
 export function widest(left: Type, right: Type): Type | null {
   if (isNumeric(left) && isNumeric(right)) {
@@ -186,10 +211,18 @@ export function widest(left: Type, right: Type): Type | null {
       return left.name === "decimal" || right.name === "decimal" ? null : left.name === right.name ? withEmpty(left, false) : float
     }
     const [wholeLeft, scaleLeft] = digitsOf(left), [wholeRight, scaleRight] = digitsOf(right)
-    const scale = Math.max(scaleLeft, scaleRight)
-    return fitted(Math.max(wholeLeft, wholeRight) + scale, scale)
+    return bounded(Math.max(wholeLeft, wholeRight), Math.max(scaleLeft, scaleRight))
   }
-  return sameType(left, right) ? withEmpty(left, false) : null
+  return eitherEmpty(withEmpty(left, false), withEmpty(right, false))
+}
+
+/** What round() gives. A decimal keeps those digits after the point, and rounding up can add one before it. */
+export function roundedType(type: Type, places: number): Type {
+  if (type.name !== "decimal") return withEmpty(type, false)
+  const whole = type.digits! - type.scale! + 1
+  if (places < 0) return decimalType(Math.min(Math.max(whole, 1 - places), maxDigits), 0)
+  const scale = Math.min(places, type.scale!)
+  return decimalType(Math.min(whole + scale, maxDigits), scale)
 }
 
 /** The type of a calculation with two numbers that can mix. The rules for decimals are PySpark's. */
@@ -333,13 +366,37 @@ export function encodeValue(value: unknown, type: Type): unknown {
       return items.includes(undefined) ? undefined : items
     }
     default: {
-      if (typeof value !== "object" || value === null) return undefined
-      const record = value as Record<string, unknown>
+      if (!isRecord(value)) return undefined
+      const record = value
       if (Object.keys(record).some(name => !type.fields!.some(([field]) => field === name))) return undefined
       const fields = type.fields!.map(([name, field]) => [name, encodeOptional(record[name], field)] as const)
       return fields.some(([, field]) => field === undefined) ? undefined : Object.fromEntries(fields)
     }
   }
+}
+
+/** Whether a value has fields. A Map, a Set, a Date or a RegExp is an object too, and holds nothing in fields. */
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return Object.prototype.toString.call(value) === "[object Object]"
+}
+
+/** The first field that a record inside a value has and its type doesn't: where it is, its name and the known ones. */
+export function oddField(name: string, value: unknown, type: Type): [where: string, field: string, known: string[]] | null {
+  if (type.item !== undefined && Array.isArray(value)) {
+    for (const item of value) {
+      const found = oddField(`an item of ${name}`, item, type.item)
+      if (found !== null) return found
+    }
+  } else if (type.fields !== undefined && isRecord(value)) {
+    const known = type.fields.map(([field]) => field)
+    const odd = Object.keys(value).find(field => !known.includes(field))
+    if (odd !== undefined) return [name, odd, known]
+    for (const [field, inner] of type.fields) {
+      const found = oddField(`${name}.${field}`, value[field], inner)
+      if (found !== null) return found
+    }
+  }
+  return null
 }
 
 export function encodeOptional(value: unknown, type: Type): unknown {

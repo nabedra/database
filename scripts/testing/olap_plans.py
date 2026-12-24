@@ -66,6 +66,7 @@ class SQL:
 
     def __init__(self, tables: dict[str, str]) -> None:
         self.tables = tables
+        self.windowed = False
 
     def query(self, plan: dict[str, Any]) -> str:
         rows = self.rows(plan)
@@ -90,9 +91,8 @@ class SQL:
         columns = [each[1] for each in step["columns"]]
         made = [f"{self.value(each)} AS c{at}" for at, each in enumerate(columns)]
         if any(self.has_total(each) for each in columns):
-            groups = [self.value(each) for each in columns if not self.has_total(each)]
+            groups = [self.value(each) for each in columns if not self.has_total(each) and '"col"' in json.dumps(each)]
             by = f" GROUP BY {', '.join(f'({each})' for each in groups)}" if groups else ""
-            # A group that is only a value has one group also when there are no rows, unless it is named.
             return Rows(f"SELECT {', '.join(made)} FROM ({rows.sql}){by}", len(columns))
         place = [*made, "place"] if rows.placed else made
         return Rows(f"SELECT {', '.join(place)} FROM ({rows.sql})", len(columns), rows.placed)
@@ -193,7 +193,10 @@ class SQL:
         if last := window.get("last"):
             parts.append(f"ROWS BETWEEN {last['rows'] - 1} PRECEDING AND CURRENT ROW" if "rows" in last else
                          f"RANGE BETWEEN INTERVAL {last['seconds']} SECOND PRECEDING AND CURRENT ROW")
-        return f"{self.value(total)} OVER ({' '.join(parts)})"
+        self.windowed = True
+        made = f"{self.value(total)} OVER ({' '.join(parts)})"
+        self.windowed = False
+        return made
 
     def of_when(self, *parts: list[Any]) -> str:
         made = [self.value(each) for each in parts]
@@ -212,8 +215,11 @@ class SQL:
             return f"({a[0]} {signs[name]} {a[1]})"
         same = {"lower", "upper", "trim", "length", "contains", "starts_with", "ends_with", "abs", "sqrt", "pow", "exp", "sin",
                 "cos", "tan", "atan2", "greatest", "least", "replace", "concat", "repeat", "reverse", "sha256", "year", "quarter",
-                "month", "week", "day", "hour", "minute", "last_day", "list_contains", "count", "sum", "avg", "min", "max",
+                "month", "week", "day", "hour", "minute", "last_day", "count", "sum", "avg", "min", "max",
                 "row_number", "rank", "dense_rank"}
+        if name == "list_contains":
+            # Nobody knows when no item is the value and one is empty, as in PySpark. DuckDB says that it isn't there.
+            return f"CASE WHEN {a[1]} IS NULL THEN NULL WHEN list_contains({a[0]}, {a[1]}) THEN true WHEN list_count({a[0]}) = len({a[0]}) THEN false END"
         if name in same:
             called = {"concat": "concat"}.get(name, name)
             if name == "concat":
@@ -321,14 +327,25 @@ class SQL:
                 whole = " AND ".join(f"{each} IS NOT NULL" for each in several)
                 return f"count(DISTINCT CASE WHEN {whole} THEN row({', '.join(several)}) END)"
             case "percentile", [x, part]:
-                return f"quantile_cont(CAST({x} AS DOUBLE), {part})"
+                # Between an infinity and another number is what PySpark works out, low + (high - low) * part. DuckDB's own
+                # answer is right when both are finite.
+                usual = f"quantile_cont(CAST({x} AS DOUBLE), {part})"
+                if self.windowed:
+                    return usual
+                at = f"((len(l.all) - 1) * {part})"
+                low, high = (f"l.all[CAST({which}({at}) AS BIGINT) + 1]" for which in ("floor", "ceil"))
+                return (f"list_transform([{{'all': list(CAST({x} AS DOUBLE) ORDER BY {x}) FILTER ({x} IS NOT NULL), 'usual': {usual}}}], "
+                        f"lambda l: CASE WHEN isfinite({low}) AND isfinite({high}) OR {low} = {high} OR {at} = floor({at}) "
+                        f"THEN l.usual ELSE {low} + ({high} - {low}) * ({at} - floor({at})) END)[1]")
             case "stddev", [x]:
                 return f"stddev_samp({x})"
             case "variance", [x]:
                 return f"var_samp({x})"
             case "correlation", [x, y]:
                 # Empty when a column never changes, as in PySpark. DuckDB gives NaN.
-                return f"nullif(corr({x}, {y}), 'NaN'::DOUBLE)"
+                still = " OR ".join(f"isfinite(min({one}) FILTER ({other} IS NOT NULL)) AND min({one}) FILTER ({other} IS NOT NULL) "
+                                    f"= max({one}) FILTER ({other} IS NOT NULL)" for one, other in ((x, y), (y, x)))
+                return f"CASE WHEN NOT ({still}) THEN corr({x}, {y}) END"
             case "any", [x]:
                 return f"bool_or({x})"
             case "all", [x]:
