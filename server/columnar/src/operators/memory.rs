@@ -13,7 +13,6 @@ pub trait Memory: Send + Sync {
 }
 
 /// The temporary disk of a query: a directory that exists, and how many bytes may be in it at once.
-#[derive(Debug)]
 pub struct Disk {
     pub(super) dir: PathBuf,
     limit: u64,
@@ -21,6 +20,25 @@ pub struct Disk {
     written: AtomicU64,
     /// The disk this one is a part of, which has the limit.
     whole: Option<Arc<Disk>>,
+    room: Option<Room>,
+    /// Up to here the disk has been asked for room.
+    asked: AtomicU64,
+}
+
+/// Is asked to have so many bytes free on the disk, by deleting what others keep there.
+type Room = Box<dyn Fn(u64) + Send + Sync>;
+/// How much room is asked for at once.
+const AHEAD: u64 = 64 << 20;
+
+impl std::fmt::Debug for Disk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Disk")
+            .field("dir", &self.dir)
+            .field("limit", &self.limit)
+            .field("used", &self.used)
+            .field("written", &self.written)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Disk {
@@ -31,6 +49,16 @@ impl Disk {
             used: AtomicU64::new(0),
             written: AtomicU64::new(0),
             whole: None,
+            room: None,
+            asked: AtomicU64::new(0),
+        }
+    }
+
+    /// `room` is asked before the bytes are written that it makes room for.
+    pub fn with_room(self, room: Room) -> Self {
+        Self {
+            room: Some(room),
+            ..self
         }
     }
 
@@ -64,6 +92,12 @@ impl Disk {
             })?;
         }
         self.written.fetch_add(bytes, Ordering::Relaxed);
+        if let Some(room) = &self.room
+            && needed > self.asked.load(Ordering::Relaxed)
+        {
+            room(bytes + AHEAD);
+            self.asked.store(needed + AHEAD / 2, Ordering::Relaxed);
+        }
         Ok(())
     }
 

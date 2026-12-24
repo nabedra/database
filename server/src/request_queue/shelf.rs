@@ -101,6 +101,8 @@ struct State {
     coming: BTreeMap<RequestKey, (String, u64)>,
     queued: u64,
     flushed: u64,
+    /// A full disk stopped this batch. Flush it before taking more entries.
+    stalled: Option<u64>,
     broken: bool,
 }
 
@@ -208,6 +210,7 @@ impl Shelf {
 
     /// Returns once the work would survive a loss of power. Asking again costs nothing.
     pub async fn keep(self: &Arc<Self>, fence: CatalogFence, work: &Work) -> Result<(), NoRoom> {
+        self.resume().await?;
         let named = work.named();
         let mut entry = None;
         let ticket = loop {
@@ -284,6 +287,7 @@ impl Shelf {
 
     /// Forgets work, and returns once a start would not find it either.
     pub async fn let_go(self: &Arc<Self>, which: &[Named]) -> Result<(), NoRoom> {
+        self.resume().await?;
         let ticket = {
             let mut state = self.state();
             let state = &mut *state;
@@ -312,6 +316,14 @@ impl Shelf {
         self.flush(ticket).await
     }
 
+    async fn resume(self: &Arc<Self>) -> Result<(), NoRoom> {
+        let stalled = self.state().stalled;
+        if let Some(ticket) = stalled {
+            self.flush(ticket).await?;
+        }
+        Ok(())
+    }
+
     /// Writes what waits, unless somebody else did it meanwhile.
     async fn flush(self: &Arc<Self>, ticket: u64) -> Result<(), NoRoom> {
         let journal = self.journal.clone().lock_owned().await;
@@ -333,23 +345,43 @@ impl Shelf {
         .await
         .map_err(|_| NoRoom::Broken)?
         .map_err(|error| {
-            tracing::error!(%error, "the disk for accepted work failed, so this machine keeps none");
+            if is_full(&error) {
+                tracing::error!("the disk for accepted work is full, so this machine keeps no more");
+            } else {
+                tracing::error!(%error, "the disk for accepted work failed, so this machine keeps none");
+            }
             NoRoom::Broken
         })
     }
 
     fn write(&self, journal: &mut Journal) -> io::Result<()> {
-        let (entries, ticket) = {
+        let (mut entries, ticket) = {
             let mut state = self.state();
             (std::mem::take(&mut state.waiting), state.queued)
         };
-        let done = self.append(journal, &entries);
+        let mut done = self.append(journal, &entries);
+        if done.as_ref().is_err_and(is_full) {
+            let bytes = entries
+                .iter()
+                .map(|entry| entry.bytes.len() as u64)
+                .sum::<u64>();
+            crate::storage::disk_cache::make_free(&self.dir, bytes + 2 * SEGMENT);
+            done = self.append(journal, &entries);
+        }
         let mut state = self.state();
         let state = &mut *state;
         let (number, places) = match done {
             Ok(done) => done,
             Err(error) => {
-                state.broken = true;
+                if is_full(&error) {
+                    // A later flush acknowledges every earlier ticket too. Keep this batch
+                    // in order, including removals, until its sync succeeds.
+                    entries.append(&mut state.waiting);
+                    state.waiting = entries;
+                    state.stalled = Some(ticket);
+                } else {
+                    state.broken = true;
+                }
                 return Err(error);
             }
         };
@@ -376,6 +408,7 @@ impl Shelf {
                 }
             }
         }
+        state.stalled = None;
         state.flushed = ticket;
         Ok(())
     }
@@ -414,9 +447,13 @@ impl Shelf {
             .open(&path(&self.dir, number), OpenMode::CreateNew)?;
         // Then most writes change no size. A disk that can't do it is only slower.
         let _ = file.preallocate(SEGMENT);
-        file.write_all_at(MAGIC, 0)?;
-        file.sync_all()?;
-        self.fs.sync_dir(&self.dir)?;
+        let begun = (file.write_all_at(MAGIC, 0))
+            .and_then(|()| file.sync_all())
+            .and_then(|()| self.fs.sync_dir(&self.dir));
+        if let Err(error) = begun {
+            let _ = self.fs.remove(&path(&self.dir, number));
+            return Err(error);
+        }
         let len = MAGIC.len() as u64;
         journal.segments.insert(number, Segment { file, len });
         journal.current = Some(number);
@@ -560,6 +597,11 @@ impl Shelf {
             .ok()?;
         serde_json::from_slice(bytes).ok()
     }
+}
+
+fn is_full(error: &io::Error) -> bool {
+    use io::ErrorKind::{QuotaExceeded, StorageFull};
+    matches!(error.kind(), StorageFull | QuotaExceeded)
 }
 
 fn path(dir: &Path, number: u64) -> PathBuf {

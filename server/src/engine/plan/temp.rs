@@ -65,7 +65,11 @@ impl Temp {
     }
 
     pub(super) fn disk(&self) -> Result<Arc<Disk>, ProtocolError> {
-        Ok(Arc::new(Disk::new(&self.dir, self.limit())))
+        let dir = self.dir.clone();
+        let room = move |bytes| crate::storage::disk_cache::make_free(&dir, bytes);
+        Ok(Arc::new(
+            Disk::new(&self.dir, self.limit()).with_room(Box::new(room)),
+        ))
     }
 }
 

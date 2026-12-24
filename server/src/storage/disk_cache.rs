@@ -184,19 +184,25 @@ impl DiskCache {
         let Some(limit) = self.limit(own) else {
             return false;
         };
-        loop {
-            let old = {
-                let mut state = self.state();
-                if state.bytes.saturating_add(more) <= limit {
-                    return true;
-                }
-                match state.used.first_key_value().map(|(_, place)| *place) {
-                    Some((name, start)) => (name, start..state.remove(name, start)),
-                    None => return false,
-                }
-            };
-            let _ = std::fs::remove_file(self.path(old.0, &old.1));
+        while self.state().bytes.saturating_add(more) > limit {
+            if !self.remove_oldest() {
+                return false;
+            }
         }
+        true
+    }
+
+    /// Whether there was one.
+    fn remove_oldest(&self) -> bool {
+        let old = {
+            let mut state = self.state();
+            let Some((name, start)) = state.used.first_key_value().map(|(_, place)| *place) else {
+                return false;
+            };
+            (name, start..state.remove(name, start))
+        };
+        let _ = std::fs::remove_file(self.path(old.0, &old.1));
+        true
     }
 
     /// Reads what there is of a range.
@@ -473,6 +479,21 @@ fn free_bytes(dir: &Path) -> Option<u64> {
         found.assume_init()
     };
     Some(found.f_bavail as u64 * found.f_frsize as u64)
+}
+
+/// Has the caches of this process delete the oldest copies until so many bytes are free on the disk of
+/// `dir`, or no copy is left. For those who write faster than the caches look at the disk.
+pub(crate) fn make_free(dir: &Path, bytes: u64) {
+    let Ok(device) = std::fs::metadata(dir).map(|about| about.dev()) else {
+        return;
+    };
+    let caches: Vec<_> = {
+        let caches = CACHES.lock().unwrap_or_else(PoisonError::into_inner);
+        caches.iter().filter_map(Weak::upgrade).collect()
+    };
+    for cache in caches.iter().filter(|cache| cache.device == device) {
+        while free_bytes(dir).is_some_and(|free| free < bytes) && cache.remove_oldest() {}
+    }
 }
 
 /// The bytes that the caches of this process would give back to others who write to the disk of `dir`.
