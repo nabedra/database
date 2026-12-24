@@ -17,7 +17,6 @@ use crate::{
     },
     worker_pool::WorkerPool,
 };
-use bytes::Bytes;
 use futures_util::{StreamExt, stream};
 use nabedra_protocol::plan::Plan;
 use std::{
@@ -104,24 +103,22 @@ async fn gather<B: ObjectStore, S: Store<B>>(
             let key = &key;
             async move {
                 if let Some(bytes) = store.kept().and_then(|files| files.get(shard, &range)) {
-                    return Ok((range.start, bytes, false));
+                    return Ok((range.start, bytes, 0));
                 }
-                let read = store.storage().read_range(key, range.clone()).await;
-                let bytes = read.map_err(|error| match error {
+                let read = store.storage().read_part(key, range.clone()).await;
+                let (bytes, asked) = read.map_err(|error| match error {
                     // The index says it is there, so the user's table isn't what is missing.
                     StorageError::NotFound => unreadable(),
                     other => storage_failure(other),
                 })?;
-                Ok::<_, ProtocolError>((range.start, Bytes::from(bytes), true))
+                Ok::<_, ProtocolError>((range.start, bytes, asked))
             }
         }))
         .buffer_unordered(AT_ONCE);
         while let Some(came) = coming.next().await {
             let (start, own, asked) = came?;
-            if asked {
-                requests += 1;
-                bytes += own.len() as u64;
-            }
+            requests += u64::from(asked > 0);
+            bytes += asked;
             pieces.add(start, own);
         }
         next = match &mut more {

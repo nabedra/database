@@ -15,6 +15,8 @@ struct Inner {
     max_entries: usize,
     max_bytes: usize,
     control: Option<StorageKey>,
+    #[cfg(feature = "olap")]
+    disk: Option<Arc<super::disk_cache::DiskCache>>,
     #[cfg(test)]
     fixture: Option<Fixture>,
 }
@@ -63,10 +65,20 @@ impl DatabaseRegistry {
                 max_entries,
                 max_bytes,
                 control: control_key,
+                #[cfg(feature = "olap")]
+                disk: None,
                 #[cfg(test)]
                 fixture: None,
             }),
         })
+    }
+    /// Keeps the files of every database on this disk.
+    #[cfg(feature = "olap")]
+    pub(crate) fn with_disk(mut self, disk: Option<Arc<super::disk_cache::DiskCache>>) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.disk = disk;
+        }
+        self
     }
     pub fn charged_bytes(&self) -> usize {
         self.inner.state.lock().unwrap().bytes
@@ -156,10 +168,10 @@ impl DatabaseRegistry {
         {
             let mut client = super::S3Store::from_context(&reservation.context).await?;
             client.retain_reservation(reservation.clone());
-            let storage = Arc::new(Storage::new(
-                RuntimeStore::S3(client),
-                reservation.context.namespace()?,
-            ));
+            let storage = Storage::new(RuntimeStore::S3(client), reservation.context.namespace()?);
+            #[cfg(feature = "olap")]
+            let storage = storage.with_disk(self.inner.disk.clone(), &reservation.key.digest());
+            let storage = Arc::new(storage);
             Ok(DatabaseHandle {
                 inner: Arc::new(HandleInner {
                     storage,

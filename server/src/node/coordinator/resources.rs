@@ -7,7 +7,7 @@ use crate::{
         state::Control,
     },
     config::WorkerResources,
-    scheduling::ResourceScheduler,
+    scheduling::{Reservation, ResourceScheduler},
 };
 use std::sync::Mutex;
 struct Registry {
@@ -23,6 +23,48 @@ pub(crate) struct RemoteScheduler {
 pub(super) struct RemoteView {
     pub scheduler: ResourceScheduler,
     pub nodes: BTreeMap<u64, Node>,
+}
+impl RemoteView {
+    /// The workers that get this, the home first, while there is room there. Without room at the home
+    /// the next one gets it, and when none has room, whichever has some first.
+    pub async fn reserve(
+        &self,
+        request: u64,
+        cap: usize,
+        bytes: u64,
+        homes: &[Uuid],
+    ) -> Result<Reservation> {
+        let number = |home: &Uuid| {
+            let mut nodes = self.nodes.iter();
+            nodes.find_map(|(number, node)| (node.node_id == *home).then_some(*number))
+        };
+        let mut known = homes.iter().filter_map(number);
+        match known.find(|number| self.has_room(*number, bytes)) {
+            Some(number) => {
+                let on = &self.scheduler;
+                on.reserve_remote_memory_on(request, cap, number, bytes)
+                    .await
+            }
+            None => {
+                self.scheduler
+                    .reserve_remote_memory(request, cap, bytes)
+                    .await
+            }
+        }
+    }
+
+    /// Whether a worker could begin with this now, as far as this one knows.
+    pub fn has_room(&self, number: u64, bytes: u64) -> bool {
+        self.scheduler.has_room_for(number, bytes)
+    }
+
+    /// The home of a file and the worker that stands in for it.
+    pub fn homes(&self, file: &str) -> Vec<Uuid> {
+        let workers = self.nodes.values().map(|node| (node.node_id, node.node_id));
+        let mut homes = crate::cluster::home::ranked(file.as_bytes(), workers);
+        homes.truncate(2);
+        homes
+    }
 }
 impl RemoteScheduler {
     pub(crate) fn new() -> Self {

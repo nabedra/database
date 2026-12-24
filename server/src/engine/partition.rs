@@ -190,6 +190,12 @@ async fn download_bytes<B: ObjectStore>(
     object: &ObjectKey,
     cap: usize,
 ) -> Result<Vec<u8>, ProtocolError> {
+    if let Some(bytes) = file.partition().map(|file| 0..file.byte_size)
+        && storage.has_disk()
+    {
+        let (bytes, _) = (storage.read_part(object, bytes).await).map_err(storage_failure)?;
+        return Ok(bytes.into());
+    }
     let object = storage.read(object, cap).await.map_err(storage_failure)?;
     if let Some(file) = file.partition()
         && object.bytes.len() as u64 != file.byte_size

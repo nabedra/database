@@ -747,10 +747,6 @@ async fn worker_process(
         crate::cluster::configuration::Storage::Http(s) => &s.namespace,
         crate::cluster::configuration::Storage::S3(s) => &s.namespace,
     };
-    let storage = Arc::new(Storage::new(
-        ready.backend.client.clone(),
-        Namespace::new(namespace).map_err(|_| invalid())?,
-    ));
     let control_key = match &input.template.storage {
         crate::cluster::configuration::Storage::S3(options) => {
             #[cfg(feature = "s3")]
@@ -775,6 +771,52 @@ async fn worker_process(
         }
         _ => None,
     };
+    startup.set_stage("data_directory");
+    let directory = super::data_dir::open(config.as_deref(), input.cluster_id, input.node_id)
+        .map_err(|error| {
+            eprintln!("nabedra-db: the data directory can't be used: {error}");
+            unavailable()
+        })?;
+    let work = directory.join("work");
+    let shelf = loop {
+        let room = input.template.execution.max_queue_bytes_per_replica;
+        let secret = input.enrollment_token.as_bytes();
+        match Shelf::open(nabedra_rt::fs::real(), &work, room, secret) {
+            Ok(shelf) => break shelf,
+            // The process before this one can need a moment to let go of it.
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    && nabedra_rt::time::now() < deadline =>
+            {
+                nabedra_rt::time::sleep(Duration::from_millis(250)).await;
+            }
+            Err(error) => {
+                eprintln!(
+                    "nabedra-db: the directory for accepted work can't be used: {}: {error}",
+                    work.display()
+                );
+                return Err(unavailable());
+            }
+        }
+    };
+    // The disk is only there to save requests, so the machine works without it. A setting that can't be
+    // read is another matter.
+    let disk = match crate::storage::disk_cache::DiskCache::open(&directory.join("files")) {
+        Ok(disk) => disk,
+        Err(error) => {
+            eprintln!("nabedra-db: no copies of files are kept on this disk: {error}");
+            if error.kind() == std::io::ErrorKind::InvalidInput {
+                return Err(invalid());
+            }
+            None
+        }
+    };
+    let own = Storage::new(
+        ready.backend.client.clone(),
+        Namespace::new(namespace).map_err(|_| invalid())?,
+    );
+    let bucket = (control_key.as_ref()).map_or_else(|| namespace.clone(), |key| key.digest());
+    let storage = Arc::new(own.with_disk(disk.clone(), &bucket));
     let registry = crate::storage::registry::DatabaseRegistry::new(
         (input.template.execution.max_pending_requests as usize)
             .checked_add(super::queue_runtime::coordination_capacity(
@@ -785,7 +827,8 @@ async fn worker_process(
         input.template.worker_resources().working_bytes() as usize,
         control_key,
     )
-    .map_err(|_| invalid())?;
+    .map_err(|_| invalid())?
+    .with_disk(disk);
     let (client, api_client) = match &seat {
         Some(seat) => (seat.client(Service::Worker), seat.client(Service::Api)),
         None => {
@@ -829,34 +872,6 @@ async fn worker_process(
                 serde_json::json!({"bound_url":format!("{}://{}",if ready.prepared.tls.is_some(){"https"}else{"http"},listener.local_addr().map_err(|_|unavailable())?),"resources":input.template.worker_resources(),"coordination_slots":super::queue_runtime::coordination_capacity(&input.template)?,"job_coordination_slots":super::queue_runtime::job_coordination_capacity(&input.template)?,"data_connection_slots":super::queue_runtime::job_coordination_capacity(&input.template)?,"queue_ingress_connection_slots":16,"queue_receipt_connection_slots":8,"queue_replica_connection_slots":8,"queue_bootstrap_connection_slots":4,"control_connection_slots":8,"header_connection_slots":24,"outgoing_stream_slots":super::queue_runtime::outgoing_capacity(&input.template)?,"control_threads":2,"network_threads":2,"blocking_threads":4,"control_transport_slots":8})
             );
             Ingress::Own(listener)
-        }
-    };
-    startup.set_stage("data_directory");
-    let directory = super::data_dir::open(config.as_deref(), input.cluster_id, input.node_id)
-        .map_err(|error| {
-            eprintln!("nabedra-db: the data directory can't be used: {error}");
-            unavailable()
-        })?;
-    let work = directory.join("work");
-    let shelf = loop {
-        let room = input.template.execution.max_queue_bytes_per_replica;
-        let secret = input.enrollment_token.as_bytes();
-        match Shelf::open(nabedra_rt::fs::real(), &work, room, secret) {
-            Ok(shelf) => break shelf,
-            // The process before this one can need a moment to let go of it.
-            Err(error)
-                if error.kind() == std::io::ErrorKind::WouldBlock
-                    && nabedra_rt::time::now() < deadline =>
-            {
-                nabedra_rt::time::sleep(Duration::from_millis(250)).await;
-            }
-            Err(error) => {
-                eprintln!(
-                    "nabedra-db: the directory for accepted work can't be used: {}: {error}",
-                    work.display()
-                );
-                return Err(unavailable());
-            }
         }
     };
     startup.set_stage("enrollment");

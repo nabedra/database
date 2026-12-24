@@ -92,8 +92,10 @@ pub(super) async fn route<Q: QueueAccess, S>(
                 .await;
             match submitted {
                 Err(error)
-                    if error.code == protocol::ErrorCode::StorageUnavailable
+                    if (error.code == protocol::ErrorCode::StorageUnavailable
                         && error.outcome == protocol::Outcome::NotApplied
+                        // Perhaps some machines have a copy. The same request again finds it.
+                        || error.code == protocol::ErrorCode::OutcomeUnknown)
                         && !gone.load(Ordering::Relaxed)
                         && time::now() + pause < completion_end =>
                 {
@@ -152,7 +154,9 @@ async fn observe(
         let receipt = match observation {
             Ok(receipt) => receipt,
             Err(error) => {
-                if !transient(error.code) {
+                // A read has no copies. When its machine is gone, whoever asked can ask again at once.
+                let lost = !mutation && error.code == protocol::ErrorCode::OutcomeUnknown;
+                if lost || !transient(error.code) {
                     return Ok(if mutation {
                         route_failure(id, true, error)
                     } else if error.code == protocol::ErrorCode::NotFound {

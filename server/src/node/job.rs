@@ -712,6 +712,12 @@ impl JobEnvelope {
             Task::Prepare { file, .. } => file.as_ref(),
         }
     }
+    /// The name of the first file that it reads.
+    pub(super) fn file_name(&self) -> Option<&str> {
+        self.file().map(|file| match file {
+            FileInput::Partition { object, .. } | FileInput::Legacy { object, .. } => &**object,
+        })
+    }
 }
 
 /// Whether the leader that the bucket names sent this job, for a request that it runs. Only the leader
