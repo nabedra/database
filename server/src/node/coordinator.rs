@@ -57,6 +57,7 @@ struct Peers<'a> {
     opened: tokio::sync::Mutex<BTreeMap<Uuid, crate::cluster::member::Node>>,
     fence: crate::storage::CatalogFence,
     queue_binding: Option<job::QueueBinding>,
+    context: Option<crate::storage::context::RequestContext>,
     sequence: u64,
     cap: usize,
     mutation: bool,
@@ -661,6 +662,7 @@ pub(super) async fn execute(
             scheduler_term: record.scheduler_term,
         },
         queue_binding,
+        context: record.context.clone(),
         sequence,
         cap: worker
             .ready
@@ -933,39 +935,30 @@ async fn mutate(
     let deadline = nabedra_rt::time::now() + Duration::from_secs(60);
     let budget = HistoryBudget::new(4096, 64 * 1024 * 1024, deadline).map_err(storage_error)?;
     let binding = request_binding(storage, &request, bytes).await?;
+    if let Some(refusal) = binding.refusal() {
+        return Ok(EncodedResponse {
+            status: refusal.status,
+            body: refusal.body.clone().into_bytes(),
+        });
+    }
     if let Some(found) = replay(storage, &binding, budget).await? {
         return Ok(terminal(found));
     }
     peers.namespace(storage).await?;
-    let admitted = binding.admitted_fence().ok_or_else(unknown)?;
-    if admitted != peers.fence {
-        if admitted.run_id == peers.fence.run_id
-            && admitted.scheduler_term > peers.fence.scheduler_term
-        {
-            return Err(unknown());
+    let binding = match crate::cluster::olap::readmit(storage, binding, peers.fence)
+        .await
+        .map_err(|error| match error.code {
+            ErrorCode::StorageUnavailable => unknown(),
+            _ => error,
+        })? {
+        Ok(binding) => binding,
+        Err(ended) => {
+            return Ok(EncodedResponse {
+                status: ended.response_status,
+                body: ended.response_body.into_bytes(),
+            });
         }
-        if !matches!(request.operation, Operation::Create(_)) {
-            let head = storage
-                .load_table_head(binding.table_id())
-                .await
-                .map_err(|_| unknown())?;
-            if head.state() != TableHeadState::Retired && head.fence() != peers.fence {
-                return Err(unknown());
-            }
-        }
-        // Replay again after observing the completed barrier. A last PUT from
-        // the original term can commit between the first read and recovery.
-        if let Some(found) = replay(storage, &binding, budget).await? {
-            return Ok(terminal(found));
-        }
-        return Ok(response::encode_error(
-            Some(request.request_id),
-            http::operation_error(
-                ErrorCode::NotFound,
-                "mutation was fenced before publication",
-            ),
-        ));
-    }
+    };
     if bound.is_some_and(|schema| binding.admitted_schema() != Some(schema)) {
         return Err(unknown());
     }
@@ -1206,6 +1199,7 @@ fn envelope(
     };
     JobEnvelope {
         queue_binding: peers.queue_binding,
+        context: peers.context.clone(),
         version: job::CAPTURED_JOB_VERSION,
         cluster_id: peers.worker.ready.prepared.input.value.cluster_id,
         operation_id: peers.binding.operation_id(),

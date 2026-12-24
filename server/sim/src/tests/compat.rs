@@ -5,7 +5,6 @@
 //! The pinned constants catch a change to either side: if one fails, trace hashes of every
 //! harness on this core change, and the planted-bug seed windows need a rerun.
 
-
 use crate::net::{Filters, NetPlan};
 use crate::rng::{Draw, SplitMix64, uuid_from};
 use crate::trace::{Fnv, Trace, fnv};

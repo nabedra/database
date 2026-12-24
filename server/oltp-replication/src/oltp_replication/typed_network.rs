@@ -412,10 +412,7 @@ impl<C: TypedConfig> RaftNetworkV2<C> for TypedNetwork<C> {
             ));
         }
         let reply: AppendEntriesResponse<C> = nabedra_resources::stage_timing::timed(
-            crate::oltp_replication::by_kind(
-                &self.factory.resident.identity().kind,
-                names,
-            ),
+            crate::oltp_replication::by_kind(&self.factory.resident.identity().kind, names),
             self.rpc(header, payload, option.soft_ttl(), target),
         )
         .await
@@ -424,9 +421,9 @@ impl<C: TypedConfig> RaftNetworkV2<C> for TypedNetwork<C> {
             super::hosted::proposal_clock::mark(nabedra_resources::perf_stage!(
                 "raft.data.propose_to_ack"
             ));
-            super::hosted::proposal_clock::mark_first(
-                nabedra_resources::perf_stage!("raft.data.propose_to_first_ack"),
-            );
+            super::hosted::proposal_clock::mark_first(nabedra_resources::perf_stage!(
+                "raft.data.propose_to_first_ack"
+            ));
         }
         if (previous.is_none() && matches!(reply, AppendEntriesResponse::Conflict))
             || (header.payload_bytes == 0
@@ -732,8 +729,9 @@ where
     ) -> EndpointFuture<'a, ReceivePlan> {
         Box::pin(async move {
             #[cfg(any(test, feature = "test-hooks"))]
-            if crate::oltp::test_hooks::growth::data_raft_isolated(self.resident.identity().group_id)
-            {
+            if crate::oltp::test_hooks::growth::data_raft_isolated(
+                self.resident.identity().group_id,
+            ) {
                 return Err(unavailable());
             }
             if session.purpose() == Purpose::Snapshot {
@@ -844,10 +842,7 @@ where
                         ]
                     };
                     let reply = nabedra_resources::stage_timing::timed(
-                        crate::oltp_replication::by_kind(
-                            &self.resident.identity().kind,
-                            names,
-                        ),
+                        crate::oltp_replication::by_kind(&self.resident.identity().kind, names),
                         self.raft.append_entries(rpc),
                     )
                     .await

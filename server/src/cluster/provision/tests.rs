@@ -52,6 +52,7 @@ fn initial_fields_sorted_and_unrelated_preserved() {
     assert_eq!(
         node,
         &Node {
+            zone: None,
             resources: Some(c.template.worker_resources()),
             node_id: id(20),
             launch_id: Some(id(25)),

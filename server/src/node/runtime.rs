@@ -16,6 +16,10 @@ use crate::{
     },
     executor::Executor,
     protocol::ErrorCode,
+    request_queue::{
+        copies::{Copies, Promise},
+        shelf::Shelf,
+    },
     storage::{Namespace, RuntimeStore, Storage},
     worker_pool::WorkerPool,
 };
@@ -42,8 +46,6 @@ use uuid::Uuid;
 pub(super) struct Worker {
     #[cfg(test)]
     test_job_barrier: Mutex<Option<(Arc<Semaphore>, Arc<Semaphore>)>>,
-    #[cfg(test)]
-    pub(super) test_terminal_replication_barrier: Mutex<Option<(Arc<Semaphore>, Arc<Semaphore>)>>,
     initialization: Uuid,
     pub(super) ready: Arc<BootstrapReady>,
     pub(super) storage: Arc<Storage<RuntimeStore>>,
@@ -146,12 +148,13 @@ impl Worker {
             _handle: Some(handle),
         })
     }
-    pub(super) async fn data_for_record(
+    /// The storage of a request, by the context that came with it.
+    pub(super) async fn data_for(
         &self,
-        record: &crate::request_queue::RequestRecord,
+        context: Option<&crate::storage::context::RequestContext>,
     ) -> Result<DataGrant> {
         match (
-            &record.context,
+            context,
             self.ready.prepared.input.value.template.mode.is_fixed(),
         ) {
             (Some(context), false) => self.open_database(context.clone()).await,
@@ -362,7 +365,7 @@ impl Worker {
                 let (origin, record, data) = match here {
                     Some(here) if here.record.request_id == request_id => {
                         let record = here.record.clone();
-                        let data = self.data_for_record(&record).await?;
+                        let data = self.data_for(record.context.as_ref()).await?;
                         (super::coordinator::Origin::Here(here), record, data)
                     }
                     Some(_) => return Err(invalid()),
@@ -432,32 +435,20 @@ impl Worker {
                 let job = accepted.envelope;
                 let mut lease = accepted.lease;
                 let root = self.root().await?;
+                let accepted = job.queue_binding.is_some();
                 // A read that no queue knows. The pin it names says what it may read.
-                let record = if job.queue_binding.is_none() {
-                    if !root.template.mode.is_fixed()
-                        || matches!(job.task, super::job::Task::Prepare { .. })
-                    {
-                        return Err(invalid());
-                    }
-                    None
-                } else {
-                    Some(self.queue.record_for_job(&job).inspect_err(|error| {
-                        job.count_failure("worker_queue_record", error.code);
-                    })?)
-                };
-                let data = match &record {
-                    Some(record) => {
-                        self.queue_data_for_record(record)
-                            .await
-                            .inspect_err(|error| {
-                                job.count_failure("worker_data_grant", error.code);
-                            })?
-                    }
-                    None => DataGrant {
-                        storage: self.storage.clone(),
-                        _handle: None,
-                    },
-                };
+                if !accepted
+                    && (!root.template.mode.is_fixed()
+                        || matches!(job.task, super::job::Task::Prepare { .. }))
+                {
+                    return Err(invalid());
+                }
+                let data = self
+                    .data_for(job.context.as_ref())
+                    .await
+                    .inspect_err(|error| {
+                        job.count_failure("worker_data_grant", error.code);
+                    })?;
                 let catalog = data
                     .storage()
                     .load_table_namespace()
@@ -471,30 +462,19 @@ impl Worker {
                 }
                 let fence = catalog.fence();
                 if root.scheduler.scheduler_term != fence.scheduler_term
-                    || record.is_some()
+                    || accepted
                         && root.scheduler.coordinator_node != response_auth.sender().node_id()
                 {
                     return Err(unavailable());
                 }
-                if record.is_some() {
-                    self.queue.validate_job(&job, fence).inspect_err(|error| {
-                        job.count_failure("worker_queue_fence", error.code);
+                if accepted {
+                    super::job::validate_queue_binding(&job, fence).map_err(|_| {
+                        job.count_failure("worker_queue_fence", ErrorCode::StorageUnavailable);
+                        unavailable()
                     })?;
-                }
-                if let Some(record) = &record
-                    && !matches!(job.task, super::job::Task::Prepare { .. })
-                {
-                    let capture = job
-                        .snapshot
-                        .table_capture
-                        .as_ref()
-                        .ok_or_else(unavailable)?;
-                    if !match capture.pin_id {
-                        Some(pin) => {
-                            super::queue_runtime::request_has_pin(record, job.table.id, pin)?
-                        }
-                        None => false,
-                    } {
+                    let is_pinned = (job.snapshot.table_capture.as_ref())
+                        .is_some_and(|capture| capture.pin_id.is_some());
+                    if !is_pinned && !matches!(job.task, super::job::Task::Prepare { .. }) {
                         job.count_failure("worker_queue_pin", ErrorCode::StorageUnavailable);
                         return Err(unavailable());
                     }
@@ -742,6 +722,7 @@ async fn worker_process(
     seat: Option<Seat>,
 ) -> Result<()> {
     let deadline = startup.started + Duration::from_secs(30);
+    let config = seat.is_some().then(|| path.clone());
     let on_machine = seat.clone();
     let ready = Arc::new(
         cpu(&cpu_pool, move |runtime| {
@@ -850,9 +831,37 @@ async fn worker_process(
             Ingress::Own(listener)
         }
     };
+    startup.set_stage("data_directory");
+    let directory = super::data_dir::open(config.as_deref(), input.cluster_id, input.node_id)
+        .map_err(|error| {
+            eprintln!("nabedra-db: the data directory can't be used: {error}");
+            unavailable()
+        })?;
+    let work = directory.join("work");
+    let shelf = loop {
+        let room = input.template.execution.max_queue_bytes_per_replica;
+        let secret = input.enrollment_token.as_bytes();
+        match Shelf::open(nabedra_rt::fs::real(), &work, room, secret) {
+            Ok(shelf) => break shelf,
+            // The process before this one can need a moment to let go of it.
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    && nabedra_rt::time::now() < deadline =>
+            {
+                nabedra_rt::time::sleep(Duration::from_millis(250)).await;
+            }
+            Err(error) => {
+                eprintln!(
+                    "nabedra-db: the directory for accepted work can't be used: {}: {error}",
+                    work.display()
+                );
+                return Err(unavailable());
+            }
+        }
+    };
     startup.set_stage("enrollment");
     let coordination_slots = super::queue_runtime::coordination_capacity(&input.template)?;
-    let enrollment=serde_json::to_vec(&serde_json::json!({"version":1,"cluster_id":input.cluster_id,"node_id":input.node_id,"request_id":input.request_id,"incarnation":incarnation,"session_id":session,"public_key":http::hex(&key.public_key()),"endpoint":input.advertise_url,"operation_slots":coordination_slots,"partition_slots":super::queue_runtime::job_coordination_capacity(&input.template)?,"queue_size":input.template.queue_size,"resources":input.template.worker_resources()})).map_err(|_|invalid())?;
+    let enrollment=serde_json::to_vec(&serde_json::json!({"version":1,"cluster_id":input.cluster_id,"node_id":input.node_id,"request_id":input.request_id,"incarnation":incarnation,"session_id":session,"public_key":http::hex(&key.public_key()),"endpoint":input.advertise_url,"operation_slots":coordination_slots,"partition_slots":super::queue_runtime::job_coordination_capacity(&input.template)?,"queue_size":input.template.queue_size,"resources":input.template.worker_resources(),"zone":super::data_dir::zone()})).map_err(|_|invalid())?;
     let unsigned = auth::EnrollmentUnsigned::decode(&enrollment).map_err(|_| invalid())?;
     let signature = key.sign_enrollment(&unsigned).map_err(|_| invalid())?;
     let enrollment = auth::Enrollment::signed(unsigned, http::hex(&signature))
@@ -1022,8 +1031,6 @@ async fn worker_process(
         let worker = Arc::new(Worker {
             #[cfg(test)]
             test_job_barrier: Mutex::new(None),
-            #[cfg(test)]
-            test_terminal_replication_barrier: Mutex::new(None),
             ready,
             storage,
             registry,
@@ -1049,7 +1056,7 @@ async fn worker_process(
             partition_transport: Arc::new(Semaphore::new(partition_slots)),
             control_transport: Arc::new(Semaphore::new(8)),
             accepting: AtomicBool::new(true),
-            queue: super::queue_runtime::QueueRuntime::new(),
+            queue: super::queue_runtime::QueueRuntime::new(Copies::new(shelf, Promise::default())),
             remote_scheduler: super::coordinator::RemoteScheduler::new(),
         });
         startup.set_stage("initialize_queue");

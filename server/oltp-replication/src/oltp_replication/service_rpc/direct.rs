@@ -504,8 +504,7 @@ impl DirectLink {
         // `direct_handler_slots` (its executor's in-flight bound) at once.
         let start = nabedra_rt::time::now();
         let reservation = {
-            let _timer =
-                nabedra_resources::perf_stage!("gw.direct.lane_wait").timer();
+            let _timer = nabedra_resources::perf_stage!("gw.direct.lane_wait").timer();
             self.client
                 .transport
                 .reserve_outgoing(
@@ -519,7 +518,9 @@ impl DirectLink {
         // Only local refusals come from here: a full lane, or a charge.
         let reservation = reservation.map_err(|error| by_outcome(error.into()))?;
         let mut header = request.header();
-        let left = request.deadline.saturating_sub(nabedra_rt::time::elapsed(start));
+        let left = request
+            .deadline
+            .saturating_sub(nabedra_rt::time::elapsed(start));
         if left.is_zero() {
             return Err(DirectSendError::NotApplied(
                 reservation.deadline_refusal().into(),

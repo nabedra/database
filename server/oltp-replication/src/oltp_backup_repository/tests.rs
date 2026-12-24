@@ -9,7 +9,8 @@ use std::{
 struct Directory(PathBuf);
 impl Directory {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!("nabedra-repository-{}", nabedra_rt::ids::uuid_v4()));
+        let path =
+            std::env::temp_dir().join(format!("nabedra-repository-{}", nabedra_rt::ids::uuid_v4()));
         std::fs::create_dir(&path).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         Self(path)

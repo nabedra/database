@@ -597,5 +597,4 @@ mod tests {
         assert!(serde_json::from_str::<Timestamp>("0").is_err());
         assert!(serde_json::from_str::<Timestamp>("18446744073709551615").is_ok());
     }
-
 }

@@ -84,7 +84,10 @@ async fn observe(
         control.advertise_direct_feature(name, local).await;
     } else if reevaluate {
         let _ = control
-            .change_direct_capability(nabedra_rt::ids::uuid_v4(), DirectCapabilityOperation::Activate)
+            .change_direct_capability(
+                nabedra_rt::ids::uuid_v4(),
+                DirectCapabilityOperation::Activate,
+            )
             .await;
     } else {
         return false;
@@ -140,11 +143,9 @@ pub fn spawn_watch(
     flags: &Arc<EnabledFeatures>,
 ) {
     if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-        nabedra_rt::task::spawn_on(&runtime, watch(
-            Arc::downgrade(control),
-            local,
-            names,
-            Arc::downgrade(flags),
-        ));
+        nabedra_rt::task::spawn_on(
+            &runtime,
+            watch(Arc::downgrade(control), local, names, Arc::downgrade(flags)),
+        );
     }
 }

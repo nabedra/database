@@ -180,6 +180,7 @@ pub(crate) fn registration_plan(
                 i,
                 Node {
                     resources: e.resources(),
+                    zone: e.zone(),
                     node_id: e.node_id(),
                     launch_id: None,
                     resource_id: Some(format!("external:{}", e.node_id())),
@@ -206,6 +207,7 @@ pub(crate) fn registration_plan(
     n.partition_slots = e.partition_slots();
     n.queue_size = e.queue_size();
     n.resources = e.resources();
+    n.zone = e.zone();
     n.registration = Registration::Registered;
     let candidate = candidate(root, owner, observation, proposal, result)?;
     if new_admission {

@@ -202,6 +202,8 @@ record!(ReplyAuth {
 record!(EnrollmentUnsigned {
  #[serde(default, skip_serializing_if="Option::is_none")]
  resources:Option<crate::config::WorkerResources>,
+ #[serde(default, skip_serializing_if="Option::is_none")]
+ zone:Option<String>,
  version:Number,
  #[serde(deserialize_with="uuid")] cluster_id:Uuid,
  #[serde(deserialize_with="uuid")] node_id:Uuid,
@@ -264,6 +266,8 @@ record!(DrainReply {
 record!(Enrollment {
  #[serde(default, skip_serializing_if="Option::is_none")]
  resources:Option<crate::config::WorkerResources>,
+ #[serde(default, skip_serializing_if="Option::is_none")]
+ zone:Option<String>,
  version:Number,
  #[serde(deserialize_with="uuid")] cluster_id:Uuid,
  #[serde(deserialize_with="uuid")] node_id:Uuid,
@@ -538,6 +542,9 @@ impl EnrollmentUnsigned {
             && (1..=if self.resources.is_some() { 1024 } else { 256 })
                 .contains(&self.partition_slots.0)
             && self.queue_size.0 <= 4096
+            && (self.zone.as_deref()).is_none_or(|zone| {
+                (1..=256).contains(&zone.len()) && !zone.contains(char::is_control)
+            })
             && self
                 .resources
                 .is_none_or(|r| r.validate().is_ok() && r.max_threads <= self.partition_slots.0)
@@ -558,6 +565,7 @@ impl Enrollment {
             partition_slots: value.partition_slots,
             queue_size: value.queue_size,
             resources: value.resources,
+            zone: value.zone,
             proof,
         };
         Self::decode(&value.encode()?)
@@ -576,6 +584,7 @@ impl Enrollment {
             partition_slots: self.partition_slots,
             queue_size: self.queue_size,
             resources: self.resources,
+            zone: self.zone.clone(),
         }
     }
     pub(crate) fn unsigned_bytes(&self) -> Result<Vec<u8>, Error> {
@@ -675,6 +684,9 @@ access!(Enrollment {
     session_id: Uuid => |s: &Enrollment| s.session_id,
 });
 impl Enrollment {
+    pub(crate) fn zone(&self) -> Option<String> {
+        self.zone.clone()
+    }
     pub(crate) fn resources(&self) -> Option<crate::config::WorkerResources> {
         self.resources
     }

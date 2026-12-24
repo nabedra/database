@@ -2,17 +2,21 @@
 //! proves exclusive local process/directory ownership. It does not attest an
 //! EBS/CSI mount or an AZ, and never grants queue readiness by itself.
 use super::{restore::RegisteredRestore, *};
-use nabedra_resources::config::ExecutionConfig;
 use crate::oltp::backup::restore::{
     OfflineRestoreTarget, RestoredGenesis, verified_restore_marker,
 };
 use crate::oltp::pool::mount::{
-    PoolExclusionProof, PoolMountExpectation, PoolMountProfile, VerifiedMountAnchor, VerifiedPoolMount,
+    PoolExclusionProof, PoolMountExpectation, PoolMountProfile, VerifiedMountAnchor,
+    VerifiedPoolMount,
 };
 use crate::oltp_backup_repository::{ArchiveEncryptionConfig, ArchiveKeys};
 use crate::oltp_deployment::inventory::{SecondaryPoolConfig, WorkerPools};
-use crate::oltp_replication::authority::{control::{OperatorPolicy, ReplacementRecord}, status::StatusTopology};
+use crate::oltp_replication::authority::{
+    control::{OperatorPolicy, ReplacementRecord},
+    status::StatusTopology,
+};
 use crate::oltp_replication::types::{Page, validate_voters};
+use nabedra_resources::config::ExecutionConfig;
 use std::{collections::BTreeSet, net::SocketAddr};
 mod cold;
 mod multi_pool;
@@ -47,7 +51,10 @@ pub struct SystemPlacement {
     pub control: GroupPlacement,
     pub timestamps: GroupPlacement,
     pub status: GroupPlacement,
-    #[serde(default = "empty_status_partitions", skip_serializing_if = "status_partitions_empty")]
+    #[serde(
+        default = "empty_status_partitions",
+        skip_serializing_if = "status_partitions_empty"
+    )]
     pub status_partitions: Page<GroupPlacement>,
     pub catalog: GroupPlacement,
 }
@@ -67,12 +74,17 @@ impl SystemPlacement {
 
     #[doc(hidden)]
     pub fn status_topology(&self) -> Result<StatusTopology, ProtocolError> {
-        StatusTopology::new(self.status_groups().map(|group| group.identity.clone()).collect())
+        StatusTopology::new(
+            self.status_groups()
+                .map(|group| group.identity.clone())
+                .collect(),
+        )
     }
 
     #[doc(hidden)]
     pub fn all(&self) -> impl Iterator<Item = &GroupPlacement> {
-        [&self.control, &self.timestamps].into_iter()
+        [&self.control, &self.timestamps]
+            .into_iter()
             .chain(self.status_groups())
             .chain(std::iter::once(&self.catalog))
     }
@@ -81,8 +93,12 @@ impl SystemPlacement {
         self.status_topology()?;
         let control = &self.control.identity;
         let mut ids = BTreeSet::new();
-        let kinds = [GroupKind::Control, GroupKind::Timestamps].into_iter()
-            .chain(self.status_groups().map(|group| group.identity.kind.clone()))
+        let kinds = [GroupKind::Control, GroupKind::Timestamps]
+            .into_iter()
+            .chain(
+                self.status_groups()
+                    .map(|group| group.identity.kind.clone()),
+            )
             .chain(std::iter::once(GroupKind::Catalog));
         for (group, kind) in self.all().zip(kinds) {
             group.identity.validate().map_err(|_| invalid())?;
@@ -182,7 +198,10 @@ pub struct RegisteredWorker {
     pub shared: Arc<WorkerSharedResources>,
     pub pool: OltpPool,
     pub pools: Arc<WorkerPools>,
-    secondary: Vec<(SecondaryPoolConfig, crate::oltp::pool::mount::VerifiedMountAnchor)>,
+    secondary: Vec<(
+        SecondaryPoolConfig,
+        crate::oltp::pool::mount::VerifiedMountAnchor,
+    )>,
     pub enrollment: WorkerEnrollment,
     pub placements: SystemPlacement,
     pub bootstrap_id: Uuid,
@@ -237,8 +256,12 @@ impl RegisteredWorker {
             &mut self.secondary,
             control,
             &self.operator,
-            OperatorPolicy { policy: self.bootstrap_policy, certificate_pins },
-        ).await
+            OperatorPolicy {
+                policy: self.bootstrap_policy,
+                certificate_pins,
+            },
+        )
+        .await
     }
 
     async fn open_system_store(
@@ -268,7 +291,12 @@ impl RegisteredWorker {
         if self.cold.is_none() && self.rolling.is_none() {
             return initialize_seed(running, placement, local).await;
         }
-        if !running.raft.is_initialized().await.map_err(|_| unavailable())? {
+        if !running
+            .raft
+            .is_initialized()
+            .await
+            .map_err(|_| unavailable())?
+        {
             return Err(invalid());
         }
         Ok(())
@@ -381,10 +409,12 @@ impl RegisteredWorker {
         archive_keys: Arc<ArchiveKeys>,
     ) -> Result<Self, ProtocolError> {
         if !matches!(
-            (config.format, config.placements.status_partitions.is_empty()),
+            (
+                config.format,
+                config.placements.status_partitions.is_empty()
+            ),
             (1, true) | (2, false)
-        )
-            || config.bootstrap_id.is_nil()
+        ) || config.bootstrap_id.is_nil()
             || config.initial_run.is_nil()
             || config.pool_id.is_nil()
             || config.scheduler_node_id == 0
@@ -417,12 +447,11 @@ impl RegisteredWorker {
             }
         }
         if enrolled.len() != control.voters.len()
-            || (replacement.is_none() && !config
-                .control_enrollments
-                .iter()
-                .any(|member| {
+            || (replacement.is_none()
+                && !config.control_enrollments.iter().any(|member| {
                     if config.rolling.is_some() {
-                        member.worker_id == config.enrollment.worker_id && member != &config.enrollment
+                        member.worker_id == config.enrollment.worker_id
+                            && member != &config.enrollment
                     } else {
                         member == &config.enrollment
                     }
@@ -441,9 +470,16 @@ impl RegisteredWorker {
         {
             return Err(invalid());
         }
-        let bootstrap = config.bootstrap_placements.as_ref().unwrap_or(&config.placements);
+        let bootstrap = config
+            .bootstrap_placements
+            .as_ref()
+            .unwrap_or(&config.placements);
         bootstrap.validate(config.required_voters as usize)?;
-        if !bootstrap.all().map(|group| &group.identity).eq(config.placements.all().map(|group| &group.identity)) {
+        if !bootstrap
+            .all()
+            .map(|group| &group.identity)
+            .eq(config.placements.all().map(|group| &group.identity))
+        {
             return Err(invalid());
         }
         let policy = if config.format == 1 {
@@ -490,7 +526,8 @@ impl RegisteredWorker {
             .copied()
             .collect::<BTreeSet<_>>();
         if operator_pins.len() != config.operator_pins.len()
-            || (replacement.is_none() && !operator_pins.contains(&config.enrollment.certificate_sha256))
+            || (replacement.is_none()
+                && !operator_pins.contains(&config.enrollment.certificate_sha256))
         {
             return Err(invalid());
         }
@@ -552,13 +589,17 @@ impl RegisteredWorker {
             return Err(invalid());
         }
         let cold = cold::OpenedCold::new(&config, ownership.clone(), previous_process, &retained)?;
-        let rolling = restart::OpenedRestart::new(&config, ownership.clone(), previous_process, &retained)?;
+        let rolling =
+            restart::OpenedRestart::new(&config, ownership.clone(), previous_process, &retained)?;
         let operator = LocalOperatorPermit::from_local_bootstrap(
             WorkerIdentity::from(&config.enrollment),
             shared.clone(),
             ownership.clone(),
         )?;
-        let listener = backend::current().bind(config.bind).await.map_err(storage)?;
+        let listener = backend::current()
+            .bind(config.bind)
+            .await
+            .map_err(storage)?;
         if listener.local_addr().map_err(storage)?.port() != config.bind.port()
             || config.bind.port() == 0
         {
@@ -572,11 +613,12 @@ impl RegisteredWorker {
         if let Some(record) = &replacement {
             bootstrap_peers.retain(|peer| peer.worker_id != record.intent.previous.worker_id);
         }
-        let directory = crate::oltp_replication::peer_directory::AppliedPeerDirectory::from_bootstrap(
-            control_identity.clone(),
-            bootstrap_peers,
-            shared.clone(),
-        )?;
+        let directory =
+            crate::oltp_replication::peer_directory::AppliedPeerDirectory::from_bootstrap(
+                control_identity.clone(),
+                bootstrap_peers,
+                shared.clone(),
+            )?;
         directory.set_cold_bootstrap(cold.is_some());
         if let Some(record) = &replacement {
             directory.allow_replacement_bootstrap(record)?;
@@ -673,7 +715,9 @@ impl RegisteredWorker {
             };
             let mount = VerifiedPoolMount::from_anchor(
                 anchor,
-                exclusion.as_ref().map(|proof| proof as &dyn PoolExclusionProof),
+                exclusion
+                    .as_ref()
+                    .map(|proof| proof as &dyn PoolExclusionProof),
             )?;
             let target = restore
                 .as_ref()
@@ -781,10 +825,11 @@ fn inspect_identity(
     let (previous, restore_policy, cold) = match bounded_read(&path, 128 << 10) {
         Ok(bytes) => {
             let old: RetainedIdentity = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
-            let resume = config.system_replacement.as_ref().is_some_and(|record|
+            let resume = config.system_replacement.as_ref().is_some_and(|record| {
                 old.system_replacement == Some(record.intent.id)
                     && !old.replacement_requires_restart
-                    && old.previous == WorkerIdentity::from(&config.enrollment));
+                    && old.previous == WorkerIdentity::from(&config.enrollment)
+            });
             if old.format != 1
                 || old.bootstrap_id != config.bootstrap_id
                 || old.worker != config.enrollment.worker_id
@@ -813,14 +858,17 @@ fn inspect_identity(
             }
             if old.restore_policy.is_some() {
                 let restore = verified_restore_marker(&owner.path, identity)?;
-                let status_ids = std::iter::once(restore.initial_status_group)
-                    .chain(restore.status_partitions);
-                if !config.placements.status_groups().map(|group| group.identity.group_id).eq(status_ids) {
+                let status_ids =
+                    std::iter::once(restore.initial_status_group).chain(restore.status_partitions);
+                if !config
+                    .placements
+                    .status_groups()
+                    .map(|group| group.identity.group_id)
+                    .eq(status_ids)
+                {
                     return Err(invalid());
                 }
-            } else if fs::symlink_metadata(owner.path.join("RESTORE_IN_PROGRESS.json"))
-                .is_ok()
-            {
+            } else if fs::symlink_metadata(owner.path.join("RESTORE_IN_PROGRESS.json")).is_ok() {
                 return Err(invalid());
             }
             (Some(old.previous), old.restore_policy, old.cold)
@@ -830,8 +878,7 @@ fn inspect_identity(
                 || fs::try_exists(owner.path.join("NABEDRA_OLTP.json")).unwrap_or(false)
                 || fs::try_exists(owner.path.join("pool")).unwrap_or(false)
                 || fs::try_exists(owner.path.join("CURRENT")).unwrap_or(false)
-                || fs::symlink_metadata(owner.path.join("RESTORE_IN_PROGRESS.json"))
-                    .is_ok()
+                || fs::symlink_metadata(owner.path.join("RESTORE_IN_PROGRESS.json")).is_ok()
             {
                 return Err(invalid());
             }
@@ -852,7 +899,10 @@ fn inspect_identity(
             lock_dev,
             lock_inode,
             previous: WorkerIdentity::from(&config.enrollment),
-            system_replacement: config.system_replacement.as_ref().map(|record| record.intent.id),
+            system_replacement: config
+                .system_replacement
+                .as_ref()
+                .map(|record| record.intent.id),
             replacement_requires_restart: false,
             restore_policy,
             cold,
@@ -901,10 +951,9 @@ fn verify_directory_anchor(
 
 fn same_local_roots(previous: &SystemPlacement, next: &SystemPlacement, worker: Uuid) -> bool {
     previous.status_groups().count() == next.status_groups().count()
-        && previous
-            .all()
-            .zip(next.all())
-            .all(|(old, new)| old.identity == new.identity && old.local(worker) == new.local(worker))
+        && previous.all().zip(next.all()).all(|(old, new)| {
+            old.identity == new.identity && old.local(worker) == new.local(worker)
+        })
 }
 
 #[cfg(test)]
@@ -1010,20 +1059,27 @@ mod status_tests {
             catalog: placement(14, GroupKind::Catalog),
         };
         let legacy_json = serde_json::to_value(&legacy).unwrap();
-        assert!(!legacy_json.as_object().unwrap().contains_key("status_partitions"));
+        assert!(
+            !legacy_json
+                .as_object()
+                .unwrap()
+                .contains_key("status_partitions")
+        );
         let loaded = serde_json::from_value::<SystemPlacement>(legacy_json).unwrap();
         assert_eq!(loaded, legacy);
         assert!(legacy.validate(1).is_ok());
 
         let mut multi = legacy.clone();
-        multi.status_partitions = Page::new(vec![placement(13, GroupKind::Status { bucket: 1 })]).unwrap();
+        multi.status_partitions =
+            Page::new(vec![placement(13, GroupKind::Status { bucket: 1 })]).unwrap();
         assert!(multi.validate(1).is_ok());
         assert_eq!(multi.all().count(), 5);
         assert!(!same_local_roots(&legacy, &multi, local.worker_id));
         assert!(!same_local_roots(&multi, &legacy, local.worker_id));
         assert!(same_local_roots(&multi, &multi, local.worker_id));
         let mut changed = multi.clone();
-        changed.status_partitions = Page::new(vec![placement(15, GroupKind::Status { bucket: 1 })]).unwrap();
+        changed.status_partitions =
+            Page::new(vec![placement(15, GroupKind::Status { bucket: 1 })]).unwrap();
         assert!(changed.validate(1).is_ok());
         assert!(!same_local_roots(&multi, &changed, local.worker_id));
     }
@@ -1048,12 +1104,15 @@ fn install_replacement_placements(
         || config.initial_run != intent.run_id
         || intent.mount_public_key.is_none()
         || record.groups.is_empty()
-        || record.groups.len() > crate::oltp_replication::authority::control::MAX_SYSTEM_REPLACEMENT_GROUPS
-        || record.groups.iter().any(|plan| plan.expected.identity.validate().is_err()
-            || plan.expected.identity.cluster_id != placements.control.identity.cluster_id
-            || plan.expected.identity.database != placements.control.identity.database
-            || plan.learner.worker_id != config.enrollment.worker_id
-            || plan.learner.pool_id != config.pool_id)
+        || record.groups.len()
+            > crate::oltp_replication::authority::control::MAX_SYSTEM_REPLACEMENT_GROUPS
+        || record.groups.iter().any(|plan| {
+            plan.expected.identity.validate().is_err()
+                || plan.expected.identity.cluster_id != placements.control.identity.cluster_id
+                || plan.expected.identity.database != placements.control.identity.database
+                || plan.learner.worker_id != config.enrollment.worker_id
+                || plan.learner.pool_id != config.pool_id
+        })
     {
         return Err(invalid());
     }

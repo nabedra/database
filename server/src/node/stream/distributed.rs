@@ -1,23 +1,25 @@
-//! Signed stream traffic, all-ready installation, and sealed join handoff.
+//! Signed stream traffic, the copies at other machines, and sealed handoff.
 use super::{
     Authority, Dependency, Driver, Entry, FENCE_READ_BYTES, Key, ReadFence, Registry, Source,
     Stored, Version, call_fenced, check_commit, now_ms, record_bytes,
-    state::{MAX_IDENTITIES, MAX_RECORD_BYTES, Recovery, RecoveryView},
+    state::{MAX_RECORD_BYTES, Recovery, RecoveryView},
     wire::{self, Batch, Capabilities, Error, Format, Opened, Reply, Request, SnapshotOpened},
 };
 use crate::{
     api::response::EncodedResponse,
     cluster::{
+        home,
         member::{Node, NodeState, Registration},
         state::Control,
     },
     node::{
         http,
-        queue_runtime::{BootstrapProgress, JoinBase, JoinReset, members, scheduler},
+        queue_runtime::{members, scheduler},
         queue_transport,
         runtime::Worker,
     },
     protocol::{Operation, ProtocolError},
+    request_queue::copies::COPIES,
     scheduling::{MemoryCharge, ResourceScheduler},
     storage::{LoadedTableNamespace, ReaderPin, RuntimeStore, context::RequestContext},
     worker_pool::WorkerPool,
@@ -31,6 +33,7 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeSet,
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
@@ -46,6 +49,15 @@ const RECOVERY_CURSOR_BYTES: u64 = (4 * MAX_RECOVERY_KEY_BYTES) as u64;
 
 fn ready_stream_worker(node: &Node) -> bool {
     node.state == NodeState::Ready && node.registration == Registration::Verified
+}
+
+/// The machines other than the leader that have the state of a stream. With it they are as many as
+/// have accepted work, and a stream goes on while one of them is left.
+fn holders(key: &Key, ready: &BTreeSet<Uuid>, own: Uuid) -> Result<BTreeSet<Uuid>, ProtocolError> {
+    let name = serde_json::to_vec(key).map_err(|_| wire::invalid())?;
+    let others = (ready.iter()).filter(|node| **node != own);
+    let ranked = home::ranked(&name, others.map(|node| (*node, *node)));
+    Ok(ranked.into_iter().take(COPIES - 1).collect())
 }
 
 fn stream_recovery_view(authority: Authority, root: &Control) -> RecoveryView {
@@ -104,11 +116,6 @@ enum Command {
     StreamKeep {
         entry: Box<Entry>,
     },
-    StreamReset {
-        run: Uuid,
-        /// The control-root base of the join that sends this reset.
-        base: JoinBase,
-    },
     StreamPage {
         run: Uuid,
         after: Option<Key>,
@@ -124,7 +131,6 @@ impl Command {
             Self::StreamRequest { .. } => "stream_request",
             Self::StreamInstall { .. } => "stream_install",
             Self::StreamKeep { .. } => "stream_keep",
-            Self::StreamReset { .. } => "stream_reset",
             Self::StreamPage { .. } => "stream_page",
             Self::StreamRelease { .. } => "stream_release",
         }
@@ -470,6 +476,7 @@ impl Driver for WorkerDriver {
             .node_id()
             .ok_or_else(wire::unavailable)?;
         let ready = members(&root);
+        let holders = holders(&stored.entry.key, &ready, own)?;
         // Transfer to every holder concurrently: the critical section under
         // the stream change lock is one round trip, not one per holder
         // (OLAPS-2). The reply still waits for every acknowledgement.
@@ -477,7 +484,7 @@ impl Driver for WorkerDriver {
             let transfers = futures_util::future::join_all(
                 root.nodes
                     .iter()
-                    .filter(|node| node.node_id != own && ready.contains(&node.node_id))
+                    .filter(|node| holders.contains(&node.node_id))
                     .map(|node| self.0.transfer_stream(&root, node, &stored, false)),
             )
             .await;
@@ -658,7 +665,7 @@ impl Worker {
 
     /// A fenced predecessor can leave a complete record on any surviving
     /// holder. Preserve page progress across request deadlines and restore
-    /// all ready copies before admitting stream work in this view.
+    /// the copies at the holders of this view before admitting stream work in it.
     async fn repair_stream_replicas(
         &self,
         root: &Control,
@@ -696,11 +703,14 @@ impl Worker {
             recovery.merge = None;
         }
 
+        let ready = members(root);
         let cursor = &mut recovery.repair;
         while let Some(node) = peers.clone().nth(cursor.peer) {
             if let Some(stored) = self.queue.streams.page(authority, cursor.after.as_ref())? {
                 queue_transport::encoded_len(&stored.entry.key, MAX_RECOVERY_KEY_BYTES)?;
-                self.transfer_stream(root, node, &stored, true).await?;
+                if holders(&stored.entry.key, &ready, own)?.contains(&node.node_id) {
+                    self.transfer_stream(root, node, &stored, true).await?;
+                }
                 cursor.finish_page(stored.entry.key.clone());
             } else {
                 cursor.finish_peer();
@@ -830,39 +840,6 @@ impl Worker {
         }
     }
 
-    /// The starting worker first loads a complete live-run view from a ready
-    /// peer. The scheduler then repeats the copy while sealing admissions,
-    /// before publishing the joiner's readiness.
-    pub(in crate::node) async fn load_stream_replicas(
-        &self,
-        root: &Control,
-        node: &Node,
-        run: Uuid,
-        progress: &mut BootstrapProgress,
-    ) -> Result<(), ProtocolError> {
-        let authority = Authority {
-            run,
-            term: root.scheduler.scheduler_term,
-        };
-        self.queue.streams.reset_replica(authority)?;
-        let mut after = None;
-        for count in 0..=MAX_IDENTITIES {
-            let StreamPage::Entry(entry, _charge) = progress
-                .wait(self.fetch_stream_page(root, node, run, after.as_ref()))
-                .await?
-            else {
-                return Ok(());
-            };
-            if count == MAX_IDENTITIES {
-                return Err(wire::invalid());
-            }
-            after = Some(entry.key.clone());
-            self.install_stream_replica(authority, *entry)?;
-            progress.advance(nabedra_rt::time::now());
-        }
-        Err(wire::invalid())
-    }
-
     async fn fetch_stream_page(
         &self,
         root: &Control,
@@ -889,39 +866,6 @@ impl Worker {
             ControlReply::Page { entry: None } => Ok(StreamPage::End),
             _ => Err(wire::invalid()),
         }
-    }
-
-    pub(in crate::node) async fn copy_stream_replicas(
-        &self,
-        root: &Control,
-        node: &Node,
-        run: Uuid,
-        base: JoinBase,
-    ) -> Result<(), ProtocolError> {
-        let authority = Authority {
-            run,
-            term: root.scheduler.scheduler_term,
-        };
-        match self
-            .stream_exchange(
-                root,
-                node,
-                &Command::StreamReset { run, base },
-                CONTROL_REPLY_BYTES,
-                true,
-            )
-            .await?
-            .reply
-        {
-            ControlReply::Installed => {}
-            _ => return Err(wire::invalid()),
-        }
-        let mut after = None;
-        while let Some(stored) = self.queue.streams.page(authority, after.as_ref())? {
-            self.transfer_stream(root, node, &stored, true).await?;
-            after = Some(stored.entry.key.clone());
-        }
-        Ok(())
     }
 
     fn install_stream_replica(
@@ -1186,34 +1130,6 @@ async fn accept(
                 return Err(wire::unavailable().into());
             }
             super::keep_here(&driver, authority, *entry).await?;
-            ControlReply::Installed
-        }
-        Command::StreamReset { run, base } => {
-            let fence = worker.stream_fence(root).await?;
-            let own = worker
-                .signer
-                .sender()
-                .node_id()
-                .ok_or_else(wire::unavailable)?;
-            if sender != Some(scheduler(root)?.node_id)
-                || fence.run != run
-                || root
-                    .nodes
-                    .iter()
-                    .find(|node| node.node_id == own)
-                    .is_none_or(|node| {
-                        node.state != NodeState::Starting
-                            || node.registration != Registration::Registered
-                    })
-            {
-                return Err(wire::unauthorized().into());
-            }
-            let current = worker.root().await?;
-            worker
-                .queue
-                .admit_join_reset(JoinReset::Stream, base, &current, || {
-                    worker.queue.streams.reset_replica(fence)
-                })?;
             ControlReply::Installed
         }
         Command::StreamPage { run, after } => {

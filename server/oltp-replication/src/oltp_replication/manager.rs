@@ -51,18 +51,22 @@ mod supervision;
 pub(crate) use retirement::{ReplicaRetired, ReplicaRetirementPermit};
 #[doc(hidden)]
 pub mod local;
+pub(crate) use data_factory::damage_replacement::DamageHost;
+#[doc(hidden)]
+pub use data_factory::damage_replacement::{
+    DamageReplacementEndpoint, DamageScheduler, FactoryDamageHost,
+};
 #[doc(hidden)]
 pub use data_factory::placement::{PlacementCatalog, RemotePlacementTarget, ReplicaPlacement};
 #[doc(hidden)]
 pub use data_factory::split as shard_split;
-pub(crate) use data_factory::damage_replacement::DamageHost;
-#[doc(hidden)]
-pub use data_factory::damage_replacement::{DamageReplacementEndpoint, DamageScheduler, FactoryDamageHost};
 #[doc(hidden)]
 pub use data_factory::{DataGroupClient, DataGroupFactory, DataGroupSpec};
-pub(crate) use local::{LocalOperatorPermit, RegisteredSystemGroups, SystemPlacement};
 #[doc(hidden)]
-pub use local::{GroupPlacement, LocalWorker, RegisteredConfig, RegisteredRestore, RegisteredWorker};
+pub use local::{
+    GroupPlacement, LocalWorker, RegisteredConfig, RegisteredRestore, RegisteredWorker,
+};
+pub(crate) use local::{LocalOperatorPermit, RegisteredSystemGroups, SystemPlacement};
 pub(crate) type Managed<C, M> = Arc<RaftConsensus<C, M>>;
 #[doc(hidden)]
 pub type ManagedControl = Managed<ControlConfig, ControlMachine>;
@@ -115,11 +119,24 @@ where
         lost: uuid::Uuid,
     ) -> system_recovery::PositionFuture<'a> {
         Box::pin(async move {
-            let removed = plan.old.iter().find(|member| member.worker_id == lost).ok_or_else(invalid)?;
+            let removed = plan
+                .old
+                .iter()
+                .find(|member| member.worker_id == lost)
+                .ok_or_else(invalid)?;
             let next = plan.next(lost)?;
             // The lost voter never retires: drop it from the membership.
-            Ok(self.reconcile_voter_replacement(&plan.old, &next, &plan.learner, removed.node_id, None, false)
-                .await?.applied_at())
+            Ok(self
+                .reconcile_voter_replacement(
+                    &plan.old,
+                    &next,
+                    &plan.learner,
+                    removed.node_id,
+                    None,
+                    false,
+                )
+                .await?
+                .applied_at())
         })
     }
     fn verify_replacement_applied<'a>(
@@ -129,16 +146,20 @@ where
     ) -> system_recovery::PositionFuture<'a> {
         Box::pin(async move {
             let mut local = self.state.clone();
-            let (applied, membership) = openraft::storage::RaftStateMachine::<C>::applied_state(&mut local)
-                .await.map_err(|_| unavailable())?;
+            let (applied, membership) =
+                openraft::storage::RaftStateMachine::<C>::applied_state(&mut local)
+                    .await
+                    .map_err(|_| unavailable())?;
             let membership_position = membership.log_id().ok_or_else(unavailable)?;
             let next = plan.next(lost)?;
             let [voters] = membership.membership().get_joint_config().as_slice() else {
                 return Err(unavailable());
             };
             if voters.len() != next.len()
-                || next.iter().any(|member| !voters.contains(&member.node_id)
-                    || membership.membership().get_node(&member.node_id) != Some(member))
+                || next.iter().any(|member| {
+                    !voters.contains(&member.node_id)
+                        || membership.membership().get_node(&member.node_id) != Some(member)
+                })
                 || applied.is_none_or(|applied| applied.index < membership_position.index)
             {
                 return Err(unavailable());
@@ -234,26 +255,27 @@ impl HostedGroupManager {
     pub fn local_leads(&self, group: uuid::Uuid) -> bool {
         self.routes.lock().is_ok_and(|routes| {
             routes.get(&group).is_some_and(|route| {
-                route.replicas.values().any(|replica| {
-                    replica.running.leader() == Some(replica.member.node_id)
-                })
+                route
+                    .replicas
+                    .values()
+                    .any(|replica| replica.running.leader() == Some(replica.member.node_id))
             })
         })
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
-    pub fn data_voter_state(
-        &self,
-        group: &GroupIdentity,
-        node: u64,
-    ) -> Option<(Vec<u64>, u64)> {
+    pub fn data_voter_state(&self, group: &GroupIdentity, node: u64) -> Option<(Vec<u64>, u64)> {
         let hosted = self.hosted_data(group, node).ok()?;
         let metrics = hosted.raft.metrics();
         let metrics = metrics.borrow_watched();
         let index = metrics.last_applied.as_ref()?.index;
         metrics.running_state.as_ref().ok()?;
-        let voters = metrics.committed_membership_config.membership().voter_ids().collect();
+        let voters = metrics
+            .committed_membership_config
+            .membership()
+            .voter_ids()
+            .collect();
         Some((voters, index))
     }
 
@@ -683,7 +705,9 @@ impl HostedGroupManager {
         config: openraft::Config,
         directory: Arc<crate::oltp_replication::peer_directory::AppliedPeerDirectory>,
     ) -> Result<ManagedControl, ProtocolError> {
-        let machine = ControlMachine::new(store)?.with_replacement_directory(directory).await?;
+        let machine = ControlMachine::new(store)?
+            .with_replacement_directory(directory)
+            .await?;
         self.start(machine, local, peers, catch_up_before, config)
             .await
     }
@@ -868,9 +892,7 @@ where
     M: TypedMachine<C>,
 {
     #[doc(hidden)]
-    pub async fn observe_membership(
-        &self,
-    ) -> Result<GroupMembershipObservation, ProtocolError> {
+    pub async fn observe_membership(&self) -> Result<GroupMembershipObservation, ProtocolError> {
         self.observe_group_membership(false).await
     }
 

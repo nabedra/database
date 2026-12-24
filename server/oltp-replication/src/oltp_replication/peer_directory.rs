@@ -961,11 +961,11 @@ fn unavailable() -> ProtocolError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nabedra_resources::config::WorkerResources;
     use crate::{
         oltp::pool::SharedResourceConfig,
         oltp_replication::types::{Digest, Text},
     };
+    use nabedra_resources::config::WorkerResources;
     fn enrollment() -> WorkerEnrollment {
         WorkerEnrollment {
             worker_id: nabedra_rt::ids::uuid_v4(),

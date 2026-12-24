@@ -188,10 +188,7 @@ impl Cluster {
         let task = self.world.spawn_node(node, async move {
             in_node(
                 node,
-                process_sim::with_supervisor(
-                    server,
-                    api_process::run_api_configured(path, false),
-                ),
+                process_sim::with_supervisor(server, api_process::run_api_configured(path, false)),
             )
             .await
         });
@@ -1006,5 +1003,4 @@ mod tests {
             assert!(!cluster.net().update_plan(|plan| plan.is_paused(2)));
         });
     }
-
 }

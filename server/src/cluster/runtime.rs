@@ -284,64 +284,21 @@ impl Api {
         let root = loaded.root().clone();
         let mut waiting = starting(&root);
         waiting.retain(|node| answering.contains(&node.node_id));
-        use crate::node::queue_runtime::{Command, JoinBase, Reply};
-        let scheduler = match join_requirement(&root) {
-            Ok(JoinRequirement::Copy(scheduler)) => Some(scheduler),
-            Ok(JoinRequirement::FirstEnrollment) => {
-                // The first one has the queue that the others copy.
-                waiting.truncate(1);
-                None
-            }
+        match join_requirement(&root) {
+            Ok(JoinRequirement::Leader) => {}
+            // The first one leads.
+            Ok(JoinRequirement::FirstEnrollment) => waiting.truncate(1),
             Err(error) => {
-                // Ready holders exist but no Ready scheduler can copy their
-                // queue (SCHED-1). Repair the assignment; a later probe joins.
+                // There are machines but none leads. Repair that, and let the others in later.
                 drop(serial);
                 let _ = self.lead.ensure_catalog_fence(owner).await;
                 return Err(error);
             }
-        };
-        let mut inputs = self.ready_to_join(&root, waiting).await;
+        }
+        // Accepted work stays where it is, so a machine that joins copies nothing.
+        let inputs = self.ready_to_join(&root, waiting).await;
         if inputs.is_empty() {
             return Err(unavailable());
-        }
-        if let Some(scheduler) = scheduler {
-            let base = JoinBase::of(&root);
-            let node_ids = inputs.iter().map(|input| input.member.node_id).collect();
-            let result = async {
-                let bytes = serde_json::to_vec(&Command::FencedJoin { node_ids, base })
-                    .map_err(|_| invalid())?;
-                let result = time::timeout(
-                    HELD_EXCHANGE,
-                    crate::node::queue_transport::exchange(
-                        &self.client,
-                        &self.signer,
-                        &root,
-                        scheduler,
-                        bytes,
-                    ),
-                )
-                .await
-                .map_err(|_| unavailable())??;
-                match serde_json::from_slice::<Reply>(&result).map_err(|_| invalid())? {
-                    Reply::FencedJoined {
-                        base: sealed,
-                        copied,
-                    } if sealed == base => Ok(copied),
-                    Reply::Error { error } => Err(error),
-                    // Only the reply bound to this base authorizes readiness.
-                    _ => Err(unavailable()),
-                }
-            }
-            .await;
-            match result {
-                Ok(copied) => inputs.retain(|input| copied.contains(&input.member.node_id)),
-                Err(error) => {
-                    // A lost reply may hide a sealed copy. Change the old base
-                    // even when we did not receive proof of that seal.
-                    self.lead.abort_readiness(loaded, owner).await;
-                    return Err(error);
-                }
-            }
         }
         let candidate = cpu(&self.pool, move |_| {
             ready_candidate(&root, owner, &inputs, ids::uuid_v4()).map_err(|_| unavailable())
@@ -362,6 +319,11 @@ impl Api {
         drop(serial);
         self.lead.ensure_catalog_fence(owner).await?;
         self.lead.new_run.store(false, Ordering::Release);
+        // The new machine may have accepted work on its disk from when it was here before. The leader
+        // sees that somebody joined when it is asked for anything.
+        let _ = self
+            .queue_call(crate::node::queue_runtime::Command::Run)
+            .await;
         Ok(())
     }
     async fn queue_call(
@@ -675,22 +637,18 @@ fn same_scheduler(then: &Control, now: &Control) -> bool {
                 .map(|node| (node.node_id, node.incarnation))
 }
 
-/// How the controller may publish a Starting worker Ready (R03).
-enum JoinRequirement<'a> {
-    /// Copy the queue and stream registry from this Ready scheduler first.
-    Copy(&'a Node),
-    /// No worker holds a queue copy: the first enrollment of a run, or every
-    /// holder is gone. Nothing accepted can be missing from the joiner.
+/// Whom a machine that joins finds.
+#[derive(Debug, PartialEq, Eq)]
+enum JoinRequirement {
+    Leader,
+    /// Nobody: it is the first one of a run, or all the others are gone.
     FirstEnrollment,
 }
 
-/// A worker is never published Ready without a copy while any Ready worker
-/// may hold accepted requests (SCHED-1). The old probe skipped the copy
-/// whenever the coordinator was not Ready, for example between a published
-/// owner loss and the coordinator reassignment.
-fn join_requirement(root: &Control) -> Result<JoinRequirement<'_>> {
+/// Nobody joins while there are machines but none of them leads.
+fn join_requirement(root: &Control) -> Result<JoinRequirement> {
     match crate::node::queue_runtime::scheduler(root) {
-        Ok(node) => Ok(JoinRequirement::Copy(node)),
+        Ok(_) => Ok(JoinRequirement::Leader),
         Err(_) if crate::node::queue_runtime::members(root).is_empty() => {
             Ok(JoinRequirement::FirstEnrollment)
         }
@@ -1817,12 +1775,9 @@ mod queue_response_tests {
         // A owns the queue; B and C hold copies; D is starting.
         let mut root = crate::node::queue_runtime::fixture_root(3);
         joiner(&mut root);
-        assert!(matches!(
-            join_requirement(&root),
-            Ok(JoinRequirement::Copy(node)) if node.node_id == Uuid::from_u128(10)
-        ));
+        assert_eq!(join_requirement(&root).unwrap(), JoinRequirement::Leader);
         // The owner's loss is published but the coordinator is not yet
-        // reassigned. B and C still hold every accepted request: D must wait.
+        // reassigned. B and C have accepted work: D must wait.
         root.nodes[0].state = NodeState::Lost;
         assert!(join_requirement(&root).is_err());
         // No holder is left: the first enrollment of a run may publish.

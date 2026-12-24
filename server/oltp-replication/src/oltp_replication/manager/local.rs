@@ -11,14 +11,15 @@ use super::super::{
 };
 use super::*;
 use crate::oltp::pool::{OltpPool, PoolIdentity, SharedResourceConfig};
-pub(crate) use registered::{RegisteredSystemGroups, SystemPlacement};
+use nabedra_resources::config::WorkerResources;
+use nabedra_rt::fs::os::{self as fs, File, OpenOptions};
+use nabedra_transport::backend::{self, Listener};
 #[doc(hidden)]
 pub use registered::{GroupPlacement, RegisteredConfig, RegisteredWorker};
-pub(crate) use restore::RegisteredRestoreConfig;
+pub(crate) use registered::{RegisteredSystemGroups, SystemPlacement};
 #[doc(hidden)]
 pub use restore::RegisteredRestore;
-use nabedra_resources::config::WorkerResources;
-use nabedra_rt::fs::os::{File, OpenOptions, self as fs};
+pub(crate) use restore::RegisteredRestoreConfig;
 use serde::{Deserialize, Serialize};
 use std::{
     io::{Read, Write},
@@ -26,7 +27,6 @@ use std::{
     process::{Command, Stdio},
     time::Duration,
 };
-use nabedra_transport::backend::{self, Listener};
 use uuid::Uuid;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -130,7 +130,10 @@ impl LocalWorker {
             },
             shared.clone(),
         )?;
-        let listener = backend::current().bind_endpoint("127.0.0.1:0").await.map_err(storage)?;
+        let listener = backend::current()
+            .bind_endpoint("127.0.0.1:0")
+            .await
+            .map_err(storage)?;
         let enrollment = WorkerEnrollment {
             worker_id: topology.worker_id,
             incarnation,
@@ -141,11 +144,12 @@ impl LocalWorker {
             enrollment_revision: topology.enrollment_revision,
         };
         let registry = Arc::new(EndpointRegistry::new(shared.clone()));
-        let directory = crate::oltp_replication::peer_directory::AppliedPeerDirectory::from_bootstrap(
-            topology.group(GroupKind::Control)?,
-            vec![enrollment.clone()],
-            shared.clone(),
-        )?;
+        let directory =
+            crate::oltp_replication::peer_directory::AppliedPeerDirectory::from_bootstrap(
+                topology.group(GroupKind::Control)?,
+                vec![enrollment.clone()],
+                shared.clone(),
+            )?;
         let transport = Arc::new(WorkerTransport::new(
             &enrollment,
             &tls,
@@ -412,7 +416,9 @@ fn openssl(path: &Path, args: &[&str]) -> Result<(), ProtocolError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let log = options.open(path.join("openssl.log")).map_err(storage)?;
     log.set_len(0).map_err(storage)?;

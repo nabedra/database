@@ -1,12 +1,12 @@
 use super::{ReadGrant, ReadScope};
-use crate::oltp_replication::{multiplex::RequestError, service_rpc::CallError};
-use nabedra_oltp_types::types::WorkerIdentity;
-use std::time::Duration;
-use uuid::Uuid;
-use std::future::Future;
 use crate::oltp::read_attempt::fixture::marker;
 #[doc(hidden)]
 pub use crate::oltp::read_attempt::fixture::record;
+use crate::oltp_replication::{multiplex::RequestError, service_rpc::CallError};
+use nabedra_oltp_types::types::WorkerIdentity;
+use std::future::Future;
+use std::time::Duration;
+use uuid::Uuid;
 
 pub(crate) async fn reply_ready(
     scope: ReadScope,

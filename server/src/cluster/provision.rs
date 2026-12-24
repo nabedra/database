@@ -116,6 +116,7 @@ pub(crate) fn allocate_start(
     result.change_id = proposal;
     let node = Node {
         resources: Some(root.template.worker_resources()),
+        zone: None,
         node_id,
         launch_id: Some(launch_id),
         resource_id: None,
