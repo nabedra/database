@@ -8,7 +8,8 @@ from unittest.mock import patch
 
 from local_server import TABLE, LocalServer, result, samples, table
 
-from nabedra import Model, Query, QueryError
+from nabedra import Model, QueryError
+from nabedra.query import _Steps
 from nabedra.table import wire_columns
 
 DOCS = Path(__file__).resolve().parents[1]
@@ -23,13 +24,13 @@ class Docs(unittest.TestCase):
         server = LocalServer(self.answer)
         self.addCleanup(server.close)
         self.url = f"http://127.0.0.1:{server.http.server_port}"
-        ask = Query._ask
+        ask = _Steps._ask
 
         def asked(query, operation, decode, **more):
             self.columns = [[slot.name, slot.type.wire + ("?" if slot.empty is not None else "")] for slot in query._scope.slots]
             return ask(query, operation, decode, **more)
 
-        for change in (patch.object(Query, "_ask", asked), patch.dict("os.environ", {"NABEDRA_TOKEN": "test"})):
+        for change in (patch.object(_Steps, "_ask", asked), patch.dict("os.environ", {"NABEDRA_TOKEN": "test"})):
             change.start()
             self.addCleanup(change.stop)
 
@@ -71,7 +72,7 @@ class Docs(unittest.TestCase):
                 yield
 
     def test_readme(self):
-        self.assertEqual(len(list(self.programs("README.md"))), 10)
+        self.assertEqual(len(list(self.programs("README.md"))), 11)
 
     def test_reference(self):
         self.assertEqual(len(list(self.programs("docs/reference.md"))), 6)

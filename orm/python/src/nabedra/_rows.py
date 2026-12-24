@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import base64
 from math import isfinite
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from datetime import date, datetime
 from decimal import Decimal
 from functools import lru_cache
@@ -23,34 +23,36 @@ if TYPE_CHECKING:
     import pyarrow
 
     from ._plan import Slot
-    from .query import Query
+    from .query import _Steps
 
 _DIGITS = re.compile(r"0|[1-9][0-9]*")
 _LIMITS = {bits: (-(2 ** (bits - 1)), 2 ** (bits - 1) - 1) for bits in (64, 32, 16, 8)}
+# How many rows of a column are turned before other work can go on. It takes up to about 4 ms.
+_TURN_ROWS = 1000
 
 
 # Sending
 
-def encoded(name: str, kind: Type, empty: bool, values: Sequence[object]) -> list[object]:
-    """One column as JSON values. An error names the column and the value."""
+def encoded(name: str, kind: Type, empty: bool, values: Sequence[object], before: int = 0) -> list[object]:
+    """One column as JSON values, or a part of it with this many rows before. An error names the column and the row."""
     present = values
     if None in values if kind.kind in ("text", "int", "bool") else any(value is None for value in values):
         if not empty:
-            raise ValidationError(f'"{name}" can\'t be empty in row {_place(values, None)}. Give it a value, or write '
+            raise ValidationError(f'"{name}" can\'t be empty in row {_place(values, None, before)}. Give it a value, or write '
                                   f"{name}: Column[... | None] in the model.")
         present = [value for value in values if value is not None]
     family = kind.kind
     seen = set(map(type, present))
     plain: list[object]
     if family in ("text", "bool"):
-        _only(name, kind, seen, str if family == "text" else bool, present)
+        _only(name, kind, seen, str if family == "text" else bool, present, before)
         half = half_text(cast("list[str]", present)) if family == "text" else None
         if half is not None:
-            raise ValidationError(f'"{name}" has a text with half a character in it in row {_place(values, half)}, which '
+            raise ValidationError(f'"{name}" has a text with half a character in it in row {_place(values, half, before)}, which '
                                   f"can't be saved. {WHOLE_TEXT}")
         return list(values)
     if family == "int":
-        _only(name, kind, seen, int, present)
+        _only(name, kind, seen, int, present, before)
         low, high = _LIMITS[kind.bits]
         if present and not (low <= min(present) and max(present) <= high):  # type: ignore[type-var]
             raise ValidationError(f'"{name}" has a number that doesn\'t fit in {kind.bits} bits.')
@@ -60,7 +62,7 @@ def encoded(name: str, kind: Type, empty: bool, values: Sequence[object]) -> lis
             numbers = cast("list[float]", present)
             plain = [value if value - value == 0 else _odd_float(value) for value in numbers]
             return _spread(values, plain)
-        _only(name, kind, seen, float, present)
+        _only(name, kind, seen, float, present, before)
     convert = _ENCODERS.get(family)
     if convert is None:
         plain = [_nested(name, kind, value) for value in present]
@@ -69,7 +71,7 @@ def encoded(name: str, kind: Type, empty: bool, values: Sequence[object]) -> lis
         if family == "decimal" and int in seen:
             present = [Decimal(value) if type(value) is int else value for value in present]
             seen = set(map(type, present))
-        _only(name, kind, seen, python, present)
+        _only(name, kind, seen, python, present, before)
         plain = [make(name, kind, value) for value in present]
     return _spread(values, plain)
 
@@ -81,18 +83,18 @@ def _spread(values: Sequence[object], plain: list[object]) -> list[object]:
     return [None if value is None else next(rest) for value in values]
 
 
-def _place(values: Sequence[object], wrong: object) -> int:
-    return next(at for at, value in enumerate(values, 1) if value is wrong)
+def _place(values: Sequence[object], wrong: object, before: int) -> int:
+    return next(at for at, value in enumerate(values, before + 1) if value is wrong)
 
 
-def _only(name: str, kind: Type, seen: set[type], wanted: type, values: Sequence[object]) -> None:
+def _only(name: str, kind: Type, seen: set[type], wanted: type, values: Sequence[object], before: int) -> None:
     if seen <= {wanted} or all(issubclass(each, wanted) and each is not bool and not (wanted is date and
                                                                                      issubclass(each, datetime))
                                for each in seen):
         return
     odd = next(value for value in values if type(value) is not wanted)
     value = shown(odd) if isinstance(odd, str | int | float | Decimal | date) else type(odd).__name__
-    raise ValidationError(f'"{name}" is {PHRASES[kind.kind]}, and row {_place(values, odd)} has {value} '
+    raise ValidationError(f'"{name}" is {PHRASES[kind.kind]}, and row {_place(values, odd, before)} has {value} '
                           f"({type(odd).__name__}). Give it a {wanted.__name__}.")
 
 
@@ -143,12 +145,15 @@ def _nested(name: str, kind: Type, value: object) -> object:
             for field, inner, empty in kind.fields}
 
 
-def columns_of(rows: Iterable[object], shape: type[object], slots: Sequence[Slot]) -> tuple[list[str], list[list[object]]]:
-    """Turn models, rows or dicts into wire columns."""
+def columns_of(rows: Iterable[object], shape: type[object],
+               slots: Sequence[Slot]) -> Generator[None, None, tuple[list[str], list[list[object]]]]:
+    """Turn models, rows or dicts into wire columns. It yields where other work can go on."""
     names = [slot.name for slot in slots]
     known = frozenset(names)
     kept: list[Mapping[str, object]] = []
-    for row in rows:
+    for at, row in enumerate(rows, 1):
+        if at % _TURN_ROWS == 0:
+            yield
         fields = row if isinstance(row, Mapping) else row.__dict__ if isinstance(row, Model | Row) else None
         if fields is None or issubclass(shape, Model) and not isinstance(row, shape):
             wanted = f"{shape.__name__}(...)" if issubclass(shape, Model) else "a dict"
@@ -158,9 +163,15 @@ def columns_of(rows: Iterable[object], shape: type[object], slots: Sequence[Slot
             raise ValidationError(f'The table has no column "{odd}". It has: {", ".join(names)}.')
         kept.append(fields)
     present = [slot for slot in slots if slot.empty is None or any(slot.name in fields for fields in kept)]
-    return [slot.name for slot in present], [
-        encoded(slot.name, slot.type, slot.empty is not None, [fields.get(slot.name) for fields in kept])
-        for slot in present]
+    values = []
+    for slot in present:
+        column: list[object] = []
+        for at in range(0, len(kept), _TURN_ROWS):
+            yield
+            part = [fields.get(slot.name) for fields in kept[at:at + _TURN_ROWS]]
+            column += encoded(slot.name, slot.type, slot.empty is not None, part, at)
+        values.append(column)
+    return [slot.name for slot in present], values
 
 
 # Receiving
@@ -291,8 +302,9 @@ def _holder(kind: type[object]) -> Any:
     raise TypeError(kind)
 
 
-def page_columns(data: object, slots: Sequence[Slot], *, last: bool = False) -> tuple[list[list[Any]], int, str | None]:
-    """Check one part of a result against the plan and decode its columns."""
+def page_columns(data: object, slots: Sequence[Slot], *,
+                 last: bool = False) -> Generator[None, None, tuple[list[list[Any]], int, str | None]]:
+    """Check one part of a result against the plan and decode its columns. It yields where other work can go on."""
     if type(data) is not dict or data.keys() != ({"columns", "values"} if last else {"columns", "values", "next"}):
         raise _bad("a result without its columns")
     heads, values, after = data["columns"], data["values"], data.get("next")
@@ -309,7 +321,14 @@ def page_columns(data: object, slots: Sequence[Slot], *, last: bool = False) -> 
             raise _bad(f'an unknown type for "{slot.name}"') from None
         if kind.kind != slot.type.kind:
             raise _bad(f'"{slot.name}" as {kind.wire} instead of {slot.type.wire}')
-        made.append(decoded(kind, empty, column, slot.type))
+        if type(column) is not list or len(column) <= _TURN_ROWS:
+            made.append(decoded(kind, empty, column, slot.type))
+        else:
+            made.append([])
+            for at in range(0, len(column), _TURN_ROWS):
+                made[-1] += decoded(kind, empty, column[at:at + _TURN_ROWS], slot.type)
+                yield
+        yield
     counts = {len(column) for column in made}
     if len(counts) != 1:
         raise _bad("columns of different lengths")
@@ -319,11 +338,12 @@ def page_columns(data: object, slots: Sequence[Slot], *, last: bool = False) -> 
     return made, counts.pop(), after
 
 
-def page_decoder(slots: Sequence[Slot], shape: type[object]) -> Callable[[object], tuple[list[Any], str | None]]:
+def page_decoder(slots: Sequence[Slot],
+                 shape: type[object]) -> Callable[[object], Generator[None, None, tuple[list[Any], str | None]]]:
     names = [slot.name for slot in slots]
 
-    def decode(data: object) -> tuple[list[Any], str | None]:
-        columns, count, after = page_columns(data, slots)
+    def decode(data: object) -> Generator[None, None, tuple[list[Any], str | None]]:
+        columns, count, after = yield from page_columns(data, slots)
         return objects(shape, names, columns, count), after
 
     return decode
@@ -373,24 +393,27 @@ def _missing(name: str, method: str) -> NabedraError:
     return NabedraError(f"{method}() needs {name}, which isn't installed. Run: pip install {name}", code="missing_package")
 
 
-def arrow_parts(query: Query[Any]) -> list[bytes]:
-    parts: list[bytes] = []
-    raw, after = query._ask_arrow(None)
-    parts.append(raw)
-    while after is not None:
-        raw, after = query._ask_arrow(after)
-        parts.append(raw)
-    return parts
-
-
-def to_arrow(query: Query[Any]) -> pyarrow.Table:
+async def _library(query: _Steps[Any], name: str, method: str) -> Any:
     try:
-        import pyarrow
+        return await query._db._transport._load(name)
     except ImportError:
-        raise _missing("pyarrow", "to_arrow") from None
+        raise _missing(name, method) from None
+
+
+async def to_arrow(query: _Steps[Any]) -> pyarrow.Table:
+    pyarrow = await _library(query, "pyarrow", "to_arrow")
+
+    def part(data: object) -> object:
+        if not isinstance(data, tuple):
+            raise ProtocolError("The server sent JSON instead of Arrow data")
+        return data
+
+    found, parts = [], query._parts(part, format="arrow")
+    while (raw := await parts.next()) is not None:
+        found.append(raw)
     tables = []
     try:
-        for raw in arrow_parts(query):
+        for raw in found:
             with pyarrow.ipc.open_stream(raw) as reader:
                 tables.append(reader.read_all())
     except (pyarrow.ArrowException, OSError, ValueError):
@@ -400,33 +423,33 @@ def to_arrow(query: Query[Any]) -> pyarrow.Table:
     return pyarrow.concat_tables(tables)
 
 
-def _all_columns(query: Query[Any]) -> tuple[list[str], list[list[Any]]]:
+async def _all_columns(query: _Steps[Any]) -> tuple[list[str], list[list[Any]]]:
     """Every column of the answer, without making an object for each row."""
     slots = query._scope.slots
 
-    def decode(data: object) -> tuple[list[list[Any]], str | None]:
-        columns, _, after = page_columns(data, slots)
+    def decode(data: object) -> Generator[None, None, tuple[list[list[Any]], str | None]]:
+        columns, _, after = yield from page_columns(data, slots)
         return columns, after
 
     whole: list[list[Any]] = [[] for _ in slots]
-    after: str | None = ""
-    while after is not None:
-        columns, after = cast("tuple[list[list[Any]], str | None]", query._db._send(
-            "query.collect", {"next": after}, decode) if after else query._ask("query.collect", decode))
+    parts = query._parts(decode)
+    while (columns := await parts.next()) is not None:
         for column, part in zip(whole, columns, strict=True):
             column += part
     return [slot.name for slot in slots], whole
 
 
-def to_pandas(query: Query[Any]) -> pandas.DataFrame:
-    try:
-        import pandas
-    except ImportError:
-        raise _missing("pandas", "to_pandas") from None
-    names, columns = _all_columns(query)
+async def to_pandas(query: _Steps[Any]) -> pandas.DataFrame:
+    pandas = await _library(query, "pandas", "to_pandas")
+    names, columns = await _all_columns(query)
+    return await query._db._transport._finish(_pandas_frame(pandas, query._scope.slots, names, columns))
+
+
+def _pandas_frame(pandas: Any, slots: Sequence[Slot], names: list[str], columns: list[list[Any]]) -> Generator[None, None, Any]:
     kinds = {"int": "Int64", "bool": "boolean", "float": "float64"}
     made = {}
-    for at, (slot, column) in enumerate(zip(query._scope.slots, columns, strict=True)):
+    for at, (slot, column) in enumerate(zip(slots, columns, strict=True)):
+        yield
         family = slot.type.kind
         if family in ("int", "bool") and None not in column:
             made[at] = pandas.Series(column, dtype="int64" if family == "int" else "bool")
@@ -441,14 +464,18 @@ def to_pandas(query: Query[Any]) -> pandas.DataFrame:
     return frame
 
 
-def to_polars(query: Query[Any]) -> polars.DataFrame:
-    try:
-        import polars
-    except ImportError:
-        raise _missing("polars", "to_polars") from None
-    names, columns = _all_columns(query)
-    return polars.DataFrame([polars.Series(slot.name, column, dtype=_polars_type(polars, slot.type, column))
-                             for slot, column in zip(query._scope.slots, columns, strict=True)] if names else [])
+async def to_polars(query: _Steps[Any]) -> polars.DataFrame:
+    polars = await _library(query, "polars", "to_polars")
+    _, columns = await _all_columns(query)
+
+    def frame() -> Generator[None, None, Any]:
+        made = []
+        for slot, column in zip(query._scope.slots, columns, strict=True):
+            yield
+            made.append(polars.Series(slot.name, column, dtype=_polars_type(polars, slot.type, column)))
+        return polars.DataFrame(made)
+
+    return await query._db._transport._finish(frame())
 
 
 def _polars_type(polars: Any, kind: Type, values: Sequence[Any] = ()) -> Any:

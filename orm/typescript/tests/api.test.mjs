@@ -20,7 +20,8 @@ const root = ["AuthenticationError", "AwsCredentials", "BatchStream", "Cache", "
   "rank", "record", "rowNumber", "serve", "shape", "text", "timestamp", "value", "when"]
 /** What each language needs of its own to make models, columns and values. */
 const onlyTypeScript = ["alias", "bool", "bytes", "date", "decimal", "float", "int", "list", "model", "record", "shape", "text", "timestamp", "value"]
-const onlyPython = ["Expression", "Model", "Row", "Untyped", "col", "column"]
+const onlyPython = ["Expression", "Model", "Row", "Untyped", "col", "column",
+  "AsyncBatchStream", "AsyncDatabase", "AsyncQuery", "AsyncRequestReceipt", "AsyncStreamSnapshot", "AsyncTable"]
 /** Types in both. They exist in a program of Python, and only in the declarations of TypeScript. */
 const types = ["BadRows", "Column", "Condition", "FileFormat", "JoinKind", "Loaded", "Ordering", "SaveMode", "TableInfo", "Value", "When"]
 const camelCase = name => name.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase())
@@ -49,7 +50,7 @@ test("package has the Python ORM and Events exports with camelCase public member
   assert.deepEqual(classMembers(Cache.prototype), ["close", "delete", "expire", "get", "increment", "persist", "set", "ttlMs"])
   assert.equal(new orm.Database("http://localhost", "test", { mode: "olap" }).mode, "olap")
   assert.deepEqual(classMembers(orm.Database.prototype),
-    ["close", "createTable", "mode", "read", "receipt", "submit", "table", "tableById", "tableMemberships", "tables"])
+    ["close", "createTable", "mode", "read", "receipt", "submit", "table", "tableById", "tableMemberships", "tables", "withSignal"])
   assert.deepEqual(classMembers(orm.Table.prototype),
     ["addColumn", "delete", "describe", "drop", "dropColumn", "export", "get", "insert", "insertMany", "load", "name", "update", "upsert"])
   assert.deepEqual(classMembers(orm.Query.prototype),

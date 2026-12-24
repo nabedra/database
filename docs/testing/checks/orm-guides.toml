@@ -1,0 +1,20 @@
+id = "orm-guides"
+module = "orm-python"
+kinds = ["R"]
+guarantees = []
+tiers = ["weekly"]
+# Every snippet of docs/guides, in both languages, against a release build. A misspelled name is the negative control.
+command = ["bash", "-euc", '''
+target=${CARGO_TARGET_DIR:-server/target}
+cargo build --locked --release --manifest-path server/Cargo.toml --bin nabedra-db
+(cd orm/typescript && npm ci --silent)
+python3 -m venv "$target/guides"
+"$target/guides/bin/pip" install --quiet pyspark==4.3.0 mypy pyright
+python="$PWD/$target/guides/bin/python"
+"$python" scripts/testing/guides.py --binary "$target/release/nabedra-db" --pyspark "$python" --types "$python"
+''']
+cwd = "."
+timeout_s = 5400
+needs = ["docker", "node"]
+result_parser = "exit-code"
+env = { CARGO_PROFILE_RELEASE_LTO = "off", CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "16" }

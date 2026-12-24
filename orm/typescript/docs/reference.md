@@ -11,6 +11,14 @@ server may be silent. While it works on a long query, `save()`, `load()` or `exp
 so every 5 seconds, so these take as long as they need. `database` names one of several behind an application
 endpoint. `DB` is another name for `Database`.
 
+All requests share up to 24 connections, and the others wait for their turn. One that waits longer than
+`timeout` throws a `TransportError` with the outcome `"not_applied"`, because nothing was sent.
+
+`db.withSignal(signal)` is the same database for work that can be stopped. When the signal aborts, each call
+that waits ends at once with the reason of the signal. A write that was already sent ends with an
+`UnknownOutcomeError`, and its `cause` is that reason. Tables of `db` and of `db.withSignal(signal)` can't be
+joined with each other, so take both from the same one.
+
 ## Uncertain writes
 
 A write is sent once, with two exceptions that are always done by the client:

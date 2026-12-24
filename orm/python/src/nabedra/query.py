@@ -1,11 +1,12 @@
 """Questions. Each step returns a new query, and nothing runs until you ask for rows."""
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import AsyncIterator, Coroutine, Iterator, Sequence
 from typing import TYPE_CHECKING, Any, Generic, Literal, Self, TypeAlias, TypeVar, cast, overload
 
 from ._functions import FUNCTIONS, check, suggest
 from ._plan import JOIN, VALUE, Scope, Slot, Wire, bind, positions, sort_keys
+from ._run import run
 from ._types import PHRASES, Type, shown, widest
 from ._where import on_user_line, unknown_name
 from .columns import Column, Expression, Ordering, _unfinished, label, orderings, reference
@@ -17,14 +18,18 @@ if TYPE_CHECKING:
     import polars
     import pyarrow
 
-    from .client import Database
-    from .stream import BatchStream, StreamSnapshot
+    from .client import _Database
+    from .stream import AsyncBatchStream, AsyncStreamSnapshot, BatchStream, StreamSnapshot
 
-__all__ = ["JoinKind", "Query", "SaveMode"]
+__all__ = ["AsyncQuery", "JoinKind", "Query", "SaveMode"]
 
 R = TypeVar("R", covariant=True)
 S = TypeVar("S")
 O_ = TypeVar("O_")
+T_ = TypeVar("T_")
+_K = TypeVar("_K")
+# What a method of an async class gives: something to await. A checker reports a line that forgets it.
+Wait: TypeAlias = Coroutine[object, object, T_]
 Many: TypeAlias = Literal["inner", "left", "right", "full"]
 Few: TypeAlias = Literal["semi", "anti"]
 JoinKind: TypeAlias = Literal["inner", "left", "right", "full", "semi", "anti"]
@@ -62,12 +67,17 @@ def _of_row(value: Expression[object]) -> bool:
     return value._fn == "ref" or any(isinstance(arg, Expression) and _of_row(arg) for arg in value._args)
 
 
-class Query(Generic[R]):
-    """A question about one or more tables."""
+class _Steps(Generic[R]):
+    """What a question says and what each way to ask it does. Query blocks while it asks, and AsyncQuery is awaited.
+
+    A method here that waits is a coroutine. It checks the question before it returns it, so that an error is on the line that asks.
+    """
 
     __slots__ = ("_db", "_scope", "_shape", "_source", "_steps")
 
-    _db: Database
+    _question: type[Any]                  # the class of a question, also when this is a table
+    _loop: str                            # how a program goes through the rows
+    _db: _Database
     _source: object                       # a model, a described table or the files, as the database resolves it
     _steps: tuple[object, ...]            # wire steps, and joins and unions that still hold the other query
     _scope: Scope
@@ -79,7 +89,7 @@ class Query(Generic[R]):
                 raise AttributeError(name)
             known = _OTHER_NAMES.get(name)
             if known is not None:
-                raise unknown_name(f"{name}() is {known} here.")
+                raise unknown_name(f"{name}() is {known.replace('for row in', self._loop)} here.")
             steps = [each for each in dir(type(self)) if not each.startswith("_")]
             if name in self._scope.named:
                 raise unknown_name(f'A query has no "{name}" of its own. Write col.{name} for the column.')
@@ -92,7 +102,7 @@ class Query(Generic[R]):
         raise QueryError("A query has no value yet. Write query.first() is not None to know if it has rows.")
 
     def _then(self, step: object, scope: Scope | None = None, shape: type[object] | None = None) -> Self:
-        made = Query.__new__(Query)
+        made: Any = object.__new__(self._question)
         made._db = self._db
         made._source = self._source
         made._steps = (*self._steps, step)
@@ -102,7 +112,10 @@ class Query(Generic[R]):
 
     def _olap(self, step: str) -> None:
         if self._db.mode == "oltp":
-            raise QueryError(f"{step} {_OLTP}")
+            raise self._needs_olap(step)
+
+    def _needs_olap(self, step: str) -> QueryError:
+        return QueryError(f"{step} {_OLTP}".replace("Database(url", type(self._db).__name__ + "(url"))
 
     def where(self, *conditions: Expression[bool | None]) -> Self:
         """Keep the rows for which every condition is true."""
@@ -132,20 +145,12 @@ class Query(Generic[R]):
 
     def _simple(self, value: Expression[object]) -> None:
         if value._fn != "ref" and value._fn not in _OLTP_CONDITIONS:
-            raise QueryError(f"{value._fn}() in a condition {_OLTP}")
+            raise self._needs_olap(f"{value._fn}() in a condition")
         for arg in value._args:
             if isinstance(arg, Expression):
                 self._simple(arg)
 
-    @overload
-    def select(self, shape: type[S], /) -> Query[S]: ...
-    @overload
-    def select(self, /, *columns: Expression[object], **named: Expression[object]) -> Query[Row]: ...
-    def select(self, /, *columns: object, **named: Expression[object]) -> object:
-        """Say what each row of the answer has: a model, or columns and name=calculation.
-
-        With a total such as sum() or count(), the other columns are the groups.
-        """
+    def _select(self, /, *columns: Any, **named: Any) -> Any:
         items: dict[str, Expression[object]] = {}
         if columns and isinstance(columns[0], type):
             shape = columns[0]
@@ -191,10 +196,10 @@ class Query(Generic[R]):
                               else f"{step} takes columns, not text. Write {name}=column.sum().")
         return QueryError(f"{step} takes columns, not {shown(value)}. Write {name}=column.sum().")
 
-    def _project(self, items: dict[str, Expression[object]], shape: type[object]) -> Query[Row]:
+    def _project(self, items: dict[str, Expression[object]], shape: type[object]) -> Self:
         totals = any(value._total for value in items.values())
         if self._db.mode == "oltp" and any(value._fn != "ref" for value in items.values()):
-            raise QueryError(f"A calculation or a total in select() {_OLTP}")
+            raise self._needs_olap("A calculation or a total in select()")
         if totals:
             for name, value in items.items():
                 if value._window:
@@ -219,7 +224,7 @@ class Query(Generic[R]):
             if value._fn == "ref" and value._owner is not None and value._name is not None:
                 typed[value._owner, value._name] = at
         scope = Scope(tuple(slots), typed, self._scope.gone | self._scope.typed.keys() - typed.keys())
-        return cast("Query[Row]", self._then({"do": "select", "columns": columns}, scope, shape))
+        return self._then({"do": "select", "columns": columns}, scope, shape)
 
     @staticmethod
     def _fits(name: str, own: Column[object], shape: type[object], kind: Type, empty: str | None) -> None:
@@ -237,8 +242,7 @@ class Query(Generic[R]):
                 "bool": ".fill_null(False)"}.get(kind.kind)
         raise QueryError(f'"{name}" can be empty{empty}. Add .optional()' + (f" or {fill}." if fill else "."))
 
-    def with_columns(self, /, **named: Expression[object]) -> Query[Row]:
-        """Keep every column and add these. One with the name of another takes its place."""
+    def _with_columns(self, /, **named: Any) -> Any:
         self._olap("with_columns()")
         if not named:
             raise QueryError("with_columns() needs a name for each column. Write with_columns(total=...).")
@@ -264,8 +268,7 @@ class Query(Generic[R]):
                 slots.append(Slot(name, kind, empty))
                 columns.append([name, wire])
         typed = {key: at for key, at in self._scope.typed.items() if at not in replaced}
-        return cast("Query[Row]", self._then({"do": "select", "columns": columns},
-                                             Scope(tuple(slots), typed, self._scope.gone), Row))
+        return self._then({"do": "select", "columns": columns}, Scope(tuple(slots), typed, self._scope.gone), Row)
 
     def _one_of_each(self) -> None:
         """Each name once, as an answer needs."""
@@ -274,18 +277,9 @@ class Query(Generic[R]):
                 raise QueryError(f'Two tables have a column "{name}". Pick the columns with select() after the join, '
                                  "and give one of them another name.")
 
-    @overload
-    def join(self, other: Query[O_], on: Expression[bool | None] | str, how: Few) -> Self: ...
-    @overload
-    def join(self, other: Query[O_], on: Expression[bool | None] | str, how: Many = "inner") -> Query[Row]: ...
-    def join(self, other: Query[O_], on: Expression[bool | None] | str, how: str = "inner") -> object:
-        """Match rows with another query, by a condition or by the name of a column that both have.
-
-        inner keeps the rows with a match, left also those of this side without one, right those of the other
-        and full those of both. semi keeps the rows of this side that have a match, and anti those that don't.
-        """
+    def _join(self, other: Any, on: Expression[bool | None] | str, how: Any = "inner") -> Any:
         self._olap("join()")
-        if not isinstance(other, Query):
+        if not isinstance(other, _Steps):
             what = f"db.table({other.__name__})" if isinstance(other, type) else "db.table(Customer)"
             raise QueryError(f"join() needs a query. Write join({what}, on=...).")
         if how not in _JOINS:
@@ -293,7 +287,7 @@ class Query(Generic[R]):
             raise QueryError(f'how="{how}" is how="{known}" here.' if known
                              else f"There is no join {shown(how)}. {suggest(str(how), _JOINS, 'There is')}")
         if other._db is not self._db:
-            raise QueryError("The two sides come from different Database objects. Take both tables from the same one.")
+            raise QueryError(f"The two sides come from different {type(self._db).__name__} objects. Take both tables from the same one.")
         left, right = self._scope, other._scope
         both = left.typed.keys() & right.typed.keys()
         if both:
@@ -363,7 +357,7 @@ class Query(Generic[R]):
             raise QueryError("order_by() needs a column. Write order_by(Order.price.desc()).")
         keys = orderings(columns, "order_by()")
         if self._db.mode == "oltp" and any(key.column._fn != "ref" for key in keys):
-            raise QueryError(f"order_by() a calculation {_OLTP}")
+            raise self._needs_olap("order_by() a calculation")
         return self._then({"do": "sort", "by": sort_keys(keys, self._scope)})
 
     def limit(self, n: int, *, per: Expression[object] | Sequence[Expression[object]] | None = None,
@@ -390,10 +384,10 @@ class Query(Generic[R]):
     def union(self, other: Self) -> Self:
         """The rows of both, repeated ones included. The columns go by position."""
         self._olap("union()")
-        if not isinstance(other, Query):
+        if not isinstance(other, _Steps):
             raise QueryError("union() needs a query. Write union(db.table(Order)).")
         if other._db is not self._db:
-            raise QueryError("The two sides come from different Database objects. Take both tables from the same one.")
+            raise QueryError(f"The two sides come from different {type(self._db).__name__} objects. Take both tables from the same one.")
         mine, theirs = self._scope.slots, other._scope.slots
         if len(mine) != len(theirs):
             raise QueryError(f"union() needs the same columns on both sides, and there are {len(mine)} here and "
@@ -408,8 +402,7 @@ class Query(Generic[R]):
             slots.append(Slot(a.name, wide, a.empty if a.empty is not None else b.empty))
         return self._then(_Pair("union", other), Scope(tuple(slots), self._scope.typed, self._scope.gone))
 
-    def explode(self, column: Expression[object]) -> Query[Row]:
-        """One row for each item of a list, which takes the place of the list. An empty list gives no row."""
+    def _explode(self, column: Expression[object]) -> Any:
         self._olap("explode()")
         if not isinstance(column, Expression):
             raise self._not_a_column(column, "explode()")
@@ -425,17 +418,16 @@ class Query(Generic[R]):
         slots = list(self._scope.slots)
         slots[at] = Slot(slot.name, slot.type.item[0], VALUE if slot.type.item[1] else None)
         typed = {key: where for key, where in self._scope.typed.items() if where != at}
-        return cast("Query[Row]", self._then({"do": "explode", "column": at},
-                                             Scope(tuple(slots), typed, self._scope.gone), Row))
+        return self._then({"do": "explode", "column": at}, Scope(tuple(slots), typed, self._scope.gone), Row)
 
     # Asking for rows
-    def _tree(self) -> tuple[dict[str, object], bool]:
+    async def _tree(self) -> tuple[dict[str, object], bool]:
         """The source and steps as the server reads them, and whether a table was already known."""
-        source, known = self._db._resolve(self._source)
+        source, known = await self._db._resolve(self._source)
         steps: list[object] = []
         for step in self._steps:
             if isinstance(step, _Pair):
-                other, other_known = step.other._tree()
+                other, other_known = await step.other._tree()
                 known = known or other_known
                 made: dict[str, object] = {"do": step.do, "with": other}
                 if step.do == "join":
@@ -445,112 +437,94 @@ class Query(Generic[R]):
                 steps.append(step)
         return {"from": source, "steps": steps}, known
 
-    def _ask(self, operation: str, decode: object, **more: object) -> object:
+    async def _ask(self, operation: str, decode: object, **more: object) -> Any:
         """Send the plan. A table that another program made again gets one more try."""
-        tree, known = self._tree()
+        await self._db._transport._begin()
+        tree, known = await self._tree()
         try:
-            return self._db._send(operation, {"plan": {"version": 2, **tree}, **more}, decode)
+            return await self._db._send(operation, {"plan": {"version": 2, **tree}, **more}, decode)
         except (NotFoundError, ValidationError, ProtocolError) as error:
             if not known:
                 raise
             # When a model no longer fits its table, this says so better than the server can.
             self._db._forget()
-            now, _ = self._tree()
+            now, _ = await self._tree()
             if now == tree or isinstance(error, ProtocolError):
                 raise
-        return self._db._send(operation, {"plan": {"version": 2, **now}, **more}, decode)
+        return await self._db._send(operation, {"plan": {"version": 2, **now}, **more}, decode)
 
-    def _ask_arrow(self, after: str | None) -> tuple[bytes, str | None]:
-        """One part of the answer as an Arrow stream, and what asks for the next one."""
-        def part(data: object) -> object:
-            if not isinstance(data, tuple):
-                raise ProtocolError("The server sent JSON instead of Arrow data")
-            return data
+    def _parts(self, decode: object, **more: object) -> _Parts:
+        return _Parts(self, decode, more)
 
-        found = self._ask("query.collect", part, format="arrow") if after is None \
-            else self._db._send("query.collect", {"next": after}, part)
-        return cast("tuple[bytes, str | None]", found)
-
-    def _pages(self) -> Iterator[list[R]]:
+    def _row_parts(self) -> _Parts:
         from ._rows import page_decoder
 
         self._one_of_each()
-        decode = page_decoder(self._scope.slots, self._shape)
-        rows, after = cast("tuple[list[R], str | None]", self._ask("query.collect", decode))
-        while True:
-            yield rows
-            if after is None:
-                return
-            rows, after = cast("tuple[list[R], str | None]",
-                               self._db._send("query.collect", {"next": after}, decode))
+        return self._parts(page_decoder(self._scope.slots, self._shape))
 
-    def collect(self) -> list[R]:
-        """All rows, in memory. For many of them write for row in query."""
-        pages = self._pages()
-        rows = next(pages)
-        for page in pages:
-            rows += page
-        return rows
+    def _collect(self) -> Coroutine[object, object, list[R]]:
+        parts = self._row_parts()
 
-    def __iter__(self) -> Iterator[R]:
-        """One row after another, for answers of any size. It reads one part at a time."""
-        # Checked here and not at the first row, so that an error is on the line of the loop.
+        async def collect() -> list[R]:
+            rows: list[R] = []
+            while (part := await parts.next()) is not None:
+                rows += part
+            return rows
+
+        return collect()
+
+    def _first(self) -> Coroutine[object, object, R | None]:
         self._one_of_each()
-        return (row for page in self._pages() for row in page)
+        one = self.limit(1)
 
-    def first(self) -> R | None:
-        """The first row, or None."""
-        rows = self.limit(1).collect()
-        return rows[0] if rows else None
+        async def first() -> R | None:
+            found = await one._collect()
+            return found[0] if found else None
 
-    def count(self) -> int:
-        """How many rows."""
+        return first()
+
+    def _count(self) -> Coroutine[object, object, int]:
         from ._rows import decode_count
 
-        return cast(int, self._ask("query.count", decode_count))
+        return self._ask("query.count", decode_count)
 
-    def explain(self) -> str:
-        """What the server will read and do, without doing it."""
+    def _explain(self) -> Coroutine[object, object, str]:
         from ._rows import decode_text
 
-        return cast(str, self._ask("query.explain", decode_text))
+        return self._ask("query.explain", decode_text)
 
-    def show(self, n: int = 20) -> None:
-        """Print the first rows as a table."""
+    def _show(self, n: int) -> Coroutine[object, object, None]:
         from ._rows import table_text
 
         self._one_of_each()
-        rows = self.limit(n + 1).collect()
-        print(table_text(list(self._scope.named), rows[:n], len(rows) > n))
+        rows, names = self.limit(n + 1), list(self._scope.named)
 
-    def to_arrow(self) -> pyarrow.Table:
-        """All rows as an Arrow table. Needs pyarrow."""
+        async def show() -> None:
+            found = await rows._collect()
+            print(table_text(names, found[:n], len(found) > n))
+
+        return show()
+
+    def _to_arrow(self) -> Coroutine[object, object, pyarrow.Table]:
         from ._rows import to_arrow
 
         self._olap("to_arrow()")
         self._one_of_each()
         return to_arrow(self)
 
-    def to_pandas(self) -> pandas.DataFrame:
-        """All rows as a pandas data frame. Needs pandas."""
+    def _to_pandas(self) -> Coroutine[object, object, pandas.DataFrame]:
         from ._rows import to_pandas
 
         self._one_of_each()
         return to_pandas(self)
 
-    def to_polars(self) -> polars.DataFrame:
-        """All rows as a Polars data frame. Needs polars."""
+    def _to_polars(self) -> Coroutine[object, object, polars.DataFrame]:
         from ._rows import to_polars
 
         self._one_of_each()
         return to_polars(self)
 
-    def save(self, name: str, mode: SaveMode = "create", *, job: str | None = None) -> int:
-        """Write the rows to a table inside the database, in one commit, and return how many.
-
-        create needs a new name. replace, append and merge change the table: merge replaces the rows with the
-        same key and adds the others. A job that already finished does nothing when it is repeated.
-        """
+    def _save(self, name: str, mode: str, job: str | None) -> Coroutine[object, object, int]:
         from ._rows import decode_saved
 
         self._olap("save()")
@@ -565,43 +539,280 @@ class Query(Generic[R]):
                              'save("best_countries").')
         if job is not None and (not isinstance(job, str) or not job):
             raise QueryError('job= is a text that names this run. Write job="2026-12-22".')
-        return cast(int, self._ask("query.save", decode_saved, name=name, mode=mode, job=job))
+        return self._ask("query.save", decode_saved, name=name, mode=mode, job=job)
 
-    def stream(self, *, batch_rows: int = 64, prefetch_batches: int = 1, drop_last: bool = False,
-               snapshot: str | None = None, shard: int = 0) -> BatchStream[list[R]]:
-        """Batches of one size, for training. Use it in a with block. For plain rows write for row in query."""
-        return self._stream("stream()", "rows", batch_rows, prefetch_batches, drop_last, snapshot, shard)
-
-    def stream_arrow(self, *, batch_rows: int = 64, prefetch_batches: int = 1, drop_last: bool = False,
-                     snapshot: str | None = None, shard: int = 0) -> BatchStream[pyarrow.RecordBatch]:
-        """The same batches as Arrow record batches. Needs pyarrow."""
-        return self._stream("stream_arrow()", "arrow", batch_rows, prefetch_batches, drop_last, snapshot, shard)
-
-    def _stream(self, step: str, format: str, batch_rows: int, prefetch_batches: int, drop_last: bool,
-                snapshot: str | None, shard: int) -> BatchStream[Any]:
+    def _stream(self, kind: type[_K], step: str, format: str, batch_rows: int, prefetch_batches: int, drop_last: bool,
+                snapshot: str | None, shard: int) -> _K:
         from .stream import _batch_stream
 
         self._olap(step)
         self._one_of_each()
-        return _batch_stream(self._db._transport, self._stream_plan(), self._scope.slots, self._shape, batch_rows=batch_rows,
-                             prefetch_batches=prefetch_batches, format=format, drop_last=drop_last, snapshot=snapshot,
-                             shard=shard)
+        return _batch_stream(kind, self._db._transport, self._stream_plan, self._scope.slots, self._shape,
+                             batch_rows=batch_rows, prefetch_batches=prefetch_batches, format=format, drop_last=drop_last,
+                             snapshot=snapshot, shard=shard)
 
-    def stream_snapshot(self, *, shards: int) -> StreamSnapshot:
-        """One moment of this query, for several streams that each read a part of it."""
+    def _stream_snapshot(self, kind: type[_K], shards: int) -> _K:
         from .stream import _stream_snapshot
 
         self._olap("stream_snapshot()")
         self._one_of_each()
-        return _stream_snapshot(self._db._transport, self._stream_plan(), shards)
+        return _stream_snapshot(kind, self._db._transport, self._stream_plan, shards)
 
-    def _stream_plan(self) -> dict[str, object]:
+    async def _planned(self) -> dict[str, object]:
+        """The plan as the server reads it."""
+        return {"version": 2, **(await self._tree())[0]}
+
+    async def _stream_plan(self) -> dict[str, object]:
         """A stream isn't asked for twice as other queries are, so it looks up its tables before it starts."""
         self._db._forget()
-        return self._plan()
+        return await self._planned()
+
+
+class _Parts:
+    """The parts of an answer, all from the moment it was asked. Each one is a request."""
+
+    def __init__(self, query: _Steps[Any], decode: object, more: dict[str, object]) -> None:
+        self._query = query
+        self._decode = decode
+        self._more = more
+        self._after: str | None = ""
+
+    async def next(self) -> Any:
+        """The next part, or None after the last one."""
+        if self._after is None:
+            return None
+        if self._after:
+            answer = await self._query._db._send("query.collect", {"next": self._after}, self._decode)
+        else:
+            answer = await self._query._ask("query.collect", self._decode, **self._more)
+        part, self._after = cast("tuple[Any, str | None]", answer)
+        return part
+
+
+class Query(_Steps[R]):
+    """A question about one or more tables."""
+
+    __slots__ = ()
+    _loop = "for row in"
+
+    # These give a query with other rows, so each class says which.
+    @overload
+    def select(self, shape: type[S], /) -> Query[S]: ...
+    @overload
+    def select(self, /, *columns: Expression[object], **named: Expression[object]) -> Query[Row]: ...
+    def select(self, /, *columns: object, **named: Expression[object]) -> object:
+        """Say what each row of the answer has: a model, or columns and name=calculation.
+
+        With a total such as sum() or count(), the other columns are the groups.
+        """
+        return self._select(*columns, **named)
+
+    def with_columns(self, /, **named: Expression[object]) -> Query[Row]:
+        """Keep every column and add these. One with the name of another takes its place."""
+        return cast("Query[Row]", self._with_columns(**named))
+
+    @overload
+    def join(self, other: Query[O_], on: Expression[bool | None] | str, how: Few) -> Self: ...
+    @overload
+    def join(self, other: Query[O_], on: Expression[bool | None] | str, how: Many = "inner") -> Query[Row]: ...
+    def join(self, other: Query[O_], on: Expression[bool | None] | str, how: str = "inner") -> object:
+        """Match rows with another query, by a condition or by the name of a column that both have.
+
+        inner keeps the rows with a match, left also those of this side without one, right those of the other
+        and full those of both. semi keeps the rows of this side that have a match, and anti those that don't.
+        """
+        return self._join(other, on, how)
+
+    def explode(self, column: Expression[object]) -> Query[Row]:
+        """One row for each item of a list, which takes the place of the list. An empty list gives no row."""
+        return cast("Query[Row]", self._explode(column))
+
+    def collect(self) -> list[R]:
+        """All rows, in memory. For many of them write for row in query."""
+        return run(self._collect())
+
+    def __iter__(self) -> Iterator[R]:
+        """One row after another, for answers of any size. It reads one part at a time."""
+        # Checked here and not at the first row, so that an error is on the line of the loop.
+        parts = self._row_parts()
+        return (row for part in iter(lambda: run(parts.next()), None) for row in part)
+
+    def first(self) -> R | None:
+        """The first row, or None."""
+        return run(self._first())
+
+    def count(self) -> int:
+        """How many rows."""
+        return run(self._count())
+
+    def explain(self) -> str:
+        """What the server will read and do, without doing it."""
+        return run(self._explain())
+
+    def show(self, n: int = 20) -> None:
+        """Print the first rows as a table."""
+        run(self._show(n))
+
+    def to_arrow(self) -> pyarrow.Table:
+        """All rows as an Arrow table. Needs pyarrow."""
+        return run(self._to_arrow())
+
+    def to_pandas(self) -> pandas.DataFrame:
+        """All rows as a pandas data frame. Needs pandas."""
+        return run(self._to_pandas())
+
+    def to_polars(self) -> polars.DataFrame:
+        """All rows as a Polars data frame. Needs polars."""
+        return run(self._to_polars())
+
+    def save(self, name: str, mode: SaveMode = "create", *, job: str | None = None) -> int:
+        """Write the rows to a table inside the database, in one commit, and return how many.
+
+        create needs a new name. replace, append and merge change the table: merge replaces the rows with the
+        same key and adds the others. A job that already finished does nothing when it is repeated.
+        """
+        return run(self._save(name, mode, job))
+
+    def stream(self, *, batch_rows: int = 64, prefetch_batches: int = 1, drop_last: bool = False,
+               snapshot: str | None = None, shard: int = 0) -> BatchStream[list[R]]:
+        """Batches of one size, for training. Use it in a with block. For plain rows write for row in query."""
+        from .stream import BatchStream
+
+        return self._stream(BatchStream, "stream()", "rows", batch_rows, prefetch_batches, drop_last, snapshot, shard)
+
+    def stream_arrow(self, *, batch_rows: int = 64, prefetch_batches: int = 1, drop_last: bool = False,
+                     snapshot: str | None = None, shard: int = 0) -> BatchStream[pyarrow.RecordBatch]:
+        """The same batches as Arrow record batches. Needs pyarrow."""
+        from .stream import BatchStream
+
+        return self._stream(BatchStream, "stream_arrow()", "arrow", batch_rows, prefetch_batches, drop_last, snapshot, shard)
+
+    def stream_snapshot(self, *, shards: int) -> StreamSnapshot:
+        """One moment of this query, for several streams that each read a part of it."""
+        from .stream import StreamSnapshot
+
+        return self._stream_snapshot(StreamSnapshot, shards)
 
     def _plan(self) -> dict[str, object]:
-        return {"version": 2, **self._tree()[0]}
+        return run(self._planned())
+
+
+class AsyncQuery(_Steps[R]):
+    """A question about one or more tables, from an AsyncDatabase. The steps are those of Query, and asking is awaited."""
+
+    __slots__ = ()
+    _loop = "async for row in"
+
+    @overload
+    def select(self, shape: type[S], /) -> AsyncQuery[S]: ...
+    @overload
+    def select(self, /, *columns: Expression[object], **named: Expression[object]) -> AsyncQuery[Row]: ...
+    def select(self, /, *columns: object, **named: Expression[object]) -> object:
+        """Say what each row of the answer has: a model, or columns and name=calculation.
+
+        With a total such as sum() or count(), the other columns are the groups.
+        """
+        return self._select(*columns, **named)
+
+    def with_columns(self, /, **named: Expression[object]) -> AsyncQuery[Row]:
+        """Keep every column and add these. One with the name of another takes its place."""
+        return cast("AsyncQuery[Row]", self._with_columns(**named))
+
+    @overload
+    def join(self, other: AsyncQuery[O_], on: Expression[bool | None] | str, how: Few) -> Self: ...
+    @overload
+    def join(self, other: AsyncQuery[O_], on: Expression[bool | None] | str, how: Many = "inner") -> AsyncQuery[Row]: ...
+    def join(self, other: AsyncQuery[O_], on: Expression[bool | None] | str, how: str = "inner") -> object:
+        """Match rows with another query, by a condition or by the name of a column that both have.
+
+        inner keeps the rows with a match, left also those of this side without one, right those of the other
+        and full those of both. semi keeps the rows of this side that have a match, and anti those that don't.
+        """
+        return self._join(other, on, how)
+
+    def explode(self, column: Expression[object]) -> AsyncQuery[Row]:
+        """One row for each item of a list, which takes the place of the list. An empty list gives no row."""
+        return cast("AsyncQuery[Row]", self._explode(column))
+
+    if not TYPE_CHECKING:
+        def __iter__(self):
+            raise QueryError("This query comes from an AsyncDatabase. Write async for row in query, or await query.collect().")
+
+    def collect(self) -> Wait[list[R]]:
+        """All rows, in memory. For many of them write async for row in query."""
+        return self._collect()
+
+    def __aiter__(self) -> AsyncIterator[R]:
+        """One row after another, for answers of any size. It reads one part at a time."""
+        # Checked here and not at the first row, so that an error is on the line of the loop.
+        parts = self._row_parts()
+
+        async def rows() -> AsyncIterator[R]:
+            while (part := await parts.next()) is not None:
+                for row in part:
+                    yield row
+
+        return rows()
+
+    def first(self) -> Wait[R | None]:
+        """The first row, or None."""
+        return self._first()
+
+    def count(self) -> Wait[int]:
+        """How many rows."""
+        return self._count()
+
+    def explain(self) -> Wait[str]:
+        """What the server will read and do, without doing it."""
+        return self._explain()
+
+    def show(self, n: int = 20) -> Wait[None]:
+        """Print the first rows as a table."""
+        return self._show(n)
+
+    def to_arrow(self) -> Wait[pyarrow.Table]:
+        """All rows as an Arrow table. Needs pyarrow."""
+        return self._to_arrow()
+
+    def to_pandas(self) -> Wait[pandas.DataFrame]:
+        """All rows as a pandas data frame. Needs pandas."""
+        return self._to_pandas()
+
+    def to_polars(self) -> Wait[polars.DataFrame]:
+        """All rows as a Polars data frame. Needs polars."""
+        return self._to_polars()
+
+    def save(self, name: str, mode: SaveMode = "create", *, job: str | None = None) -> Wait[int]:
+        """Write the rows to a table inside the database, in one commit, and return how many.
+
+        create needs a new name. replace, append and merge change the table: merge replaces the rows with the
+        same key and adds the others. A job that already finished does nothing when it is repeated.
+        """
+        return self._save(name, mode, job)
+
+    def stream(self, *, batch_rows: int = 64, prefetch_batches: int = 1, drop_last: bool = False,
+               snapshot: str | None = None, shard: int = 0) -> AsyncBatchStream[list[R]]:
+        """Batches of one size, for training. Use it in an async with block. For plain rows write async for row in query."""
+        from .stream import AsyncBatchStream
+
+        return self._stream(AsyncBatchStream, "stream()", "rows", batch_rows, prefetch_batches, drop_last, snapshot, shard)
+
+    def stream_arrow(self, *, batch_rows: int = 64, prefetch_batches: int = 1, drop_last: bool = False,
+                     snapshot: str | None = None, shard: int = 0) -> AsyncBatchStream[pyarrow.RecordBatch]:
+        """The same batches as Arrow record batches. Needs pyarrow."""
+        from .stream import AsyncBatchStream
+
+        return self._stream(AsyncBatchStream, "stream_arrow()", "arrow", batch_rows, prefetch_batches, drop_last, snapshot, shard)
+
+    def stream_snapshot(self, *, shards: int) -> AsyncStreamSnapshot:
+        """One moment of this query, for several streams that each read a part of it."""
+        from .stream import AsyncStreamSnapshot
+
+        return self._stream_snapshot(AsyncStreamSnapshot, shards)
+
+
+Query._question = Query
+AsyncQuery._question = AsyncQuery
 
 
 class _Pair:
@@ -609,7 +820,7 @@ class _Pair:
 
     __slots__ = ("do", "how", "on", "other")
 
-    def __init__(self, do: str, other: Query[object], on: Wire | None = None, how: str = "") -> None:
+    def __init__(self, do: str, other: _Steps[Any], on: Wire | None = None, how: str = "") -> None:
         self.do = do
         self.other = other
         self.on = on
@@ -617,4 +828,5 @@ class _Pair:
 
 
 if not TYPE_CHECKING:
-    on_user_line(Query)
+    for _kind in (_Steps, Query, AsyncQuery):
+        on_user_line(_kind)

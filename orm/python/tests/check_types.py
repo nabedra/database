@@ -16,7 +16,7 @@ import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
-FILES = [HERE / "typing" / "cases.py", HERE / "plan_queries.py", HERE / "plan_tpch.py"]
+FILES = [HERE / "typing" / "cases.py", HERE / "typing" / "async_cases.py", HERE / "plan_queries.py", HERE / "plan_tpch.py"]
 
 
 def tool(name: str) -> str:

@@ -54,7 +54,7 @@ interface ConnectionOptions {
   timeout?: number
   caFile?: string | null
   database?: string | null
-  /** Resend a failed read up to this many times (0 to 10). Mutations are never resent. */
+  /** Resend a failed read up to this many times (0 to 10). */
   readRetries?: number
   /** Agent for exchanges that pass none. Default: a keep-alive agent; false opens one connection per call. */
   agent?: http.Agent | false
@@ -68,11 +68,17 @@ interface ExchangeOptions {
   maxBytes?: number
   deadline?: number
   agent?: http.Agent
+  /** Called when the request may have reached the server. */
+  onSent?: () => void
+  /** For what has to be sent also when the caller gave up, such as closing a stream. */
+  always?: boolean
   readResponse?: (response: http.IncomingMessage) => Promise<Buffer>
 }
 
 const maxBody = 8 * 1024 * 1024
 const maxIdleSockets = 4
+// A machine takes 64 requests at once from all its programs, and drops connections when more than 24 begin together.
+const maxSockets = 24
 // Below the server's 30 s idle bound for kept-alive API connections. A connection the server
 // closed earlier (a full listener evicts its oldest idle connection) leaves the free pool on close.
 const idleSocketMs = 25_000
@@ -457,8 +463,36 @@ export function exchangeMayHaveSent(error: unknown): boolean {
   return error instanceof NabedraError && sentFailures.has(error)
 }
 
+/** Wait, or stop at once with the reason of the signal. */
+export function pause(milliseconds: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(signal.reason)
+    const stop = () => {
+      clearTimeout(timer)
+      reject(signal!.reason)
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", stop)
+      resolve()
+    }, milliseconds)
+    signal?.addEventListener("abort", stop, { once: true })
+  })
+}
+
+/** Wait for work that others wait for too. A signal ends only this wait. */
+export function until<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (signal === undefined) return work
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) return reject(signal.reason)
+    const stop = () => reject(signal.reason)
+    signal.addEventListener("abort", stop, { once: true })
+    work.then(resolve, reject).finally(() => signal.removeEventListener("abort", stop))
+  })
+}
+
 export class Transport {
   readonly timeout: number
+  readonly signal?: AbortSignal
   readonly #readRetries: number
   readonly #url: URL
   readonly #path: string
@@ -467,7 +501,22 @@ export class Transport {
   readonly #tls?: tls.SecureContext
   readonly #agent: http.Agent | false
 
-  constructor(url: string | null | undefined, token: string | null | undefined, options: ConnectionOptions = {}) {
+  constructor(url: string | null | undefined, token: string | null | undefined, options?: ConnectionOptions)
+  /** The same transport and connections, for requests that end with a signal. */
+  constructor(shared: Transport, signal: AbortSignal)
+  constructor(url: string | Transport | null | undefined, token: string | AbortSignal | null | undefined, options: ConnectionOptions = {}) {
+    if (url instanceof Transport) {
+      this.#url = url.#url
+      this.#path = url.#path
+      this.#token = url.#token
+      this.#database = url.#database
+      this.#tls = url.#tls
+      this.#agent = url.#agent
+      this.#readRetries = url.#readRetries
+      this.timeout = url.timeout
+      this.signal = token as AbortSignal
+      return
+    }
     try {
       if (typeof url !== "string" || !/^https?:\/\/[^/]/i.test(url) || /[^\x21-\x7e]|[?#\\]/.test(url)) {
         throw new TypeError()
@@ -516,7 +565,7 @@ export class Transport {
     this.#database = database
     this.timeout = timeout
     // Reused sockets never carry a retry: a failed exchange destroys its socket and surfaces as before.
-    this.#agent = agent ?? this.createAgent({ maxFreeSockets: maxIdleSockets }, idleSocketMs)
+    this.#agent = agent ?? this.createAgent({ maxSockets, maxFreeSockets: maxIdleSockets }, idleSocketMs)
   }
 
   // `idleMs` limits only sockets waiting in the free pool. Node's agent `timeout` option would also
@@ -544,7 +593,9 @@ export class Transport {
     if (token === null && options.authorization === undefined) {
       throw new AuthenticationError("Set NABEDRA_TOKEN or pass token before making a request")
     }
-    const { body, timeout = this.timeout, maxBytes = maxBody, deadline, agent, readResponse } = options
+    const { body, timeout = this.timeout, maxBytes = maxBody, deadline, agent, readResponse, onSent } = options
+    const signal = options.always ? undefined : this.signal
+    signal?.throwIfAborted()
     const deadlineBudget = deadline === undefined ? Infinity : deadline - performance.now() / 1000
     if (deadlineBudget <= 0) throw new TransportError("HTTP deadline expired before sending")
     const headers = {
@@ -554,6 +605,7 @@ export class Transport {
       Authorization: options.authorization ?? "Bearer " + token,
     }
     const path = this.#path + route
+    const using = agent ?? this.#agent
     const request = this.#url.protocol === "https:" ? https.request : http.request
     const security = this.#url.protocol === "https:"
       ? { secureContext: this.#tls, rejectUnauthorized: true }
@@ -563,6 +615,7 @@ export class Transport {
       const milliseconds = (seconds: number) => Math.min(maxTimerMs, Math.max(1, Math.ceil(seconds * 1000)))
       let statusCode: number | null = null
       let mayHaveSent = false
+      let hasSocket = false
       let completed = false
       let connectionTimer: NodeJS.Timeout
       let deadlineTimer: NodeJS.Timeout | undefined
@@ -570,6 +623,14 @@ export class Transport {
         completed = true
         clearTimeout(connectionTimer)
         clearTimeout(deadlineTimer)
+        signal?.removeEventListener("abort", stop)
+      }
+      const stop = () => {
+        if (completed) return
+        finish()
+        if (mayHaveSent) onSent?.()
+        reject(signal!.reason)
+        req.destroy()
       }
       const fail = (error: NabedraError) => {
         if (completed) return
@@ -577,7 +638,7 @@ export class Transport {
         if (mayHaveSent) sentFailures.add(error)
         reject(error)
       }
-      const req = request(this.#url, { method, path, headers, agent: agent ?? this.#agent, ...security }, (response) => {
+      const req = request(this.#url, { method, path, headers, agent: using, ...security }, (response) => {
         mayHaveSent = true
         statusCode = response.statusCode ?? null
         const read = readResponse ?? ((message) => readBoundedResponse(message, maxBytes))
@@ -603,13 +664,19 @@ export class Transport {
       })
       const expire = () => {
         if (completed) return
-        fail(new TransportError("Response lost during HTTP I/O", { statusCode }))
+        fail(hasSocket ? new TransportError("Response lost during HTTP I/O", { statusCode })
+          : new TransportError(`Nothing was sent. All ${using === false ? 1 : using.maxSockets} connections were busy for ${Math.min(timeout, deadlineBudget)} seconds. Ask for less at once, or open the database with a longer timeout`, { outcome: "not_applied" }))
         req.destroy()
       }
+      signal?.addEventListener("abort", stop, { once: true })
       connectionTimer = setTimeout(expire, milliseconds(Math.min(timeout, deadlineBudget)))
       if (deadline !== undefined) deadlineTimer = setTimeout(expire, milliseconds(deadlineBudget))
       req.setTimeout(milliseconds(timeout), expire)
       req.on("socket", (socket) => {
+        if (completed) return
+        hasSocket = true
+        clearTimeout(connectionTimer)
+        connectionTimer = setTimeout(expire, milliseconds(Math.min(timeout, deadlineBudget)))
         const markConnected = () => {
           mayHaveSent = true
           clearTimeout(connectionTimer)
@@ -653,13 +720,21 @@ export class Transport {
       return new kind(message, { requestId, statusCode })
     }
     let response: HttpResponse
+    let sent = false
     try {
       response = await this.exchange(method, route, {
         body,
         headers: { "Content-Type": "application/json", Accept: "application/json" },
-        timeout,
+        timeout, onSent: () => { sent = true },
       })
     } catch (error) {
+      if (this.signal?.aborted && error === this.signal.reason) {
+        if (!mutation || !sent) throw error
+        const unknown = failure("It was cancelled after it was sent, so it may have been saved", null)
+        unknown.cause = error
+        throw unknown
+      }
+      if (error instanceof TransportError && error.outcome === "not_applied") throw error
       if (!(error instanceof ProtocolError || error instanceof TransportError)) throw error
       const lost = error instanceof TransportError
       throw failure(lost ? (mutation ? lostChange : lostRead) : error.message, error.statusCode, lost)
@@ -713,8 +788,8 @@ export class Transport {
       } catch (error) {
         const delay = Math.random() * Math.min(retryCapSeconds, retryBaseSeconds * 2 ** attempt)
         end ??= performance.now() / 1000 + this.timeout
-        if (!retryableRead(error) || attempt === this.#readRetries || performance.now() / 1000 + delay >= end) throw error
-        await new Promise(resolve => setTimeout(resolve, delay * 1000))
+        if (this.signal?.aborted || !retryableRead(error) || attempt === this.#readRetries || performance.now() / 1000 + delay >= end) throw error
+        await pause(delay * 1000, this.signal)
         if (performance.now() / 1000 >= end) throw error
       }
     }
@@ -722,12 +797,28 @@ export class Transport {
 
   async #change<T>(operation: string, payload: JsonObject, decode?: (data: unknown) => T): Promise<T> {
     let requestId = randomUUID(), stops = 0, end: number | undefined
+    let uncertain: UnknownOutcomeError | undefined
+    let delay = 0
     for (let attempt = 0; ; ++attempt) {
       try {
+        if (attempt) await pause(delay * 1000, this.signal)
         return await this.#requestOnce(operation, payload, decode, undefined, requestId)
       } catch (error) {
-        if (error instanceof NabedraError && error.code === "interrupted") requestId = randomUUID()
-        else if (!longChanges.has(operation) || !(error instanceof UnknownOutcomeError)) throw error
+        if (this.signal?.aborted) {
+          if (uncertain && error === this.signal.reason) {
+            uncertain.cause = error
+            throw uncertain
+          }
+          throw error
+        }
+        if (error instanceof NabedraError && error.code === "interrupted" && error.outcome === "not_applied") {
+          requestId = randomUUID()
+          uncertain = undefined
+        } else if (longChanges.has(operation) && error instanceof UnknownOutcomeError) {
+          uncertain = error
+        } else if (uncertain && error instanceof TransportError) {
+          throw uncertain
+        } else throw error
         // The beginning of an answer says that somebody did the work until then.
         const began = (error as NabedraError).statusCode === 200
         if (began) stops++
@@ -735,9 +826,8 @@ export class Transport {
           end = performance.now() / 1000 + Math.max(this.timeout, takeoverSeconds)
           attempt = 0
         }
-        const delay = Math.random() * Math.min(retryCapSeconds, retryBaseSeconds * 2 ** attempt)
+        delay = Math.random() * Math.min(retryCapSeconds, retryBaseSeconds * 2 ** attempt)
         if (stops > mostStops || performance.now() / 1000 + delay >= end) throw error
-        await new Promise(resolve => setTimeout(resolve, delay * 1000))
       }
     }
   }
@@ -790,7 +880,7 @@ export class Transport {
       body: operationBody("query.collect", payload, requestId),
       headers: { "Content-Type": "application/json", Accept: "application/vnd.apache.arrow.stream, application/json" },
     }).catch((error: unknown) => {
-      if (!(error instanceof TransportError)) throw error
+      if (this.signal?.aborted || !(error instanceof TransportError) || error.outcome === "not_applied") throw error
       throw new TransportError(lostRead, { requestId, statusCode: error.statusCode })
     })
     const failure = (message: string): NabedraError => new ProtocolError(message, { requestId, statusCode: status })

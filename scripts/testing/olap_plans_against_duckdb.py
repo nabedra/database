@@ -40,6 +40,7 @@ import plan_vectors  # noqa: E402
 from nabedra import (  # noqa: E402
     Column, Database, Model, buckets, col, column, concat, count, dense_rank, greatest, rank, row_number, when,
 )
+from nabedra._run import run  # noqa: E402
 from nabedra.errors import NabedraError, OverloadedError  # noqa: E402
 from olap_plans import SQL, difference, kind  # noqa: E402
 
@@ -255,7 +256,7 @@ class OneColumn:
         return plan
 
     def send(self, operation: str) -> Any:
-        return self.query._db._send(operation, {"plan": self._plan()}, lambda data: data)
+        return run(self.query._db._send(operation, {"plan": self._plan()}, lambda data: data))
 
     def count(self) -> int:
         return int(self.send("query.count"))

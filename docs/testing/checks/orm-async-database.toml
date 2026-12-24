@@ -1,0 +1,18 @@
+id = "orm-async-database"
+module = "orm-python"
+kinds = ["R"]
+guarantees = []
+tiers = ["weekly"]
+# A thousand requests at once and cancelled ones, with asyncio and uvloop, and the time of small reads.
+command = ["bash", "-euc", '''
+target=${CARGO_TARGET_DIR:-server/target}
+cargo build --locked --release --manifest-path server/Cargo.toml --bin nabedra-db
+work=$(mktemp -d)
+python3 -m venv "$work/python"
+"$work/python/bin/pip" install --quiet uvloop
+"$work/python/bin/python" scripts/testing/realenv/async_database.py --binary "$target/release/nabedra-db" --directory "$work/run" --uvloop --reads 10000 --compare e3aaeaee
+''']
+cwd = "."
+timeout_s = 5400
+result_parser = "exit-code"
+env = { CARGO_PROFILE_RELEASE_LTO = "off", CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "16" }

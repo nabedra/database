@@ -159,6 +159,9 @@ class StreamingTests(unittest.TestCase):
             self.assertEqual(list(stream), [])
             stream.close()
 
+        # A stream isn't sent twice, so it looks the name up each time before it starts.
+        self.assertEqual([call[1] for call in fixture.calls if 'batches' not in call[1] and call[0] == 'POST'],
+                         ['/v1/operations', '/v1/stream-snapshots'] + ['/v1/operations', '/v1/streams'])
         caps, snapshot, stream_caps, open_call, batch, close, close_snapshot = fixture.stream_calls()
         self.assertEqual(
             [event[1] for event in [caps, snapshot, stream_caps, open_call]],

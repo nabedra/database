@@ -174,9 +174,6 @@ class Journey(unittest.TestCase):
         with self.assertRaises(NotFoundError):
             orders.count()
 
-        orders.stream()  # A stream isn't sent twice, so it looks the name up before it starts.
-        self.assertEqual(self.server.seen[-1], ("table.describe", {"name": "orders"}))
-
         self.answers["query.count"] = 1
         extra = [["note", "text?"], *reversed(COLUMNS)]
         self.answers["table.describe"] = table("orders", extra)

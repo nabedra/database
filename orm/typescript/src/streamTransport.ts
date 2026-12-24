@@ -1,5 +1,4 @@
 import type { IncomingMessage } from 'node:http'
-import { setTimeout as sleep } from 'node:timers/promises'
 
 import {
   LimitExceededError, OverloadedError, ProtocolError, StorageError,
@@ -7,7 +6,7 @@ import {
   StreamUnsupportedError, TransportError, ValidationError,
 } from './errors.js'
 import {
-  encodeJson, errorMappings, hasFields, serverError, isJsonObject, parseJson, type JsonObject, type Transport,
+  encodeJson, errorMappings, hasFields, serverError, isJsonObject, parseJson, pause, type JsonObject, type Transport,
 } from './transport.js'
 
 const requestBytes = 128 * 1024
@@ -85,7 +84,7 @@ export class StreamChannel {
       let hint = 0
       try {
         const { status, headers: responseHeaders, body: raw } = await this.#transport.exchange(method, route, {
-          body, headers, timeout: remaining, agent: this.#agent,
+          body, headers, timeout: remaining, agent: this.#agent, always: cleanup,
           readResponse: response => {
             const accepted = expected.includes(response.statusCode ?? 0)
             return readBody(response, accepted ? maxBytes : controlBytes, accepted, requestId)
@@ -102,14 +101,14 @@ export class StreamChannel {
         }
         raiseResponseError(status, contentType, raw, requestId)
       } catch (error) {
-        if (error instanceof ProtocolError) this.close()
+        if (error instanceof ProtocolError || this.#transport.signal?.aborted) this.close()
         if (!(error instanceof TransportError || error instanceof OverloadedError || error instanceof StorageError)) {
           throw error
         }
         if (error instanceof TransportError) this.close()
         const delay = Math.max(hint, backoff)
         if (attempt >= attemptLimit || delay >= deadline - performance.now() / 1000) throw error
-        await sleep(delay * 1000)
+        await pause(delay * 1000, cleanup ? undefined : this.#transport.signal)
         remaining = deadline - performance.now() / 1000
         if (remaining <= 0) throw error
         backoff = Math.min(2 * backoff, maxBackoff)

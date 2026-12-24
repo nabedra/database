@@ -10,7 +10,9 @@ TypeScript. You pick one of three engines when you build the server:
 - **Cache** is an in-memory key-value store that speaks RESP2, the Redis wire
   protocol.
 
-To run the database, start with the [server guide](server/README.md). For
+New here? Start with [your first query](docs/guides/first-query.md). The
+other [guides](docs/guides/README.md) go on from there, also for people who
+come from PySpark. To run the database for others, read the [server guide](server/README.md). For
 client code, see the [Python guide](orm/python/README.md) or the
 [TypeScript guide](orm/typescript/README.md). If you'd rather learn by
 building something, the [task tracker tutorial](server/TUTORIAL.md) walks

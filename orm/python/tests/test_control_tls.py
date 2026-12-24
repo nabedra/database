@@ -13,6 +13,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 from nabedra._control_transport import _ControlTransport
+from nabedra._run import run
 from nabedra.client import _Transport
 from nabedra.errors import TransportError, UnknownOutcomeError
 
@@ -83,7 +84,7 @@ class TransportTLSTests(unittest.TestCase):
                 url = f'https://127.0.0.1:{server.server_port}/data/'
                 trusted = _Transport(url, 'test-token', ca_file=str(material.ca_cert), timeout=2)
                 self.assertEqual(server.seen, [], 'constructing a client must not send a request')
-                self.assertIsNone(trusted.request('table.insert', {'row': {'id': 'alice'}}))
+                self.assertIsNone(run(trusted.request('table.insert', {'row': {'id': 'alice'}})))
                 self.assertEqual(server.seen[0][0], '/data/v1/operations')
                 self.assertEqual(server.seen[0][1]['payload'], {'row': {'id': 'alice'}})
 
@@ -94,11 +95,11 @@ class TransportTLSTests(unittest.TestCase):
                     with self.subTest(operation=operation):
                         server.handshake_rejected.clear()
                         with self.assertRaises(expected) as caught:
-                            untrusted.request(operation, {})
+                            run(untrusted.request(operation, {}))
                         self.assertIs(type(caught.exception), expected)
                         self.assertTrue(server.handshake_rejected.wait(2))
                         self.assertEqual(len(server.seen), 1, 'untrusted call delivered HTTP data')
-                self.assertIsNone(trusted.request('table.get', {'key': 'alice'}))
+                self.assertIsNone(run(trusted.request('table.get', {'key': 'alice'})))
                 self.assertEqual(len(server.seen), 2)
                 self.assertFalse(server.handler_failed)
             finally:
