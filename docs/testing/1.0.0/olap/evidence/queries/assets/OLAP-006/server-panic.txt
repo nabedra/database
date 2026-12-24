@@ -1,0 +1,9 @@
+# The server's log while findings.py ran the two nan-in-over programs (1 worker, then a worker of 3).
+thread 'tokio-rt-worker'  panicked at src/engine/plan/tree.rs:451:33:
+each came from a column
+thread 'tokio-rt-worker'  panicked at src/engine/plan/tree.rs:451:33:
+each came from a column
+thread 'tokio-rt-worker'  panicked at src/engine/plan/tree.rs:451:33:
+each came from a column
+thread 'tokio-rt-worker'  panicked at src/engine/plan/tree.rs:451:33:
+each came from a column

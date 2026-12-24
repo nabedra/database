@@ -1,0 +1,53 @@
+Differences in float totals, decided by the exact value of every row (adjudicate.py, running.py).
+"set:query" is the data set and the number of the query. A count is the rows that equal the exact value
+within 1 part in 10^12. Where the whole is less than the rows of the answer, the rest had no row with the
+same key in the listed inputs, because DuckDB differs from the others in a column that is part of it.
+
+set:query  total                    ours exact       DuckDB exact   PySpark exact
+18:140     stddev                   61372/61372      58374          58374
+21:236     stddev over window       375/375          371            371
+49:247     correlation, running     122731/122731    122597         122369
+69:196     correlation              8993/8993        2535/9332      8932/8993
+101:147    avg, running             156367/156367    155079         155079
+134:25     avg                      2092/2092        2127/2130      2089/2092
+141:118    avg over window          280/280          256            256
+153:124    sum                      10629/10629      10594          10595
+153:229    correlation, running     300459/300459    300208         300348
+166:168    stddev                   2556/2556        2476           2476
+166:220    stddev                   12684/12684      11715          11715
+179:233    correlation, 7 rows      268366/268366    251252         267254
+196:142    correlation              30/30            20             26
+
+171:95   correlation over 7 rows, 11369 rows: ours and PySpark differ in 65, by at most 3 parts in 10^11.
+         Ours is the exact value in 58 of them and PySpark's in none. In the other 7, DuckDB, whose rows
+         the exact value is made from, has other inputs than PySpark.
+192:73   running correlation, 1 row: ours is the exact value to 2.4 parts in 10^15, PySpark's is off by 2
+         parts in 10^12.
+
+75:203   correlation, rows with equal order keys: ours 174883/174883, DuckDB 174792, PySpark 173753.
+75:151   stddev of huge values: ours 174883/174883 is the exact value. PySpark answered Infinity.
+
+Errors "the result of <total> does not fit its type". adjudicate.py works the total out exactly for every
+row: the value is beyond the largest float in the rows listed, so no float can hold it. PySpark and DuckDB
+answer Infinity.
+101:11   225 of 2034 rows
+18:31    39 of 1032 rows
+18:125   21 of 6003 rows
+127:155  1 of 313 rows
+
+Totals that ask for an error bound.
+9:222    percentile(error=0.01): the largest distance from the exact rank is 0.68%.
+168:238  count_distinct(error=0.05): 1334, PySpark 1331. A small case: ours 65, the exact count 64.
+142:55   count_distinct(error=0.01): 4027, PySpark 4017. A small case: ours 513, the exact count 512.
+
+2:37     avg over the last 3 rows of a float32: ours is the exact value on all 17789 rows (worked out in Python
+         with the order key that the server and PySpark give). PySpark is off by up to 3e36. adjudicate.py
+         orders by DuckDB's key, which differs on 326 rows with blanks in a date text, so its counts for
+         this case (ours 17251) are not used.
+169:87   sum, running: ours 939/939, DuckDB 929, PySpark 929.
+197:202  correlation over (sk, z): ours 24555/24555 is the exact value.
+198:19   correlation, running: ours 313/313, DuckDB 202, PySpark 235.
+125:210  stddev, running, huge values: ours 665/665, DuckDB 649, PySpark 649.
+23:208   sum over a group: ours 2075/2075, DuckDB 2046, PySpark 2046.
+131:215  percentile(1.0, error=0.05): in all 42 groups ours is within 1.92% of the largest value.
+150:234  count_distinct(error=0.01): ours 1560, the exact count 1557.

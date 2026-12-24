@@ -1,0 +1,497 @@
+{
+ "jobs": 24,
+ "queries": 50000,
+ "failures": 423,
+ "seconds": 73715,
+ "server_starts": 50424,
+ "datasets": 200,
+ "datasets_missing": [],
+ "rows": [
+  0,
+  1000000,
+  8644202
+ ],
+ "empty_sets": 8,
+ "verdicts": {
+  "same": 45768,
+  "pyspark_holds": 3257,
+  "wrong_values": 144,
+  "same_error": 164,
+  "wrong_error": 258,
+  "pyspark_holds_duck_error": 154,
+  "within_the_rules": 199,
+  "varies_error": 3,
+  "wrong_rows": 10,
+  "pyspark_decimal_bug": 7,
+  "error_as_pyspark": 29,
+  "wrong_error_pyspark": 3,
+  "wrong_no_error": 4,
+  "spark_died": 1,
+  "spark_too_slow": 1,
+  "wrong_order": 1
+ },
+ "coverage": {
+  "operators": {
+   "of": 135,
+   "least": [
+    [
+     3083,
+     "avg"
+    ],
+    [
+     3141,
+     "sum"
+    ],
+    [
+     3143,
+     "correlation"
+    ],
+    [
+     3165,
+     "all"
+    ],
+    [
+     3170,
+     "stddev"
+    ],
+    [
+     3177,
+     "percentile"
+    ],
+    [
+     3191,
+     "any"
+    ],
+    [
+     3191,
+     "to_list"
+    ],
+    [
+     3233,
+     "variance"
+    ],
+    [
+     3299,
+     "div"
+    ],
+    [
+     3317,
+     "count_distinct"
+    ],
+    [
+     3336,
+     "floordiv"
+    ]
+   ],
+   "under_100": 0,
+   "median": 3700
+  },
+  "types": {
+   "of": 14,
+   "least": [
+    [
+     8152,
+     "rec"
+    ],
+    [
+     9172,
+     "bytes"
+    ],
+    [
+     13077,
+     "float32"
+    ],
+    [
+     18395,
+     "int16"
+    ],
+    [
+     18813,
+     "int8"
+    ],
+    [
+     23382,
+     "list"
+    ],
+    [
+     25042,
+     "int32"
+    ],
+    [
+     32049,
+     "dec"
+    ],
+    [
+     33828,
+     "date"
+    ],
+    [
+     35865,
+     "ts"
+    ],
+    [
+     39941,
+     "float64"
+    ],
+    [
+     44870,
+     "bool"
+    ]
+   ],
+   "under_100": 0,
+   "median": 32049
+  },
+  "pairs": {
+   "of": 9045,
+   "least": [
+    [
+     118,
+     "buckets|union"
+    ],
+    [
+     119,
+     "row_number|union"
+    ],
+    [
+     133,
+     "next|union"
+    ],
+    [
+     134,
+     "previous|union"
+    ],
+    [
+     139,
+     "buckets|explode"
+    ],
+    [
+     140,
+     "last|union"
+    ],
+    [
+     146,
+     "first|union"
+    ],
+    [
+     149,
+     "explode|row_number"
+    ],
+    [
+     155,
+     "explode|last"
+    ],
+    [
+     172,
+     "avg|pow"
+    ],
+    [
+     175,
+     "explode|next"
+    ],
+    [
+     187,
+     "avg|exp"
+    ]
+   ],
+   "under_100": 0,
+   "median": 358
+  }
+ },
+ "varies": 3,
+ "first_varies": [
+  {
+   "dataset": 18,
+   "query": 66,
+   "orm": "db.table(Fact).where(col.s.starts_with(col.s)).with_columns(c1=col.at.in_zone(\"Australia/Lord_Howe\").day(), c2=col.atx.format('yyyy-MM-dd'), c3=col.b.to_decimal(25, 10)).join(db.table(Dim), on=(col.k == col.dk), how='right').explode(col.tags).with_columns(c4=col.c2.slice(7, 2).repeat(2), dt=col.c1.to_text()).distinct().select(col.id, col.k, col.sk, col.a, col.b, col.c, col.e, col.w, col.x, col.f, col.g, col.h, col.m, col.n, col.big, col.s, col.num, col.dt, col.z, col.day, col.dayx, col.at, col.atx, col.raw, col.tags, col.c1, col.c2, col.c3, col.did, col.dk, col.dsk, col.label, col.dval, col.dday, col.c4).order_by(col.dayx.desc(), col.id, col.k, col.sk.desc(), col.a, col.b.desc(), col.c, col.e, col.w, col.x, col.f.desc(), col.g, col.h, col.m, col.n, col.big, col.s, col.num.desc(), col.dt, col.z.desc(), col.day, col.dayx, col.at.desc(), col.atx.desc(), col.raw, col.tags, col.c1, col.c2, col.c3, col.did, col.dk, col.dsk.desc(), col.label.desc(), col.dval.desc(), col.dday.desc(), col.c4.desc()).limit(238).collect()",
+   "differs": {
+    "3-first": [
+     "error",
+     "StorageError: read result unavailable"
+    ],
+    "3-again": [
+     "error",
+     "StorageError: read result unavailable"
+    ]
+   }
+  },
+  {
+   "dataset": 125,
+   "query": 192,
+   "orm": "db.table(Fact).with_columns(c1=col.id.exp(), c2=col.num.starts_with('bar')).join(db.table(Dim), on=(col.k == col.dk), how='right').with_columns(c3=col.atx.hour().abs(), c4=col.s.find('é'), c5=col.at.hour()).with_columns(w1=rank().over(order_by=[col.label]), w2=col.atx.to_list().over()).with_columns(c6=(col.sk.contains('a') & col.c2), c7=col.f.exp(), c8=col.k.log10()).where((col.label >= col.dsk.slice(0, 4))).to_arrow()",
+   "differs": {
+    "3-first": [
+     "error",
+     "TransportError: Response lost during HTTP I/O"
+    ]
+   }
+  },
+  {
+   "dataset": 166,
+   "query": 71,
+   "orm": "db.table(Fact).with_columns(c1=col.dt.slice(4, 2).sha256(), c2=(col.id * (-89)).ln(), c3=col.h.to_float().sin()).join(db.table(Dim), on=(col.k == col.dk), how='right').with_columns(w1=buckets(2).over(col.c, order_by=[col.b.asc(nulls_first=True), col.id, col.did]), w2=col.x.next(5).over(order_by=[col.e, col.id, col.did]), w3=col.k.stddev().over(col.c, order_by=[col.b, col.id, col.did])).with_columns(c4=col.f.to_float(), c5=col.did.sign(), c6=(~col.z.null_if(False))).order_by(col.c5.asc(nulls_first=True), col.id, col.did).limit(1330).to_arrow()",
+   "differs": {
+    "3-first": [
+     "error",
+     "StorageError: read result unavailable"
+    ]
+   }
+  }
+ ],
+ "failures_listed": 423,
+ "broken_sets": [],
+ "causes": {
+  "PySpark's own bug: abs and negation of a 38 digit decimal fail in 4.3": {
+   "queries": 1,
+   "first": {
+    "dataset": 150,
+    "query": 76,
+    "verdict": "wrong_no_error",
+    "orm": "db.table(Fact).with_columns(c1=col.sk.replace_matches('x$', ' '), c2=col.rec.field(\"q\").ln(), c3=col.at.day_of_year(), c4=col.sk.to_date(errors=\"null\")).with_columns(c5=col.atx.months_until(datetime(2015, 7, 29, 18, 13, 2, 0, tzinfo=timezone.utc)).ceil(), c6=(col.big.abs() - Decimal(\"0\")), c7=col.day.month().abs()).where(col.day.between(date(1970, 1, 1), date(9999, 12, 31)), col.num.replace(col.dt, col.sk).same_as(col.num)).order_by(col.day.fill_null(date(1, 1, 1)).quarter().asc(nulls_first=True), col.id.desc()).limit(5).to_arrow()",
+    "why": "{'spark': 'ArithmeticException: [NUMERIC_VALUE_OUT_OF_RANGE.WITHOUT_SUGGESTION]  The 10000000000000000000000000000.0000000000 rounded half up from 10000000000000000000000000000.00000 cannot be represented as Decimal(38, 10). SQLSTATE: 22003', 'duck': None, 'ours': \"[(2113, 3, 'hello-42 world-7', -331, 23, -131, -7, 1697932094, None, -269851.88467048097, -226.0, 6.625, Decimal('-6441.61'), None, Decimal('52.4098550155'), 'ES', '-535', '2028-05-10', True, 2010-01-29, 7470-02-17, datetime(2018-12-11T11:45:04.500000), datetime(6636-03-17T08:41:52), b'A', ('PT', 'x3xe3éCéc_C'), (-5, -15), (('p', 'A'), ('q', -43)), 'hello-42 world-7', None, 345, None, -55447, Decimal('52.409855016'), 1), (2104, 7, 'hot', 127, 36, 76, -4, None, -5715601293133747191, 746948.1360479982, 226.75, None, Decimal('-2694.24'), Decimal('55.3582'), Decimal('-23.4928909024'), 'Ａｂｃ', '12abc', '2026-12-22', False, 2031-01-19, 3476-08-01, None, datetime(2438-04-18T09:18:58), b'yaC', (None,), (), (('p', 'x1'), ('q', -39)), 'hot', None, None, None, -5072, Decimal('23.492890902'), 1), (2102, 32, 'hot', 521, 64, 4, 8, 1101165744, 6718774063676838230, -21911.66869971447, -586.0, None, Decimal('-0.01'), Decimal('-52.0385'), Decimal('-555221.8119923486'), None, '-105', '2035-02-14', True, 2043-03-21, 7320-07-28, datetime(1997-06-21T15:17:04), datetime(2903-10-31T22:03:06), b'x1', ('eyx1x1C2', 'x3xe3éCéc_C'), (9,), (('p', 'rui'), ('q', -15)), 'hot', None, 172, None, -10659, Decimal('555221.811992349'), 3), (2101, 15, 'hot', 867, -36, -16, -4, 2014292623, 71471157093495854, -464627.03355091903, -42.375, -4866.0, Decimal('-7194.96'), Decimal('-99.7264'), Decimal('-768142634237.0712242706'), 'Bob', '213', '2049-05-09', True, 2010-02-01, 6983-07-17, None, datetime(9999-12-31T23:59:59.999999), b'y2', ('azea', 'abc', 'PT'), (), (('p', 'rui'), ('q', -50)), 'hot', None, None, None, -95813, Decimal('768142634237.071224271'), 2), (2098, 21, 'ABC', 459, -70, 106, -5, -761764323, -2708197196386983562, 230977.28728009108, 177.0, -343.5, Decimal('-9638.22'), Decimal('-8.7234'), Decimal('-770159400791.8717847222'), 'Ａｂｃ', '-1', '2007-01-23', True, 2020-02-08, 5444-09-05, datetime(2009-11-28T01:44:08.500000), datetime(0114-11-11T16:26:31), None, ('Ａｂｃ', '  '), (-5,), (('p', 'Aa'), ('q', -49)), 'ABC', None, 332, None, 22808, Decimal('770159400791.871784722'), 2)]\"}"
+   }
+  },
+  "PySpark's own bug: it works a condition out before the types of a union, and shows the value after": {
+   "queries": 1,
+   "first": {
+    "dataset": 168,
+    "query": 136,
+    "verdict": "wrong_values",
+    "orm": "db.table(Fact).with_columns(c1=col.a.ceil().tan(), c2=(col.b.round(2) // 10)).join(db.table(Dim).where((col.dval >= Decimal(\"0\"))), on=(col.id == col.did), how='inner').join(db.table(Dim).select(j_did=col.did, j_dk=col.dk, j_dsk=col.dsk, j_label=col.label, j_dval=col.dval), on=(col.k == col.j_dk), how='right').select(col.j_dval, col.c, col.big, col.e).union(db.table(Fact).select(j_dval=greatest(col.big, Decimal(\"0.0025\"), col.big.round(0)), c=col.c, big=col.big.abs(), e=col.e)).with_columns(c1=(col.c.between(2, 7).null_if((col.j_dval <= col.big)) & ((col.e <= 100) | col.c.same_as(col.e))), c2=col.c.to_timestamp(errors=\"null\").add_seconds(col.c).trunc_time(\"second\"), c3=col.e.ceil()).order_by(col.c2.format('EEE').to_date('dd/MM/yyyy', errors=\"null\"), col.big, col.c2.desc(), col.j_dval, col.c, col.big, col.e, col.c1.desc(), col.c2.desc(), col.c3.desc()).limit(1468, skip=100).to_arrow()",
+    "why": "{'kind': 'values', 'columns': ['c1'], 'shown': ['c1'], 'ours': '[(None), (None), (None), (None), (None)]', 'spark': '[(False), (False), (False), (False), (False)]', 'rows': [1468, 1468, 1468], 'duck_agrees': False, 'duck_error': None}"
+   }
+  },
+  "PySpark's own bug: its Parquet filter on NaN drops the rows that have it": {
+   "queries": 2,
+   "first": {
+    "dataset": 125,
+    "query": 244,
+    "verdict": "wrong_rows",
+    "orm": "db.table(Fact).where(col.h.is_in([float(\"nan\"), 1e+308])).with_columns(c1=col.sk.replace('null', col.s.slice(7, 5).pad_start(8, '')), c2=col.at.in_zone(\"UTC\").add_seconds(col.b).trunc_time(\"second\"), c3=col.num.reverse()).with_columns(c4=col.b.log2(), c5=col.x.to_float(), c6=col.w.between(2, 7)).select(col.z, col.at).union(db.table(Fact).where(col.s.ends_with(',')).select(z=col.z, at=col.at)).to_arrow()",
+    "why": "{'kind': 'rows', 'columns': [], 'shown': [], 'ours': '[(False, datetime(2008-01-27T09:09:41.000001))]', 'spark': '[]', 'rows': [13, 12, 13], 'duck_agrees': True, 'duck_error': None}"
+   }
+  },
+  "PySpark's own: its optimizer drops the inner of two changes of case, and without that rule gives ours": {
+   "queries": 3,
+   "first": {
+    "dataset": 60,
+    "query": 152,
+    "verdict": "wrong_values",
+    "orm": "db.read(FILES[\"fact\"], Fact).with_columns(c1=col.s.upper().lower().replace('abc', '١'), c2=col.dayx.month().round(-2), c3=col.num.pad_start(1, '0'), c4=col.day.last_day().to_timestamp()).with_columns(w1=col.c4.previous().over(col.e, order_by=[col.sk.desc(), col.id])).collect()",
+    "why": "{'kind': 'values', 'columns': ['c1'], 'shown': ['id', 'c1'], 'ours': \"[(15, 'file'), (60, 'strasse')]\", 'spark': \"[(15, 'ﬁle'), (60, 'straße')]\", 'rows': [63, 63, 63], 'duck_agrees': False, 'duck_error': None}"
+   }
+  },
+  "PySpark's own: its optimizer leaves out work, so a bad value there raises nothing": {
+   "queries": 2,
+   "first": {
+    "dataset": 56,
+    "query": 145,
+    "verdict": "wrong_error_pyspark",
+    "orm": "db.table(Fact).with_columns(c1=(col.at.month() <= 0), c2=concat(col.sk, '\\\\', col.dt.pad_start(10, '*')), c3=(when(col.z, col.at).otherwise(datetime(1970, 1, 1, 0, 0, 0, 0, tzinfo=timezone.utc)) != datetime(2000, 2, 29, 23, 59, 59, 999999, tzinfo=timezone.utc)), c4=col.sk.pad_start(3, '0')).with_columns(c5=col.sk.to_timestamp()).select(t1=col.m.avg(), t2=col.h.stddev(), t3=count(), t4=((col.id.min_by(col.id) - col.day.min().month()) - col.c4.to_date().count_distinct())).order_by(col.t3, col.t1.desc()).limit(1000, skip=1).to_arrow()",
+    "why": "{'ours': 'ValidationError: column \"to_date(c4)\": \\'Bob\\' is not a date', 'duck': 'ConversionException: Conversion Error: invalid date field format: \"Bob\", expected format is (YYYY-MM-DD) when casting from source column c4\\n\\nLINE 1: ...(WHERE \"id\" IS NOT NULL) - month(min(\"day\"))) - count(DISTINCT CAST(\"c4\" AS DATE))) AS \"t4\" FROM s2), s4 AS (SELECT * FROM...\\n                                                                          ^^^^^^^^^^^^^^^^^^'}"
+   }
+  },
+  "bytes-to-text": {
+   "queries": 27,
+   "first": {
+    "dataset": 3,
+    "query": 98,
+    "verdict": "wrong_error",
+    "orm": "db.table(Fact).with_columns(c1=col.at.add_seconds(col.c)).select(col.raw, g1=col.at.year().sqrt(), t1=least(col.z, True, True).any(), t2=col.m.sum()).with_columns(c1=col.raw.to_text().replace('bar', \"o'\").extract('x$', group=0)).to_arrow()",
+    "why": "{'ours': 'ValidationError: column \"c1\": \\'a value of bytes\\' is not a text in UTF-8'}"
+   }
+  },
+  "cluster-25-seconds": {
+   "queries": 2,
+   "first": {
+    "dataset": 166,
+    "query": 71,
+    "verdict": "wrong_error",
+    "orm": "db.table(Fact).with_columns(c1=col.dt.slice(4, 2).sha256(), c2=(col.id * (-89)).ln(), c3=col.h.to_float().sin()).join(db.table(Dim), on=(col.k == col.dk), how='right').with_columns(w1=buckets(2).over(col.c, order_by=[col.b.asc(nulls_first=True), col.id, col.did]), w2=col.x.next(5).over(order_by=[col.e, col.id, col.did]), w3=col.k.stddev().over(col.c, order_by=[col.b, col.id, col.did])).with_columns(c4=col.f.to_float(), c5=col.did.sign(), c6=(~col.z.null_if(False))).order_by(col.c5.asc(nulls_first=True), col.id, col.did).limit(1330).to_arrow()",
+    "why": "{'ours': 'StorageError: read result unavailable'}"
+   }
+  },
+  "constant-correlation": {
+   "queries": 2,
+   "first": {
+    "dataset": 142,
+    "query": 174,
+    "verdict": "wrong_values",
+    "orm": "db.table(Fact).with_columns(c1=(-col.a), c2=col.rec.field(\"p\"), c3=col.num.title().reverse(), c4=col.tags.to_text()).with_columns(w1=buckets(1000).over(col.num, col.f, order_by=[col.id.asc(nulls_first=True), col.id]), w2=col.atx.trunc_time(\"minute\").second().correlation(col.h).over(col.e, col.e)).order_by(col.num.desc(), col.c4.desc(nulls_first=True), col.id).limit(704, skip=100).to_arrow()",
+    "why": "{'kind': 'values', 'columns': ['w2'], 'shown': ['id', 'w2'], 'ours': '[(734, nan), (4241, nan), (5222, nan), (174, nan), (211, nan)]', 'spark': '[(734, None), (4241, None), (5222, None), (174, None), (211, None)]', 'rows': [704, 704, 704], 'duck_agrees': False, 'duck_error': None}"
+   }
+  },
+  "documented: a float total beyond a float": {
+   "queries": 26,
+   "first": {
+    "dataset": 76,
+    "query": 198,
+    "verdict": "wrong_error",
+    "orm": "db.table(Fact).with_columns(c1=col.k.ceil(), c2=col.dt.trim()).select(g1=col.day.days_until(col.day.add_days(col.c)), t1=col.f.variance(), t2=col.k.sum()).to_arrow()",
+    "why": "{'ours': 'LimitExceededError: column \"t1\": the result of variance does not fit its type'}"
+   }
+  },
+  "documented: a row over 8 MiB": {
+   "queries": 6,
+   "first": {
+    "dataset": 5,
+    "query": 208,
+    "verdict": "wrong_error",
+    "orm": "db.table(Fact).with_columns(c1=col.at.in_zone(\"Pacific/Auckland\"), c2=col.at.trunc_time(\"hour\"), c3=col.atx.to_date().weekday(), c4=col.day.fill_null(col.day).day_of_year().log2()).select(t1=col.dt.to_list()).to_arrow()",
+    "why": "{'ours': 'LimitExceededError: this part of the result takes more than 8323072 bytes; ask for fewer rows or columns'}"
+   }
+  },
+  "error-before-filter": {
+   "queries": 1,
+   "first": {
+    "dataset": 195,
+    "query": 115,
+    "verdict": "wrong_error",
+    "orm": "db.table(Fact).with_columns(c1=col.num.trim(), c2=(col.e / col.f)).explode(col.tags).with_columns(c3=((col.m / col.e.null_if(0)) / Decimal(\"-1\")).log2(), atx=col.at.add_seconds((-1)), c4=least(when(col.z, col.atx).otherwise(col.atx), col.atx, datetime(2000, 2, 29, 23, 59, 59, 999999, tzinfo=timezone.utc)).day_of_year()).where((col.m.ceil() <= col.nums.list_get(1))).with_columns(c5=least(col.dayx, col.dayx).week().atan2((-1)), x=col.dayx.month()).to_arrow()",
+    "why": "{'ours': 'ValidationError: column \"c2\": division by zero'}"
+   }
+  },
+  "infinite-percentile": {
+   "queries": 6,
+   "first": {
+    "dataset": 169,
+    "query": 78,
+    "verdict": "wrong_values",
+    "orm": "db.table(Fact).with_columns(c1=col.day.week(), c2=col.day.add_months(25)).with_columns(c3=(col.big <= Decimal(\"0.0001\")), c4=col.f.sqrt(), c5=least(col.dt, \"o'\", '-').split('-'), c6=col.at.add_seconds(col.e).hour()).select(g1=col.atx.hour().floor(), g2=col.s.pad_start(5).split('-'), t1=col.h.percentile(0.75), t2=col.atx.to_list()).collect()",
+    "why": "{'kind': 'values', 'columns': ['t1'], 'shown': ['g1', 'g2', 't1'], 'ours': \"[(None, ('tab\\\\ta',), -inf), (1, ('   PT',), -inf), (19, None, -inf), (6, ('  a.c',), -inf)]\", 'spark': \"[(None, ('tab\\\\ta',), nan), (1, ('   PT',), nan), (19, None, nan), (6, ('  a.c',), nan)]\", 'rows': [542, 542, 542], 'duck_agrees': False, 'duck_error': None}"
+   }
+  },
+  "list-nullability-refused": {
+   "queries": 161,
+   "first": {
+    "dataset": 109,
+    "query": 24,
+    "verdict": "wrong_error",
+    "orm": "db.table(Fact).with_columns(c1=col.tags.fill_null(col.dt.split('\\\\')).list_length(), c2=col.rec.field(Rec.q).atan2(col.x), c3=(-col.b), c4=col.f.ln()).where(col.dt.matches('^[a-z]+')).collect()",
+    "why": "{'ours': 'QueryError: \"tags\" is a list and the calculation on \"dt\" is a list, so they can\\'t fill one column. Compare columns of one type.'}"
+   }
+  },
+  "nan-literal": {
+   "queries": 16,
+   "first": {
+    "dataset": 139,
+    "query": 118,
+    "verdict": "wrong_error",
+    "orm": "db.table(Fact).with_columns(c1=col.s.replace(col.dt, 'hello').to_date(errors=\"null\"), c2=col.s.title(), c3=col.dayx.day_of_year(), c4=col.sk.length()).with_columns(w1=buckets(3).over(col.k, order_by=[col.dt.upper(), col.id]), w2=(col.g + float(\"nan\")).next(2).over(order_by=[col.dt.desc(), col.id])).to_arrow()",
+    "why": "{'ours': 'TransportError: Read did not complete; it changed nothing, so retry it (request actor ended before terminal settlement; reconcile its outcome)'}"
+   }
+  },
+  "no difference: an approximate total within the error it asks for": {
+   "queries": 5,
+   "first": {
+    "dataset": 168,
+    "query": 238,
+    "verdict": "wrong_values",
+    "orm": "db.table(Fact).with_columns(a=col.at.seconds_until(col.at), c1=col.atx.format('HH:mm')).join(db.table(Fact.alias()).where((col.id < 1204)).select(j_id=col.id, j_k=col.k, j_g=col.g), on=(col.id == col.j_id), how='left').explode(col.nums).select(t1=col.at.trunc_time(\"minute\").count_distinct(error=0.05), t2=col.m.percentile(0.333), t3=col.a.stddev()).collect()",
+    "why": "{'kind': 'values', 'columns': ['t1'], 'shown': ['t1'], 'ours': '[(1334)]', 'spark': '[(1331)]', 'rows': [1, 1, 1], 'duck_agrees': False, 'duck_error': None}"
+   }
+  },
+  "no difference: our float total is the exact one and a reference's is not": {
+   "queries": 23,
+   "first": {
+    "dataset": 141,
+    "query": 118,
+    "verdict": "wrong_values",
+    "orm": "db.table(Fact).with_columns(c1=col.at.quarter(), c2=(col.atx.year() / col.m.null_if(Decimal(\"0\")))).explode(col.tags).with_columns(w1=col.f.avg().over(col.dt)).to_arrow()",
+    "why": "{'kind': 'values', 'columns': ['w1'], 'shown': ['w1'], 'ours': '[(-2.5e+307), (-2.5e+307), (-2.5e+307), (1e+308), (1e+308)]', 'spark': '[(-inf), (-inf), (-inf), (inf), (inf)]', 'rows': [280, 280, 280], 'duck_agrees': False, 'duck_error': None}"
+   }
+  },
+  "read as documented: inside a list or a record too, empty values sort last": {
+   "queries": 11,
+   "first": {
+    "dataset": 25,
+    "query": 98,
+    "verdict": "wrong_values",
+    "orm": "db.table(Fact).join(db.table(Dim), on=(col.k == col.dk), how='semi').with_columns(c1=col.n.exp(), c2=col.at.trunc_time(\"second\")).select(t1=col.c.ceil().correlation(col.a), t2=col.tags.max()).to_arrow()",
+    "why": "{'kind': 'values', 'columns': ['t2'], 'shown': ['t2'], 'ours': '[((None, None, None))]', 'spark': \"[(('éx ee2cd', 'éx ee2cd', 'éx ee2cd'))]\", 'rows': [1, 1, 1], 'duck_agrees': True, 'duck_error': None}"
+   }
+  },
+  "read as documented: to_float refuses the suffix of 2f, in capitals too": {
+   "queries": 1,
+   "first": {
+    "dataset": 60,
+    "query": 85,
+    "verdict": "wrong_values",
+    "orm": "db.table(Fact).with_columns(c1=col.dayx.week(), c2=when(col.h.is_null(), col.rec).when((col.f >= float(\"-inf\")), col.rec.fill_null(col.rec)).otherwise(col.rec).field(Rec.q), c3=col.rec.fill_null(col.rec).field(Rec.p).sha256()).with_columns(w1=dense_rank().over(order_by=[col.c1, col.raw, col.id]), w2=col.g.correlation(col.e).over(col.b, col.c)).with_columns(c4=col.num.upper().to_float(errors=\"null\"), c5=col.w1.round(2), c6=col.at.months_until(col.at)).to_arrow()",
+    "why": "{'kind': 'values', 'columns': ['c4'], 'shown': ['id', 'c4'], 'ours': '[(55, None)]', 'spark': '[(55, 2.0)]', 'rows': [63, 63, 63], 'duck_agrees': False, 'duck_error': None}"
+   }
+  },
+  "round-keeps-decimal-type": {
+   "queries": 28,
+   "first": {
+    "dataset": 111,
+    "query": 96,
+    "verdict": "wrong_error",
+    "orm": "db.table(Fact).with_columns(c1=(col.big < col.n), c2=col.at.add_days(col.b), c3=col.sk.extract('(a|b)c?'), c4=col.m.floor()).order_by(col.n.round(-2).desc(nulls_first=True), col.raw, col.id.desc()).limit(868).to_arrow()",
+    "why": "{'ours': 'ValidationError: a decimal has more than 7 digits'}"
+   }
+  },
+  "the check's mistake: PySpark numbers rows with 32 bits, fixed by a cast to 64": {
+   "queries": 3,
+   "first": {
+    "dataset": 168,
+    "query": 16,
+    "verdict": "wrong_no_error",
+    "orm": "db.table(Fact).with_columns(c1=col.s.split('.')).with_columns(w1=dense_rank().over(col.sk, col.dayx, order_by=[col.h]), w2=row_number().over(col.sk, order_by=[col.at, col.dayx.desc(), col.id])).with_columns(c2=(-(col.w1 * col.w)), c3=col.c1.list_contains('Bob'), c4=col.at.in_zone(\"Asia/Kathmandu\").in_zone(\"Australia/Lord_Howe\").in_zone(\"+05:30\")).to_arrow()",
+    "why": "{'spark': 'ArithmeticException: [ARITHMETIC_OVERFLOW] overflow. Use \\'try_multiply\\' to tolerate overflow and return NULL instead. If necessary set \"spark.sql.ansi.enabled\" to \"false\" to bypass this error. SQLSTATE: 22003', 'duck': None, 'ours': \"[(925, 7, '-', -333, -63, -17, 4, -1988233429, -9223372036854775807, -933002.4983605327, -9.0, 7797.0, Decimal('2199.95'), Decimal('17.2039'), Decimal('552671.7743958187'), 'abc123def', '-227', '1999-02-28', None, 2017-01-12, 1899-12-31, datetime(1995-06-02T20:12:06), datetime(1582-10-04T12:00:00), None, ('PT', 'NULL', 'z'), (-7, -3, -5), (('p', 'z0A2 -A0'), ('q', -28)), ('abc123def',), 4, 1, 7952933716, False, datetime(1995-06-03T17:57:06)), (406, 7, '-', 146, 68, -65, -4, -1217147756, 5252608252141599238, 1e+16, -102.5, -319.75, Decimal('-6987.88'), Decimal('17.6123'), Decimal('-74.8535217022'), '3-y', 'Infinity', '2015-07-22', True, 2003-12-09, 0001-01-01, datetime(1996-09-26T18:45:01), datetime(0001-01-01T00:00:00), b'aa', (' C',), (16,), (('p', '%_'), ('q', 33)), ('3-y',), 2, 2, 2434295512, False, datetime(1996-09-27T16:30:01)), (260, 7, '-', 766, 23, 77, 5, -1296596005, None, -2.5, 216.5, 1.5, None, Decimal('96.8440'), Decimal('0E-10'), 'ayyc', '2147483648', '2026-12', True, None, None, datetime(1997-01-09T01:48:31), datetime(1900-01-01T00:00:01), b'', ('NULL', None, 'Zed'), (16,), (('p', 'eva'), ('q', 26)), ('ayyc',), 4, 3, 5186384020, False, datetime(1997-01-10T00:03:31)), (1189, 7, '-', -225, 40, 40, -2, -917466274, None, inf, 7.375, 888.0, Decimal('5021.75'), Decimal('58.0332'), Decimal('-137608.1700006548'), 'x1', '-547', None, True, 2026-02-28, 2100-02-28, datetime(1997-07-17T16:14:45.000001), datetime(2026-03-29T01:00:00), b'%_', ('mIxEd cAsE wOrDs',), (14, -3), None, ('x1',), 3, 4, 2752398822, False, datetime(1997-07-18T13:59:45.000001)), (1460, None, '-', 439, -87, -115, 9, 1296222369, -7376146702260649729, -417263.7626332365, -28.0, -inf, None, Decimal('-25.6174'), Decimal('-44.7198694392'), '-30-230', '-2.5', '2040-04-19', None, 2029-01-11, 2100-02-28, datetime(1998-06-15T14:14:49), datetime(1582-10-04T12:00:00), None, ('Zed', 'NULL'), (None,), None, ('-30-230',), 1, 5, -1296222369, False, datetime(1998-06-16T11:59:49))]\"}"
+   }
+  },
+  "the check's mistake: it cut a literal to float32 where atan2 keeps it a double, as PySpark does": {
+   "queries": 1,
+   "first": {
+    "dataset": 119,
+    "query": 89,
+    "verdict": "wrong_values",
+    "orm": "db.table(Fact).with_columns(c1=col.at.add_seconds(col.b).year()).with_columns(c2=col.h.atan2(1e+308), c3=col.z.to_float(errors=\"null\"), c4=(col.e % col.id.null_if(0)), c5=(col.sk == col.dt)).with_columns(w1=col.id.last().over(col.sk, order_by=[col.m, col.x.asc(nulls_first=True), col.id]), w2=row_number().over(col.b, order_by=[col.day, col.id]), w3=col.atx.last().over(col.e, order_by=[col.x, col.id])).order_by(col.atx, col.id).limit(1161).to_arrow()",
+    "why": "{'kind': 'values', 'columns': ['c2'], 'shown': ['id', 'c2'], 'ours': '[(40317, 1.901e-305), (71568, -5.6520001220703125e-306), (71853, 7.972499999999999e-306), (38963, 2.91e-306), (4157, -1.795e-306)]', 'spark': '[(40317, 0.0), (71568, -0.0), (71853, 0.0), (38963, 0.0), (4157, -0.0)]', 'rows': [1161, 1161, 1161], 'duck_agrees': False, 'duck_error': None}"
+   }
+  },
+  "time-without-date": {
+   "queries": 3,
+   "first": {
+    "dataset": 66,
+    "query": 145,
+    "verdict": "wrong_values",
+    "orm": "db.table(Fact).with_columns(c1=col.e.tan(), g=(col.g.pow(2)), c2=least(col.day, col.day).trunc(\"month\")).with_columns(c3=col.num.split('*'), c4=col.id.to_bool(errors=\"null\"), c5=col.sk.lower()).select(col.w, col.e, col.dayx, col.atx).union(db.table(Fact).select(w=col.w, e=col.id, dayx=col.day, atx=col.atx)).with_columns(c1=((col.e.to_bool(errors=\"null\") | col.e.to_bool()) | (col.e.to_text().to_float() > col.w)), c2=col.atx.seconds_until(col.dayx.format('HH:mm').to_timestamp(errors=\"null\"))).to_arrow()",
+    "why": "{'kind': 'values', 'columns': ['c2'], 'shown': ['c2'], 'ours': '[(None), (None), (None), (None), (None)]', 'spark': '[(14018184000), (1797984000), (-106430932762), (-106430932762), (23238000)]', 'rows': [170, 170, 170], 'duck_agrees': True, 'duck_error': None}"
+   }
+  },
+  "to-decimal-other-digits": {
+   "queries": 87,
+   "first": {
+    "dataset": 99,
+    "query": 34,
+    "verdict": "wrong_values",
+    "orm": "db.table(Fact).with_columns(c1=col.day.format('dd'), c2=col.sk.to_decimal(18, 2, errors=\"null\").atan2(Decimal(\"0\"))).collect()",
+    "why": "{'kind': 'values', 'columns': ['c2'], 'shown': ['id', 'c2'], 'ours': '[(0, None), (144, None), (36, None), (52, None), (83, None)]', 'spark': '[(0, 1.5707963267948966), (144, 1.5707963267948966), (36, 1.5707963267948966), (52, 1.5707963267948966), (83, 1.5707963267948966)]', 'rows': [189, 189, 189], 'duck_agrees': True, 'duck_error': None}"
+   }
+  },
+  "to-float-suffix": {
+   "queries": 4,
+   "first": {
+    "dataset": 46,
+    "query": 173,
+    "verdict": "wrong_values",
+    "orm": "db.table(Fact).with_columns(e=col.num.find('a.c').to_int(errors=\"null\"), c1=col.dt.trim_end().to_text().sha256(), dayx=col.day.trunc(\"week\")).with_columns(w1=dense_rank().over(order_by=[col.c1.pad_start(col.k, '0').to_float(errors=\"null\")]), w2=row_number().over(order_by=[(col.h % col.h.null_if(0.0)).desc(nulls_first=True), col.id])).order_by(col.n, col.id).limit(91, skip=100).to_arrow()",
+    "why": "{'kind': 'values', 'columns': ['w1'], 'shown': ['id', 'w1'], 'ours': '[(15, 125), (2175, 125), (220, 125), (3069, 125), (2248, 50)]', 'spark': '[(15, 148), (2175, 148), (220, 148), (3069, 148), (2248, 66)]', 'rows': [91, 91, 91], 'duck_agrees': True, 'duck_error': None}"
+   }
+  },
+  "unexplained: one first answer of the 3 workers lost its response; 72 repeats on new clusters did not": {
+   "queries": 1,
+   "first": {
+    "dataset": 125,
+    "query": 192,
+    "verdict": "wrong_error",
+    "orm": "db.table(Fact).with_columns(c1=col.id.exp(), c2=col.num.starts_with('bar')).join(db.table(Dim), on=(col.k == col.dk), how='right').with_columns(c3=col.atx.hour().abs(), c4=col.s.find('é'), c5=col.at.hour()).with_columns(w1=rank().over(order_by=[col.label]), w2=col.atx.to_list().over()).with_columns(c6=(col.sk.contains('a') & col.c2), c7=col.f.exp(), c8=col.k.log10()).where((col.label >= col.dsk.slice(0, 4))).to_arrow()",
+    "why": "{'ours': 'TransportError: Response lost during HTTP I/O'}"
+   }
+  }
+ },
+ "not_traced": 0,
+ "not_traced_cases": [],
+ "workers_without_work": []
+}
