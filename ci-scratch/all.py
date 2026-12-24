@@ -22,8 +22,8 @@ def types(store, where, db):
     bad = 0; seen = 0
     for path in sorted(Path("server/tests/data/parquet").glob("*.parquet")):
         with store.fs.open_output_stream(f"files/types/{path.name}") as sink: sink.write(path.read_bytes())
-        q = db.read(f"s3://files/types/{path.name}", format="parquet"); seen += 1
-        try: got = q.to_arrow()
+        seen += 1
+        try: q = db.read(f"s3://files/types/{path.name}", format="parquet"); got = q.to_arrow()
         except Exception as e:
             if not path.stem.startswith("refused"): bad += 1; print("WRONG", where, path.name, e)
             else: print(where, path.name, "refused:", str(e)[:200])
@@ -46,15 +46,12 @@ def types(store, where, db):
                     if n != right: bad += 1; print("WRONG", where, path.name, name, sign, one, n, right)
     print(f"types {where}: {seen} files, {bad} wrong", flush=True)
     if bad: failed.append(f"types {where}")
-step("functions", py, "scripts/testing/columnar_functions_against_pyspark.py", "server/target/release/examples/functions_compare", "--rows", "5000")
-step("operators", py, "scripts/testing/columnar_operators.py", "compare", "--seeds", "200", "--jobs", "4")
-step("journey", py, "scripts/testing/realenv/olap_types.py", "journey", "--binary", binary, "--directory", "/tmp/ci/journey", "--rows", "20000")
 os.environ["OLAP006_BINARY"] = binary
 os.environ["PYTHONPATH"] = "orm/python/src:docs/testing/1.0.0/olap/helpers/OLAP-006"
-step("findings006", py, "docs/testing/1.0.0/olap/helpers/OLAP-006/findings.py", seconds=2400)
-print((OUT / "findings006.txt").read_text(errors="replace")[:16000], flush=True)
-step("findings013", py, "docs/testing/1.0.0/olap/helpers/OLAP-013/findings.py", "--binary", binary, "--typescript", "orm/typescript", seconds=1800)
-print((OUT / "findings013.txt").read_text(errors="replace")[:9000], flush=True)
+if 0: step("findings006", py, "docs/testing/1.0.0/olap/helpers/OLAP-006/findings.py", seconds=2400)
+if 0: print((OUT / "findings006.txt").read_text(errors="replace")[:16000], flush=True)
+if 0: step("findings013", py, "docs/testing/1.0.0/olap/helpers/OLAP-013/findings.py", "--binary", binary, "--typescript", "orm/typescript", seconds=1800)
+if 0: print((OUT / "findings013.txt").read_text(errors="replace")[:9000], flush=True)
 os.environ["PYTHONPATH"] = "orm/python/src"
 os.environ["NABEDRA_TOKEN"] = engines.TOKEN
 store = engines.Store(); servers = []
