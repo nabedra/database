@@ -30,6 +30,11 @@ use std::process::ExitCode;
 #[cfg(not(feature = "cache"))]
 use tracing_subscriber::{filter::Targets, prelude::*};
 
+#[cfg(feature = "olap")]
+#[global_allocator]
+static ALLOCATOR: nabedra_database_server::process::Counted =
+    nabedra_database_server::process::Counted;
+
 #[cfg(not(feature = "cache"))]
 fn main() -> ExitCode {
     #[cfg(feature = "oltp")]
@@ -287,6 +292,35 @@ async fn run(options: nabedra_database_server::config::ServeOptions) -> Result<(
     let (pool, workers) =
         WorkerPool::start_with_resources(config.resources(), tokio::runtime::Handle::current())
             .map_err(|_| "worker initialization failed")?;
+    if std::env::var_os("NABEDRA_MEMORY_TRACE").is_some() {
+        let scheduler = pool.scheduler().clone();
+        let _ = std::thread::spawn(move || {
+            let mut most = [0u64; 5];
+            let mut n = 0u64;
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                n += 1;
+                let held = nabedra_database_server::process::held_bytes();
+                let charged: u64 = scheduler.usage().iter().map(|one| one.2).sum();
+                most[0] = most[0].max(held);
+                most[1] = most[1].max(charged);
+                most[2] = most[2].max(held.saturating_sub(charged));
+                if n % 5 == 0 {
+                    let rss = std::fs::read_to_string("/proc/self/statm").ok().and_then(|text| {
+                        text.split(' ').nth(1)?.parse::<u64>().ok()
+                    }).unwrap_or(0) * 4096;
+                    most[3] = most[3].max(rss);
+                    most[4] = most[4].max(rss.saturating_sub(held));
+                    // SAFETY: it only reads the allocator's own counts.
+                    let info = unsafe { libc::mallinfo2() };
+                    eprintln!("TRACE {} held {} charged {} rss {} | malloc arena {} mmap {} used {} free {} | most held {} charged {} gap {} rss {} kept {}",
+                        n * 20, held >> 20, charged >> 20, rss >> 20, info.arena >> 20, info.hblkhd >> 20, info.uordblks >> 20, info.fordblks >> 20,
+                        most[0] >> 20, most[1] >> 20, most[2] >> 20, most[3] >> 20, most[4] >> 20);
+                    if n % 50 == 0 { most = [0; 5]; }
+                }
+            }
+        });
+    }
     // Keep the owner and coordinator runtime alive through every serve exit.
     // Errors inside this block cannot bypass the awaited worker shutdown below.
     let result = async {

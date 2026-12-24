@@ -63,6 +63,8 @@ pub use nabedra_protocol::protocol;
 pub(crate) use nabedra_protocol::query_semantics;
 #[cfg(any(feature = "olap", feature = "oltp"))]
 pub use nabedra_resources::partition_size;
+#[cfg(feature = "olap")]
+pub use nabedra_resources::process;
 #[cfg(any(feature = "olap", feature = "oltp"))]
 pub mod request_queue;
 #[cfg(feature = "oltp")]
