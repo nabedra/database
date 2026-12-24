@@ -70,14 +70,15 @@ class Judge:
 
     def compare(self, query, ours, duck, spark):
         """(verdict, detail). A verdict that starts with "wrong" is a difference that is not on the list."""
-        if spark.error and spark.error.startswith("SparkDied"):
+        if spark.error and spark.error.startswith(("SparkDied", "SparkGaveUp")):
             # Not compared with PySpark, which is said in the counts. DuckDB still has to agree.
+            missing = "spark_died" if spark.error.startswith("SparkDied") else "spark_too_slow"
             if ours.error or duck.error:
-                return "spark_died", None
+                return missing, None
             flags = loose_flags(query)
             ordered = query.state.ordered and query.terminal != "count"
             differs = compare.difference(compare.shaped(ours, flags), compare.shaped(duck, flags), ordered)
-            return "spark_died", None if differs is None else "duck differs too"
+            return missing, None if differs is None else "duck differs too"
         if ours.error:
             if spark.error:
                 return "same_error" if duck.error else "error_as_pyspark", None

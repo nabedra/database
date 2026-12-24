@@ -9,6 +9,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 import uuid
@@ -422,6 +423,9 @@ SPARK_DIED = ("ConnectionRefusedError", "Py4JNetworkError", "Answer from Java si
               "SparkContext was shut down", "ConnectionResetError")
 
 
+SPARK_SECONDS = 120    # for one query. PySpark does some windows over a whole group once for every row
+
+
 class Spark:
     deaths = 0
 
@@ -456,16 +460,32 @@ class Spark:
             frame.createOrReplaceTempView(name)
 
     def run(self, sql, terminal="arrow"):
+        context = self.spark.sparkContext
+        gave_up = threading.Event()
+
+        def give_up():
+            gave_up.set()
+            context.cancelJobGroup("t06")
+
+        context.setJobGroup("t06", "t06", interruptOnCancel=True)
+        timer = threading.Timer(SPARK_SECONDS, give_up)
+        timer.start()
         try:
             if terminal == "count":
                 return Rows(["count"], [(self.spark.sql(sql).count(),)])
             return Rows.of(self.spark.sql(sql).toArrow())
         except Exception as error:  # noqa: BLE001
             text = said(error).split("\n== ")[0]
+            if gave_up.is_set():
+                # What was cancelled can go on in the background, so the next query gets a new process.
+                self.restart()
+                return Rows(error=f"SparkGaveUp: no answer in {SPARK_SECONDS} s")
             if any(sign in f"{type(error).__name__}: {error}" for sign in SPARK_DIED):
                 self.restart()
                 return Rows(error=f"SparkDied: {text}")
             return Rows(error=text)
+        finally:
+            timer.cancel()
 
     def restart(self):
         """A new Java process, after the one that there was stopped answering."""
