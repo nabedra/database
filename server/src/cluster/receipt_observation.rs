@@ -394,7 +394,7 @@ mod tests {
                 .replies
                 .lock()
                 .unwrap()
-                .extend((0..34).map(|_| (Duration::ZERO, Err(failure(code)))));
+                .extend((0..64).map(|_| (Duration::ZERO, Err(failure(code)))));
             let response = route(
                 &script,
                 body.clone(),

@@ -1,18 +1,16 @@
-//! Removes the files of tables that nothing names any more: those of a write that was cut off, those
-//! that a change put others in the place of, and those that small files were joined from.
+//! Removes the objects of tables that nothing names any more: those of a write that was cut off, those
+//! that a change put others in the place of, and those that small files were joined from. These are the
+//! files with the rows, the pages and long keys of the index, and the lists of loaded files.
 //!
 //! A file is looked at once it is old enough that the write that made it is over, whatever became of it.
 //! It goes if no head and no reader names it, and still none does a while later, when readers that
-//! started before are done. Files have names that are never used again, so none comes back.
+//! started before are done. No name is ever used again (`never_again`), so none comes back.
 use super::{
-    KeyRange, ObjectKey, ObjectStore, ObjectVersion, Storage, StorageError, TableHeadState,
+    ObjectKey, ObjectStore, ObjectVersion, Storage, StorageError, TableHeadState,
     VersionCursor,
     listing::{MAX_LIST_PAGE, TABLES_PREFIX, validate_version_page},
 };
-use std::{
-    collections::{BTreeMap, HashSet},
-    num::NonZeroUsize,
-};
+use std::collections::{BTreeMap, HashSet};
 use uuid::Uuid;
 
 /// How long a file stays at least. No write shows a file that is older than two thirds of it.
@@ -190,8 +188,8 @@ fn file_of<'a>(namespace: &str, key: &'a str) -> Option<(Uuid, &'a str)> {
     let file = key.strip_prefix(namespace)?;
     let (table, _) = file.strip_prefix(TABLES_PREFIX)?.split_once('/')?;
     let table = Uuid::parse_str(table).ok()?;
-    ObjectKey::parse_partition(file, table).ok()?;
-    Some((table, file))
+    let key = ObjectKey::parse_partition(file, table).or_else(|_| ObjectKey::parse_range_key(file));
+    (key.is_ok() && !file.contains("/index-counts/")).then_some((table, file))
 }
 
 /// The files of a table now, and of all who read it as it was.
@@ -230,31 +228,15 @@ async fn named<B: ObjectStore>(storage: &Storage<B>, table: Uuid) -> Result<Name
             Err(error) => return Err(error),
         }
     }
-    snapshots.dedup_by(|a, b| a.index == b.index);
+    snapshots.dedup_by(|a, b| a.index == b.index && a.loaded == b.loaded);
     let passing = snapshots.len() > 1;
-    let window = NonZeroUsize::new(256).expect("not zero");
     for snapshot in snapshots {
-        if snapshot.index.is_empty() {
-            continue;
+        for list in &snapshot.loaded {
+            files.insert(ObjectKey::loaded_files(table, list.list.as_bytes()).as_str().into());
         }
-        let key = snapshot.descriptor.key_type();
-        let index = storage
-            .open_range_index(table, &snapshot.index, key)
+        storage
+            .name_index_objects(table, &snapshot.index, &mut files)
             .await?;
-        let mut cursor = index.cursor(&KeyRange {
-            lower: None,
-            upper: None,
-        })?;
-        loop {
-            let page = cursor.next_page(window).await?;
-            if page.is_empty() {
-                break;
-            }
-            files.extend(
-                page.into_iter()
-                    .map(|one| one.shard.file.object.to_string()),
-            );
-        }
     }
     Ok(Named {
         files: Some(files),

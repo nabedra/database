@@ -434,8 +434,8 @@ class World:
         wanted = 2 * (self.options.pairs // 2) ** 2
 
         def pairs(db):
-            other = db.table(Pair).as_('other')
-            return db.table(Pair).join(other, Pair.k == other.k)
+            Other = Pair.alias()
+            return db.table(Pair).join(Other, Pair.k == Other.k)
         answer = said(pairs(self.machines[1].db()).count)
         self.record('a long query in Python', answer.get('rows') == wanted, **answer)
         answer = self.typescript(self.machines[2], what='pairs')

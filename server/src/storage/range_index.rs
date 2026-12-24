@@ -31,6 +31,18 @@ pub const MAX_RANGE_INDEX_PAGE_BYTES: usize = 64 * 1024;
 const CACHED_PATH_PAGES: usize = 8;
 const INVALID: StorageError = StorageError::InvalidCatalog;
 
+pub(super) const MARK_BYTES: usize = 16;
+
+/// Ends an object with a number that no other object has. Its name is the hash of its bytes, so a name
+/// that was given up is never used again, and the object can be removed while others write.
+pub(super) fn never_again(bytes: &mut Vec<u8>) {
+    bytes.extend_from_slice(nabedra_rt::ids::uuid_v4().as_bytes());
+}
+pub(super) fn without_mark(bytes: &[u8]) -> Result<&[u8], StorageError> {
+    let end = bytes.len().checked_sub(MARK_BYTES).ok_or(INVALID)?;
+    Ok(&bytes[..end])
+}
+
 /// Retained decoded pages and space for loading the next page. A transactional
 /// batch may retain both its restart path and its working path until it commits.
 pub(crate) struct RangeIndexScratch {
@@ -279,6 +291,51 @@ impl<B: ObjectStore> Storage<B> {
             root,
             scratch,
         })
+    }
+}
+
+impl<B: ObjectStore> Storage<B> {
+    /// Adds the names of all objects that an index is made of: its pages, its long keys and the files.
+    /// What is there already was added by an index that shares it.
+    pub(crate) async fn name_index_objects(
+        &self,
+        table_id: Uuid,
+        head: &RangeIndexHead,
+        names: &mut HashSet<String>,
+    ) -> Result<(), StorageError> {
+        let io = IndexStore {
+            storage: self,
+            table_id,
+            key_type: head.key_type,
+        };
+        let root = Child {
+            lower: None,
+            hash: head.root,
+            totals: head.totals,
+        };
+        let mut left = vec![(root, None)];
+        while let Some((child, upper)) = left.pop() {
+            let key = ObjectKey::range_index_page(table_id, child.hash.as_bytes());
+            if !names.insert(key.as_str().into()) {
+                continue;
+            }
+            match io.load(&child, &upper).await? {
+                Page::Leaf(entries) => {
+                    for entry in entries {
+                        io.name_key(&entry.lower, names).await?;
+                        io.name_key(&entry.upper, names).await?;
+                        names.insert(entry.object);
+                    }
+                }
+                Page::Internal(children) => {
+                    for (index, child) in children.iter().enumerate() {
+                        io.name_key(&child.lower, names).await?;
+                        left.push((child.clone(), child_upper(&children, index, &upper).clone()));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 
