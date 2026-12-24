@@ -9,7 +9,7 @@ use arrow_schema::{DataType, SchemaRef};
 use super::key::{By, Encoder, Keys};
 use super::memory::{Held, Space};
 use super::order::{Gather, order};
-use super::rows::{Rows, batch, batch_bytes, concat, take};
+use super::rows::{Rows, batch, batch_bytes, compact, concat, take};
 use super::run::{Merge, Orders, Run, RunWriter};
 use super::{BATCH, TEXT_LIMIT};
 use crate::Result;
@@ -103,13 +103,14 @@ impl Sorter {
                 batch = super::rows::batch(&self.schema, columns, rows)?;
             }
         }
+        let batch = compact(batch)?;
         let bytes = batch_bytes(&batch);
         // The rows, a copy of them side by side, their keys and their numbers.
         let cost = 3 * bytes + 40 * batch.num_rows();
-        if !self.held.add(cost) {
+        if !self.held.reach(self.held.bytes() + cost) {
             self.spill()?;
-            // Without a grant it goes on with this batch alone.
-            self.held.add(cost);
+            // It goes on with this batch alone.
+            self.held.need(self.held.bytes() + cost)?;
         } else if self.bytes + bytes > TEXT_LIMIT
             || self.rows + batch.num_rows() > u32::MAX as usize
         {
@@ -165,7 +166,7 @@ impl Sorter {
         if self.batches.is_empty() {
             return Ok(());
         }
-        let mut writer = RunWriter::new(&self.schema, &self.space.disk)?;
+        let mut writer = RunWriter::new(&self.schema, &self.space)?;
         for batch in self.sorted()? {
             writer.write(batch?)?;
         }

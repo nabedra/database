@@ -203,8 +203,12 @@ async fn dispatch<B: Backend>(state: Arc<B>, request: Request, input: Input) -> 
     if request.uri().query().is_some() {
         return error_response(None, invalid().into());
     }
+    let caller = request.extensions().get().cloned();
     let work = state.frontend().admit(&input).and_then(|admission| {
-        admission.spawn(move || async move { Ok(execute(state, request, input, context).await) })
+        admission.spawn(move || async move {
+            let work = execute(state, request, input, context);
+            Ok(crate::callers::Callers::with(caller, work).await)
+        })
     });
     match work {
         Ok(work) => work

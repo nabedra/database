@@ -24,7 +24,7 @@ use arrow_array::RecordBatch;
 use arrow_buffer::Buffer;
 use arrow_ipc::{reader::StreamDecoder, writer::StreamWriter};
 use arrow_schema::SchemaRef;
-use nabedra_columnar::{Error, operators::Rows};
+use nabedra_columnar::{Error, Resource, operators::Rows};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -362,21 +362,23 @@ pub(crate) fn do_piece(
     };
     let written: nabedra_columnar::Result<_> = (|| {
         let (schema, all) = runner.piece(&tree)?;
+        let mut held = steps[0].space.space.hold();
         let mut writer = StreamWriter::try_new(Vec::new(), &schema)?;
         for batch in all {
             let (file, batch) = batch?;
             rows[file as usize] += batch.num_rows() as u64;
             writer.write(&batch)?;
             // Its reader takes as much again, and both have what a task has.
-            if writer.get_ref().len() as u64 > site.granted / 3 {
-                return Err(Error::Resources {
-                    needed: writer.get_ref().len() as u64,
-                });
+            let (had, needed) = (site.granted / 3, writer.get_ref().len() as u64);
+            if needed > had {
+                let what = Resource::Memory;
+                return Err(Error::Resources { what, needed, had });
             }
+            held.need(writer.get_ref().capacity())?;
         }
         Ok(writer.into_inner()?)
     })();
-    let bytes = written.map_err(|error| told(error, &site.temp))?;
+    let bytes = written.map_err(told)?;
     let did = steps
         .iter()
         .map(|step| Did {

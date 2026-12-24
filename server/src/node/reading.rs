@@ -81,18 +81,20 @@ impl Reader {
 }
 
 impl Worker {
-    /// One try. It goes on when nobody waits for it any more, so that it gives back what it holds.
+    /// One try. When nobody waits for it any more the query stops, and it gives back what it holds.
     async fn read_once(self: Arc<Self>, body: Vec<u8>) -> Result<Option<EncodedResponse>> {
         let transport = self.operation_transport.clone();
         let transport = transport.acquire_owned().await.map_err(|_| unavailable())?;
         let Ok(running) = self.operations.try_admit() else {
             return Ok(None);
         };
-        let (answer, answered) = oneshot::channel();
+        let (mut answer, answered) = oneshot::channel();
         // It keeps running without its receiver.
         let _ = running.spawn(move || async move {
             let mut pins = Vec::new();
-            let _ = answer.send(self.read_pinned(body, transport, &mut pins).await);
+            let read = self.read_pinned(body, transport, &mut pins, answer.closed());
+            let read = read.await;
+            let _ = answer.send(read);
             for pin in pins {
                 release_pin(&self.storage, pin.snapshot().descriptor.id, pin.pin_id()).await;
             }
@@ -106,6 +108,7 @@ impl Worker {
         body: Vec<u8>,
         transport: OwnedSemaphorePermit,
         held: &mut Vec<ReaderPin>,
+        left: impl Future<Output = ()>,
     ) -> Result<Option<EncodedResponse>> {
         let root = self.root().await?;
         let own = self.signer.sender();
@@ -142,7 +145,11 @@ impl Worker {
             pins: held.clone(),
         });
         let asked = self.ask_itself(&root, node, body, here, transport);
-        let (status, body) = self.storage.while_extending(held, asked).await?;
+        let (status, body) = tokio::select! {
+            biased;
+            answer = self.storage.while_extending(held, asked) => answer?,
+            () = left => return Err(unavailable()),
+        };
         if matches!(status, 429 | 503) {
             let error = http::decode_operation_error(request.request_id, status, &body)?;
             return Err(ProtocolError {

@@ -16,6 +16,7 @@ test-defaults = []
 test-hooks = []
 
 [dependencies]
+libc = "=0.2.191"
 nabedra-protocol = { workspace = true }
 nabedra-rt = { workspace = true }
 serde = { version = "=1.0.229", features = ["derive"] }

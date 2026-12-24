@@ -198,10 +198,13 @@ impl Reader {
                     range = 0..self.outside.files[number].size;
                 }
                 let (start, space) = first.unzip();
-                let space = space.unwrap_or_else(|| {
-                    self.files
-                        .space((range.end - range.start).min(READING_BYTES) as usize)
-                });
+                let space = match space {
+                    Some(space) => space,
+                    None => {
+                        let bytes = (range.end - range.start).min(READING_BYTES);
+                        self.files.space(bytes as usize)?
+                    }
+                };
                 let chunks = Chunks::new(
                     self.asks(number),
                     Part {
@@ -289,11 +292,14 @@ impl Reader {
             ahead.coming.remove(&number)
         };
         let range = self.first_range(number);
-        let (coming, space) = coming.unwrap_or_else(|| {
-            let bytes = (range.end - range.start) as usize;
-            let space = self.files.space(bytes);
-            (self.asks(number)(range.clone()), space)
-        });
+        let (coming, space) = match coming {
+            Some(coming) => coming,
+            None => {
+                let bytes = (range.end - range.start) as usize;
+                let space = self.files.space(bytes).map_err(super::told)?;
+                (self.asks(number)(range.clone()), space)
+            }
+        };
         self.ask_ahead(number);
         let bytes = coming()?;
         let is_whole = range.start == 0 && range.end == size;
@@ -660,7 +666,10 @@ impl GroupsPart {
             false => ranges.iter().map(|range| range.end - range.start).sum(),
         };
         let space = if wait {
-            self.reader.files.space(bytes as usize)
+            self.reader
+                .files
+                .space(bytes as usize)
+                .map_err(super::told)?
         } else {
             match self.reader.files.space_now(bytes as usize) {
                 Some(space) => space,

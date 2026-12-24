@@ -1,12 +1,18 @@
 //! Where temporary files of queries go.
 //!
 //! The engine deletes the name of each file as soon as it is open, so the system frees it when the
-//! query ends, also when the process is killed. Only a kill between those two calls leaves an empty
-//! file, and the next start deletes it.
+//! query ends, also when the process is killed. A kill between those two calls leaves a file. Each
+//! server has a folder of its own there and keeps it locked while it lives, and a server that starts
+//! deletes whatever no living one holds. The system gives the lock back when a process ends, so it says
+//! who is alive also in containers, where every server has the same process number.
 use crate::protocol::{ErrorCode, Outcome, ProtocolError};
 use nabedra_columnar::operators::Disk;
 use std::{
-    os::unix::{ffi::OsStrExt, fs::DirBuilderExt},
+    fs::File,
+    os::{
+        fd::AsRawFd,
+        unix::{ffi::OsStrExt, fs::DirBuilderExt},
+    },
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -16,9 +22,13 @@ const DIRECTORY: &str = "NABEDRA_TEMP_DIR";
 /// The most bytes one query can have there. Without it, what is free on that disk.
 const LIMIT: &str = "NABEDRA_TEMP_BYTES";
 
+/// The file that a server holds in its folder.
+const LOCK: &str = "lock";
+
 pub(crate) struct Temp {
     dir: PathBuf,
     limit: Option<u64>,
+    _lock: File,
 }
 
 impl Temp {
@@ -41,19 +51,18 @@ impl Temp {
         let parent = std::env::var_os(DIRECTORY).map_or_else(std::env::temp_dir, PathBuf::from);
         // SAFETY: getuid has no arguments, no memory of ours and no errors.
         let user = unsafe { libc::getuid() };
-        let dir = parent.join(format!("nabedra-queries-{user}"));
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&dir)
-            .map_err(|error| {
-                wrong(format!(
-                    "{DIRECTORY}: temporary files can't be written to {}: {error}",
-                    parent.display()
-                ))
-            })?;
-        clear(&dir);
-        Ok(Self { dir, limit })
+        let all = parent.join(format!("nabedra-queries-{user}"));
+        let (dir, lock) = own_folder(&all).map_err(|error| {
+            wrong(format!(
+                "{DIRECTORY}: temporary files can't be written to {}: {error}",
+                parent.display()
+            ))
+        })?;
+        Ok(Self {
+            dir,
+            limit,
+            _lock: lock,
+        })
     }
 
     /// The bytes one query can have on the disk now.
@@ -68,27 +77,39 @@ impl Temp {
     }
 }
 
-fn clear(dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let owner = name.to_str().and_then(|name| {
-            name.strip_prefix("columnar-")?
-                .split('-')
-                .next()?
-                .parse()
-                .ok()
-        });
-        // Another server of the same user can be running.
-        let alive = |process: i32| {
-            // SAFETY: signal 0 sends nothing. It only asks whether the process is there.
-            process == std::process::id() as i32 || unsafe { libc::kill(process, 0) } == 0
+/// Deletes what no living server holds, and makes a folder that this one holds.
+fn own_folder(all: &Path) -> std::io::Result<(PathBuf, File)> {
+    let mut private = std::fs::DirBuilder::new();
+    private.recursive(true).mode(0o700).create(all)?;
+    // Servers that start at once do this one after the other, so none deletes a folder that another
+    // has made and not locked yet.
+    let turn = File::open(all)?;
+    lock(&turn, libc::LOCK_EX)?;
+    for entry in std::fs::read_dir(all)?.flatten() {
+        let path = entry.path();
+        let is_folder = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        let held = is_folder
+            && File::open(path.join(LOCK))
+                .is_ok_and(|file| lock(&file, libc::LOCK_EX | libc::LOCK_NB).is_err());
+        // Something that can't be deleted takes room, and nothing else goes wrong.
+        let _ = match (held, is_folder) {
+            (true, _) => Ok(()),
+            (false, true) => std::fs::remove_dir_all(path),
+            (false, false) => std::fs::remove_file(path),
         };
-        if owner.is_some_and(|process| !alive(process)) {
-            let _ = std::fs::remove_file(entry.path());
-        }
+    }
+    let own = all.join(format!("server-{}", nabedra_rt::ids::uuid_v4()));
+    private.create(&own)?;
+    let held = File::create(own.join(LOCK))?;
+    lock(&held, libc::LOCK_EX | libc::LOCK_NB)?;
+    Ok((own, held))
+}
+
+fn lock(file: &File, how: libc::c_int) -> std::io::Result<()> {
+    // SAFETY: the file is open while the call runs, and it touches no memory of ours.
+    match unsafe { libc::flock(file.as_raw_fd(), how) } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
     }
 }
 

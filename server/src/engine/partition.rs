@@ -391,7 +391,7 @@ pub(super) async fn read_row<B: ObjectStore>(
     let job = if uses_cache {
         submit_charged(pool, request, charge, extra, work).await?
     } else {
-        pool.submit_buffered(request, 1, vec![charge], budget, move |_, _| work())
+        pool.submit_short(request, charge, budget, move |_, _| work())
             .await?
     };
     let ((row, _), _charge) = job.receive().await?;

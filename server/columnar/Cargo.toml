@@ -12,6 +12,7 @@ publish = true
 [dependencies]
 arrow-array = "=60.1.0"
 arrow-buffer = "=60.1.0"
+arrow-data = "=60.1.0"
 arrow-ipc = { version = "=60.1.0", default-features = false }
 arrow-schema = "=60.1.0"
 arrow-select = "=60.1.0"

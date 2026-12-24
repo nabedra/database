@@ -22,6 +22,7 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Schema, SchemaRef};
 use arrow_select::take::take;
+use nabedra_columnar::Resource;
 use nabedra_columnar::operators::{
     By, Condition, Disk, Function, How, Join, Last, Memory, Over, Rows, Space, Total, Window,
     WindowFunction, distinct, divide, explode, limit, limit_per, sort, union,
@@ -31,7 +32,10 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 type Outcome<T> = Result<T, Box<dyn Error>>;
 
-/// Grants bytes up to a limit, and none with a limit of 0.
+/// What operators have without asking whether it is much.
+const NEEDED: usize = 128 << 20;
+
+/// Grants bytes up to a limit, and none with a limit of 0. What can't go to the disk has some more.
 struct Budget {
     limit: usize,
     used: AtomicUsize,
@@ -44,6 +48,20 @@ impl Memory for Budget {
             self.used.fetch_sub(bytes, Ordering::Relaxed);
         }
         used <= self.limit
+    }
+
+    fn need(&self, bytes: usize) -> nabedra_columnar::Result<()> {
+        let had = self.limit.saturating_add(NEEDED);
+        let used = self.used.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        if used > had {
+            self.used.fetch_sub(bytes, Ordering::Relaxed);
+            return Err(nabedra_columnar::Error::Resources {
+                what: Resource::Memory,
+                needed: used as u64,
+                had: had as u64,
+            });
+        }
+        Ok(())
     }
 
     fn shrink(&self, bytes: usize) {

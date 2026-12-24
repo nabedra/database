@@ -14,6 +14,8 @@ compile_error!("the cache engine does not support S3");
 pub(crate) mod aws_http;
 #[cfg(feature = "cache")]
 pub mod cache;
+#[cfg(feature = "olap")]
+mod callers;
 
 #[cfg(test)]
 extern crate self as nabedra_database_server;

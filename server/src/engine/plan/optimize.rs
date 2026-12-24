@@ -4,7 +4,9 @@
 //! What it decides depends on the plan and the sizes of the tables only, so every worker decides the
 //! same, and so does the one that repeats a query after a failure.
 use super::{
-    expression::{all_columns, both, call, can_fail, moved, reads, reads_all, replace, weight},
+    expression::{
+        all_columns, both, call, can_fail, change, moved, reads, reads_all, replace, weight,
+    },
     tree::{Node, Tree, Wider, equal_sides},
 };
 use crate::protocol::ColumnType;
@@ -29,7 +31,7 @@ pub(super) fn optimize(tree: Tree, sizes: &Sizes) -> Tree {
     let tree = push(tree, Vec::new());
     let tree = unsorted(tree, true);
     let tree = sizes.reorder(tree);
-    let tree = first_rows(settle(tree));
+    let tree = lengths(first_rows(settle(tree)));
     let need: BTreeSet<usize> = (0..wanted.len()).collect();
     let mut tree = exact(prune(tree, &need), &need);
     tree.columns = wanted;
@@ -771,6 +773,52 @@ fn merge(tree: Tree) -> Tree {
             exprs,
         },
         columns,
+    }
+}
+
+/// Counts the values of a list when only its length is asked for, so that nobody makes the list.
+fn lengths(tree: Tree) -> Tree {
+    let mut tree = merge(tree.each_input(lengths));
+    let Node::Project { from, exprs } = &mut tree.node else {
+        return tree;
+    };
+    let Node::Total {
+        keys, functions, ..
+    } = &mut from.node
+    else {
+        return tree;
+    };
+    for (index, (_, function)) in functions.iter_mut().enumerate() {
+        let (at, Total::ToList(values)) = (keys.len() + index, &*function) else {
+            continue;
+        };
+        let used: usize = exprs.iter().map(|one| uses(one, at)).sum();
+        if used == 0 || used != exprs.iter().map(|one| asks_length(one, at)).sum::<usize>() {
+            continue;
+        }
+        // A list has no empty values, and a count doesn't count them.
+        *function = Total::Count(*values);
+        from.columns[at].ty = ColumnType::Int64;
+        let count = super::expression::column(at, &from.columns[at]);
+        let count = |part: &Expr| is_length(part, at).then(|| count.clone());
+        for one in exprs.iter_mut() {
+            *one = change(one, &count);
+        }
+    }
+    tree
+}
+
+fn is_length(expr: &Expr, list: usize) -> bool {
+    matches!(&expr.kind, Kind::Call { function: Function::ListLength, arguments, .. }
+        if matches!(arguments[0].kind, Kind::Column(at) if at == list))
+}
+
+fn asks_length(expr: &Expr, list: usize) -> usize {
+    match &expr.kind {
+        _ if is_length(expr, list) => 1,
+        Kind::Cast(value) => asks_length(value, list),
+        Kind::Call { arguments, .. } => arguments.iter().map(|part| asks_length(part, list)).sum(),
+        _ => 0,
     }
 }
 

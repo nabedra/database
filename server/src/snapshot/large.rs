@@ -178,10 +178,12 @@ impl<'a, F: FnMut(EncodedPartition) -> Result<(), ProtocolError>> FileWriter<'a,
         let Some(open) = self.open.take() else {
             return Ok(());
         };
-        let bytes = match self.plain {
+        let mut bytes = match self.plain {
             true => open.writer.into_inner().map_err(|_| stored())?,
             false => seal(open.writer).ok_or_else(stored)?,
         };
+        // It grew by doubling, and stays until the bucket has it.
+        bytes.shrink_to_fit();
         if bytes.len() > super::MAX_ENCODED_PARTITION_BYTES {
             return Err(limit());
         }

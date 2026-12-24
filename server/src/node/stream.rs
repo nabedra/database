@@ -255,6 +255,7 @@ impl Local {
                         after = None;
                     }
                     registry.reap(now_ms());
+                    registry.stop_left();
                     if memory_pressure(engine.worker_pool()) {
                         registry.evict_speculation();
                     }
@@ -1310,6 +1311,7 @@ async fn demand<D: Driver>(
     let registry = driver.registry();
     let mut record = registry.handle(&key)?.ok_or_else(Error::expired)?;
     demand_position(&record, sequence, now)?;
+    record.activity.is_asked();
     let scan = record.entry.scan.as_ref().ok_or_else(Error::expired)?;
     let _pin_gate = lock_scan_pins(registry, scan, &record.entry.key.scope).await;
     let delivery = record.activity.delivery()?;
@@ -1458,20 +1460,24 @@ async fn scan_one<D: Driver>(
     let parts = stream.parts();
     let reader = record.activity.reader.lock().unwrap().take();
     let mut unused = None;
-    let result = if first.end {
-        let part = Part {
-            bytes: None,
-            next: first.clone(),
-        };
-        Ok((part, None))
-    } else if let Some(reader) = reader.filter(|reader| reader.at(&first)) {
-        plan::go_on(pool, &scan.plan, reader, parts, &mut unused).await
-    } else {
-        let asked = Asked::new(source.clone(), pool, scan.plan.clone(), &scan.pins, None).await;
-        match asked {
-            Ok(asked) => asked.read(first.clone(), parts).await,
-            Err(error) => Err(error),
+    let result = async {
+        if first.end {
+            let part = Part {
+                bytes: None,
+                next: first.clone(),
+            };
+            Ok((part, None))
+        } else if let Some(reader) = reader.filter(|reader| reader.at(&first)) {
+            plan::go_on(pool, &scan.plan, reader, parts, &mut unused).await
+        } else {
+            let asked = Asked::new(source.clone(), pool, scan.plan.clone(), &scan.pins, None);
+            asked.await?.read(first.clone(), parts).await
         }
+    };
+    let result = tokio::select! {
+        biased;
+        result = result => result,
+        () = record.activity.leave() => return Err(wire::overloaded().into()),
     };
     let (next, outcome, bytes) = match result {
         Ok((part, rest)) => {
@@ -1662,6 +1668,7 @@ async fn continue_result<D: Driver>(
     if let Some(stored) = driver.keep(authority, entry).await? {
         // The pins of the request go with it.
         asked.store.storage().follow(stored.entry.pins());
+        stored.activity.is_asked();
         *stored.activity.reader.lock().unwrap() = reader;
         start_prefetch(driver.clone(), authority, stored);
     }
