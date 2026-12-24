@@ -4,7 +4,9 @@
 //! What it decides depends on the plan and the sizes of the tables only, so every worker decides the
 //! same, and so does the one that repeats a query after a failure.
 use super::{
-    expression::{all_columns, both, call, can_fail, moved, reads, reads_all, replace, weight},
+    expression::{
+        all_columns, both, call, can_fail, early, moved, reads, reads_all, replace, weight,
+    },
     tree::{Node, Tree, Wider, equal_sides},
 };
 use crate::protocol::ColumnType;
@@ -76,8 +78,33 @@ fn part(all: &mut Vec<Expr>, go: impl Fn(&Expr) -> bool) -> Vec<Expr> {
     gone
 }
 
-/// Moves conditions as far down as they keep their meaning. A condition that can fail does not pass a
-/// step that takes rows away, because it could fail for one of those.
+/// The conditions that make `go` true, for the rows before a step that takes rows away. One that can
+/// fail could fail for such a row, so it stays and only its early form goes. A row it is false for is
+/// still gone before the step, with every error that calculating something else of it would give.
+fn lower(all: &mut Vec<Expr>, go: impl Fn(&Expr) -> bool) -> Vec<Expr> {
+    let failing = all.iter().filter(|one| can_fail(one) && go(one));
+    let failing: Vec<_> = failing.map(early).collect();
+    let mut gone = part(all, |one| !can_fail(one) && go(one));
+    gone.extend(failing);
+    gone
+}
+
+/// Puts conditions after others, each once: a step that is pushed twice sends its early ones twice.
+fn add(own: &mut Vec<Expr>, all: Vec<Expr>) {
+    for one in all {
+        if !own.contains(&one) {
+            own.push(one);
+        }
+    }
+}
+
+/// The conditions that can't fail first, so that a row one of them takes away has no error.
+fn safest(mut all: Vec<Expr>) -> Vec<Expr> {
+    all.sort_by_cached_key(can_fail);
+    all
+}
+
+/// Moves conditions as far down as they keep their meaning.
 fn push(tree: Tree, mut all: Vec<Expr>) -> Tree {
     let Tree { node, columns } = tree;
     match node {
@@ -87,19 +114,19 @@ fn push(tree: Tree, mut all: Vec<Expr>) -> Tree {
             all: mut own,
             keep,
         } => {
-            own.extend(all);
+            add(&mut own, all);
             Tree {
                 node: Node::Scan {
                     table,
                     read,
-                    all: own,
+                    all: safest(own),
                     keep,
                 },
                 columns,
             }
         }
         Node::Filter { from, all: mut own } => {
-            own.extend(all);
+            add(&mut own, all);
             push(*from, own)
         }
         Node::Project { from, exprs } => {
@@ -128,8 +155,8 @@ fn push(tree: Tree, mut all: Vec<Expr>) -> Tree {
             keys,
             functions,
         } => {
-            let down = part(&mut all, |one| {
-                !can_fail(one) && !keys.is_empty() && reads(one).iter().all(|at| *at < keys.len())
+            let down = lower(&mut all, |one| {
+                !keys.is_empty() && reads(one).iter().all(|at| *at < keys.len())
             });
             let down = down.iter().map(|one| moved(one, |at| keys[at])).collect();
             Tree {
@@ -140,7 +167,7 @@ fn push(tree: Tree, mut all: Vec<Expr>) -> Tree {
                 },
                 columns,
             }
-            .filter(all)
+            .filter(safest(all))
         }
         Node::Window {
             from,
@@ -148,9 +175,7 @@ fn push(tree: Tree, mut all: Vec<Expr>) -> Tree {
             order,
             functions,
         } => {
-            let down = part(&mut all, |one| {
-                !can_fail(one) && reads(one).iter().all(|at| per.contains(at))
-            });
+            let down = lower(&mut all, |one| reads(one).iter().all(|at| per.contains(at)));
             Tree {
                 node: Node::Window {
                     from: Box::new(push(*from, down)),
@@ -160,7 +185,7 @@ fn push(tree: Tree, mut all: Vec<Expr>) -> Tree {
                 },
                 columns,
             }
-            .filter(all)
+            .filter(safest(all))
         }
         Node::Sort { from, by, limit } => Tree {
             node: Node::Sort {
@@ -178,9 +203,7 @@ fn push(tree: Tree, mut all: Vec<Expr>) -> Tree {
             columns,
         },
         Node::Explode { from, column } => {
-            let down = part(&mut all, |one| {
-                !can_fail(one) && !reads(one).contains(&column)
-            });
+            let down = lower(&mut all, |one| !reads(one).contains(&column));
             Tree {
                 node: Node::Explode {
                     from: Box::new(push(*from, down)),
@@ -188,11 +211,11 @@ fn push(tree: Tree, mut all: Vec<Expr>) -> Tree {
                 },
                 columns,
             }
-            .filter(all)
+            .filter(safest(all))
         }
         node @ Node::Limit { .. } => Tree { node, columns }
             .each_input(|from| push(from, Vec::new()))
-            .filter(all),
+            .filter(safest(all)),
     }
 }
 
@@ -227,22 +250,22 @@ fn push_join(
     }
     let (mut to_left, mut to_right) = (Vec::new(), Vec::new());
     if matches!(how, How::Inner | How::Left | How::Semi | How::Anti) {
-        to_left.extend(part(&mut above, |one| !can_fail(one) && is_left(one)));
+        to_left.extend(lower(&mut above, is_left));
     }
     if matches!(how, How::Inner | How::Right) {
-        to_right.extend(part(&mut above, |one| !can_fail(one) && is_right(one)));
+        to_right.extend(lower(&mut above, is_right));
     }
     if how == How::Inner {
         rest.extend(part(&mut above, |one| !can_fail(one)));
     }
     if matches!(how, How::Inner | How::Right | How::Semi) {
-        to_left.extend(part(&mut rest, |one| {
-            !can_fail(one) && is_left(one) && !reads(one).is_empty()
+        to_left.extend(lower(&mut rest, |one| {
+            is_left(one) && !reads(one).is_empty()
         }));
     }
     if matches!(how, How::Inner | How::Left | How::Semi | How::Anti) {
-        to_right.extend(part(&mut rest, |one| {
-            !can_fail(one) && is_right(one) && !reads(one).is_empty()
+        to_right.extend(lower(&mut rest, |one| {
+            is_right(one) && !reads(one).is_empty()
         }));
     }
     rest.retain(
@@ -266,8 +289,8 @@ fn push_join(
         .map(|one| moved(one, |at| at - width))
         .collect();
     push(left, to_left)
-        .join(push(right, to_right), on, rest, how)
-        .filter(above)
+        .join(push(right, to_right), on, safest(rest), how)
+        .filter(safest(above))
 }
 
 /// Whether a condition is never true when all these columns are empty.
@@ -348,12 +371,15 @@ fn implied(one: &Expr, own: &impl Fn(&Expr) -> bool) -> Option<Expr> {
 
 /// Leaves out a sort when what comes after it gives its rows in another order anyway.
 fn unsorted(tree: Tree, ordered: bool) -> Tree {
-    if !ordered && matches!(tree.node, Node::Sort { limit: None, .. }) {
-        let Node::Sort { from, .. } = tree.node else {
-            unreachable!("matched above");
-        };
-        return unsorted(*from, false);
-    }
+    let tree = match tree {
+        Tree {
+            node: Node::Sort {
+                from, limit: None, ..
+            },
+            ..
+        } if !ordered => return unsorted(*from, false),
+        tree => tree,
+    };
     let ordered = match &tree.node {
         Node::Total { .. } | Node::Join { .. } | Node::Window { .. } | Node::Sort { .. } => false,
         Node::Limit { .. } => true,
@@ -778,7 +804,7 @@ fn uses(expr: &Expr, column: usize) -> usize {
     match &expr.kind {
         Kind::Column(at) => usize::from(*at == column),
         Kind::Value(_) | Kind::Over { .. } => 0,
-        Kind::Cast(value) => uses(value, column),
+        Kind::Cast(value) | Kind::TrueIfFails(value) => uses(value, column),
         Kind::Call { arguments, .. } => arguments.iter().map(|part| uses(part, column)).sum(),
     }
 }
@@ -835,13 +861,14 @@ fn window_columns(function: &mut WindowFunction, each: &mut dyn FnMut(&mut usize
 /// The part of the rows that is likely to meet a condition.
 fn share(one: &Expr) -> f64 {
     use Function as F;
-    let Kind::Call {
-        function,
-        arguments,
-        ..
-    } = &one.kind
-    else {
-        return 0.5;
+    let (function, arguments) = match &one.kind {
+        Kind::Call {
+            function,
+            arguments,
+            ..
+        } => (function, arguments),
+        Kind::TrueIfFails(condition) => return share(condition),
+        _ => return 0.5,
     };
     let shares = || arguments.iter().map(share);
     match function {
@@ -1002,13 +1029,7 @@ impl Sizes {
     /// Joins the tables of inner joins in another order than they were written, when that keeps the
     /// rows on the way fewer.
     fn reorder(&self, tree: Tree) -> Tree {
-        if !matches!(
-            &tree.node,
-            Node::Join {
-                how: How::Inner,
-                ..
-            }
-        ) {
+        if !is_free(&tree.node) {
             return tree.each_input(|from| self.reorder(from));
         }
         let columns = tree.columns.clone();
@@ -1027,6 +1048,20 @@ impl Sizes {
     fn flatten(&self, tree: Tree, group: &mut Group) -> Vec<Expr> {
         let simple = |exprs: &[Expr]| exprs.iter().all(|expr| !can_fail(expr) && weight(expr) < 4);
         match tree.node {
+            node if matches!(
+                &node,
+                Node::Join {
+                    how: How::Inner,
+                    ..
+                }
+            ) && !is_free(&node) =>
+            {
+                let tree = Tree {
+                    node,
+                    columns: tree.columns,
+                };
+                group.add(self.reorder(tree))
+            }
             Node::Join {
                 left,
                 right,
@@ -1066,7 +1101,10 @@ impl Sizes {
                 rest,
                 how: how @ (How::Semi | How::Anti),
                 ..
-            } if rest.is_empty() && matches!(joined(&left), Some(How::Inner)) => {
+            } if rest.is_empty()
+                && !on.iter().any(|on| can_fail(&on.0))
+                && matches!(joined(&left), Some(How::Inner)) =>
+            {
                 let mut own = Group::default();
                 let given = self.flatten(*left, &mut own);
                 let on: Vec<_> = on
@@ -1136,7 +1174,7 @@ impl Sizes {
         let (mut edges, mut later, mut own) =
             (Vec::new(), Vec::new(), vec![Vec::new(); sources.len()]);
         for one in all {
-            if let Some((a, b)) = equal_sides(&one, &of) {
+            if let Some((a, b)) = equal_sides(&one, &of).filter(|_| !can_fail(&one)) {
                 let place = |expr: &Expr| of(*reads(expr).first().expect("reads one source"));
                 edges.push((place(&a), a, place(&b), b));
                 continue;
@@ -1241,6 +1279,19 @@ impl Sizes {
             .map(|one| moved(one, |old| at(&places, old)))
             .collect();
         (tree.filter(left), places)
+    }
+}
+
+/// Whether an inner join can be done before or after others. One whose keys can fail can't: another join
+/// may take away the row for which they do.
+fn is_free(node: &Node) -> bool {
+    match node {
+        Node::Join {
+            on,
+            how: How::Inner,
+            ..
+        } => !on.iter().any(|(a, b)| can_fail(a) || can_fail(b)),
+        _ => false,
     }
 }
 

@@ -593,17 +593,11 @@ def foreign(args):
             duck.execute(f"COPY (SELECT * FROM source ORDER BY id) TO '{directory}/duckdb_{codec}.parquet' "
                          f"(FORMAT parquet, COMPRESSION {codec})")
             answer(directory / f"duckdb_{codec}.json", columns, values)
-        # Its second version keeps the steps from a value to the next. DuckDB writes one that doesn't fit in
-        # the 32 bits of the column when neighbours are further apart than 2**31, and the parquet crate
-        # refuses it, so these are half as far.
-        near = values | {
-            "whole32": [value and value // 2 for value in values["whole32"]],
-            "place": [place and place | {"zip": place["zip"] and place["zip"] // 2} for place in values["place"]]}
-        duck.register("near", pa.table(
-            [pa.array(near[field.name], field.type) for field in table.schema], schema=table.schema))
-        duck.execute(f"COPY (SELECT * FROM near ORDER BY id) TO '{directory}/duckdb_v2.parquet' "
+        # Its second version keeps the steps from a value to the next, in 64 bits. Between 32-bit values that are
+        # further apart than 2**31 they don't fit in the column, and the parquet crate alone refuses them.
+        duck.execute(f"COPY (SELECT * FROM source ORDER BY id) TO '{directory}/duckdb_v2.parquet' "
                      "(FORMAT parquet, COMPRESSION uncompressed, PARQUET_VERSION v2)")
-        answer(directory / "duckdb_v2.json", columns, near)
+        answer(directory / "duckdb_v2.json", columns, values)
         unsigned = [("a", "int16"), ("b", "int32"), ("c", "int"), ("d", "decimal(20,0)"), ("naive", "timestamp")]
         duck.execute(f"""COPY (SELECT 255::UTINYINT a, 65535::USMALLINT b, 4294967295::UINTEGER c,
             18446744073709551615::UBIGINT d, TIMESTAMP '2026-03-29 02:30:00.000001' naive)
@@ -631,6 +625,12 @@ def foreign(args):
     (directory / "pandas_nanoseconds.json").write_text(json.dumps({
         "columns": [["at", "timestamp?"], ["n", "float?"], ["s", "text?"]],
         "values": [[wire(when) for when in whens], [1.5, None, -0.0], ["a", None, "é"]], "next": None}))
+    # Parquet has these as integers, and only the metadata of Arrow, pandas or Spark says what they are.
+    pq.write_table(pa.table({"id": [1], "odd": pa.array([1], pa.duration("s"))}), directory / "refused_duration.parquet")
+    pq.write_table(pa.table({"id": [1], "odd": pa.array([[1]], pa.list_(pa.duration("ns")))}),
+                   directory / "refused_durations.parquet")
+    pandas.DataFrame({"id": [1], "odd": pandas.period_range("2026-01-01", periods=1, freq="D")}).to_parquet(
+        directory / "refused_period.parquet", index=False)
     if args.without_spark:
         return
     spark_files(directory, table, columns, values)
@@ -665,6 +665,39 @@ def spark_files(directory, table, columns, values):
             answer(directory / f"{name}.json", columns, values)
         naive = data.select("id", col("at").cast("timestamp_ntz").alias("at"))
         assert naive.count() == table.num_rows
+
+        def one(name, rows, **options):
+            """One file, written with these settings of Spark."""
+            for key, value in options.items():
+                spark.conf.set(f"spark.sql.{key.replace('__', '.')}", value)
+            target = directory / f"{name}.parts"
+            rows.coalesce(1).write.mode("overwrite").parquet(str(target))
+            [part] = target.glob("part-*.parquet")
+            shutil.move(part, directory / f"{name}.parquet")
+            shutil.rmtree(target)
+
+        one("refused_spark_interval", spark.sql("SELECT 1 id, named_struct('wait', INTERVAL '1-2' YEAR TO MONTH) odd"))
+        # The calendar that Spark had before version 3, around the day it changed, in dates and in both kinds of
+        # times. In a place whose clocks weren't those of UTC, a time that old can't be known exactly.
+        old = {"parquet__datetimeRebaseModeInWrite": "LEGACY", "parquet__int96RebaseModeInWrite": "LEGACY"}
+        days = ["0001-01-01", "0004-02-29", "1000-01-01", "1500-03-01", "1582-10-04", "1582-10-15", "1899-12-31",
+                "1970-01-01", "2026-12-22", "9999-12-31"]
+        source = ", ".join(f"({at}, DATE'{day}', TIMESTAMP'{day} 23:59:59.999999Z')" for at, day in enumerate(days))
+        for kind in ("INT96", "TIMESTAMP_MICROS", "TIMESTAMP_MILLIS"):
+            spark.conf.set("spark.sql.session.timeZone", "UTC")
+            rows = spark.sql("SELECT id, day, at, array(day, NULL) days, named_struct('at', at) held "
+                             f"FROM VALUES {source} AS t(id, day, at)")
+            name = f"spark_old_calendar_{kind.lower()}"
+            one(name, rows, parquet__outputTimestampType=kind, **old)
+            digits = ".999Z" if kind == "TIMESTAMP_MILLIS" else ".999999Z"
+            times = [f"{day}T23:59:59{digits}".replace(".999Z", ".999000Z") for day in days]
+            (directory / f"{name}.json").write_text(json.dumps({
+                "columns": [["id", "int32"], ["day", "date"], ["at", "timestamp"], ["days", "list(date?)"],
+                            ["held", "record{at: timestamp}"]],
+                "values": [list(range(len(days))), days, times, [[day, None] for day in days], [{"at": at} for at in times]],
+                "next": None}))
+            one(f"refused_old_{kind.lower()}", spark.sql("SELECT 1 id, TIMESTAMP'1850-01-01 00:00:00Z' odd"),
+                session__timeZone="Europe/Madrid", parquet__outputTimestampType=kind, **old)
     finally:
         spark.stop()
 

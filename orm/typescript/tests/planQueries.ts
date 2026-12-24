@@ -32,7 +32,9 @@ export const Visit = model("visits", {
   body: bytes(),
 }, { key: "id" })
 
-export const Reading = model("readings", { id: int(), place: int(16), level: int(32), heat: float(32) }, { key: "id" })
+export const Reading = model("readings", {
+  id: int(), place: int(16), level: int(32), heat: float(32), near: list(int(8)), marks: list(int(8).optional()),
+}, { key: "id" })
 
 const Sales = shape({
   country: Order.country,
@@ -184,6 +186,27 @@ export const queries = {
       warm: heat.mul(0.5), warmer: heat.add(1), cold: heat.div(2),
     })
   },
+  "rounding a decimal": (db: Database) => db.table(Order).select({
+    whole: Order.price.round(), tens: Order.price.round(-1), same: Order.price.round(5), mean: Order.price.round().avg().over(),
+    up: Order.price.round().gt(Order.price), either: when(Order.quantity.gt(1), Order.price.round()).otherwise(Order.price),
+  }),
+  "lists of small numbers": (db: Database) => {
+    const { near, marks } = Reading
+    return db.table(Reading).select({
+      has: marks.listContains(7), never: marks.listContains(300), first: near.listGet(0), same: near.eq(marks), alike: marks.sameAs(near),
+      either: when(Reading.place.gt(0), near).otherwise(marks), other: when(Reading.place.gt(0), marks).otherwise(near),
+      before: near.listGet(0).previous(1, 0).over({ orderBy: Reading.id }),
+    })
+  },
+  "union of lists": (db: Database) => db.table(Reading).select({ id: Reading.id, seen: Reading.near })
+    .union(db.table(Reading).select({ id: Reading.id, seen: Reading.marks })),
+  "not a number as a value": (db: Database) => db.table(Visit).select({
+    odd: Visit.seconds.isIn([NaN]), visits: count(), most: when(Visit.paid, NaN).otherwise(0).max(),
+  }),
+  "windows over values": (db: Database) => db.table(Visit).select({
+    id: Visit.id, place: rowNumber().over({ orderBy: [Visit.seconds.eq(NaN), Visit.id] }),
+    total: Visit.weight.fillNull(NaN).sum().over({ per: Visit.page }),
+  }),
   "math on floats": (db: Database) => {
     const x = Visit.seconds
     return db.table(Visit).select({

@@ -23,6 +23,7 @@ pub mod result;
 mod snappy;
 pub mod unpack;
 mod write;
+mod writer;
 mod zstd;
 
 pub(crate) use build::{Builder, read_rows_by_column};
@@ -109,11 +110,22 @@ pub(crate) fn value_bytes(array: &dyn Array, start: usize, end: usize) -> usize 
                 offsets[end] as usize,
             )
         }
-        DataType::Struct(_) => downcast::<StructArray>(any)
-            .columns()
-            .iter()
-            .map(|field| value_bytes(field, start, end))
-            .sum(),
+        DataType::Struct(_) => {
+            let record = downcast::<StructArray>(any);
+            let bytes = |start, end| -> usize {
+                let fields = record.columns().iter();
+                fields.map(|field| value_bytes(field, start, end)).sum()
+            };
+            // Under an empty record a field that can't be empty has a value that nobody wrote.
+            match record.nulls() {
+                None => bytes(start, end),
+                Some(nulls) => {
+                    let nulls = nulls.slice(start, end - start);
+                    let full = nulls.valid_slices();
+                    full.map(|(from, to)| bytes(start + from, start + to)).sum()
+                }
+            }
+        }
         other => unreachable!("{other} is no contract type"),
     }
 }

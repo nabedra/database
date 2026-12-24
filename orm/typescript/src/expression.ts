@@ -1,7 +1,8 @@
 /** Columns and calculations while the program runs. Each is immutable, knows its type, and refuses a mistake at once. */
 import type { Column, Extreme, KindOfValue, OrderOptions, Ordered, Ordering, Total, Typed, WhenFunction } from "./column.js"
 import {
-  arithmetic, averageType, decimalType, familyOf, inWords, isInteger, isNumeric, literal, scalar, shown, sumType, widest, withEmpty,
+  arithmetic, averageType, decimalType, familyOf, inWords, isInteger, isNumeric, literal, roundedType, scalar, shown, sumType, widest,
+  withEmpty,
   type Family, type Kind, type Type, type ValueLiteral,
 } from "./kinds.js"
 import { closest, explainMissing, quoted, refuse, suggest } from "./mistakes.js"
@@ -25,7 +26,8 @@ export type Why = "" | " when the join finds no row" | " when there are no rows"
 type Node =
   | { readonly is: "name"; readonly owner: Owner; readonly name: string }
   | { readonly is: "here"; readonly step: Step; readonly index: number; readonly name: string }
-  | { readonly is: "declared" }
+  /** A type of a model. With `wrong`, there is no such type, and whoever gives it a name says why. */
+  | { readonly is: "declared"; readonly wrong: string | null }
   | { readonly is: "value"; readonly value: unknown; readonly wire: readonly unknown[] }
   | {
     readonly is: "call"; readonly fn: string; readonly args: readonly Expression[]
@@ -123,13 +125,13 @@ const inside = (name: string): string => name.startsWith('"') ? `the calculation
 type Need = "number" | "int" | "text" | "bool" | "date" | "timestamp" | "list" | "record" | "any" | "readable" | "instant"
   /** The same type as the others, or an item of the list before. */
   | "like" | "item"
-type Rule = "same" | "widest" | "arithmetic" | "sum" | "average" | "item" | "list" | "digits" | "field"
+type Rule = "same" | "widest" | "arithmetic" | "round" | "sum" | "average" | "item" | "list" | "digits" | "field"
 interface Spec {
   /** One for each argument. With `many`, the last one is for the rest too. */
   readonly needs: readonly Need[]
   readonly result: Type | Rule
   /** When the result is empty. */
-  readonly empty: "any" | "never" | "always" | "last" | "all" | "when" | "field"
+  readonly empty: "any" | "never" | "always" | "last" | "all" | "when" | "field" | "item"
   readonly total: "" | "total" | "rank"
 }
 
@@ -142,7 +144,8 @@ function define(names: string, needs: string, result: Type | Rule = "same", empt
 }
 define("add sub mul div mod", "like like", "arithmetic")
 define("floordiv", "int int", "arithmetic")
-define("neg abs round", "number")
+define("neg abs", "number")
+define("round", "number", "round")
 define("floor ceil sign", "number", int)
 define("sqrt exp sin cos tan", "number", float)
 define("ln log10 log2", "number", float, "always")
@@ -186,7 +189,7 @@ define("to_bool", "any", bool)
 define("to_date", "readable", day)
 define("to_timestamp", "instant", instant)
 define("list_length", "list", int)
-define("list_contains", "list item", bool)
+define("list_contains", "list item", bool, "item")
 define("list_get", "list int", "item", "always")
 define("field", "record", "field", "field")
 define("count_rows", "any", int, "never", "total")
@@ -222,10 +225,14 @@ const accepts: Record<Exclude<Need, "like" | "item">, { readonly words: string; 
 }
 
 /** The type of the result, without whether it can be empty. */
-function resultOf(spec: Spec, fn: string, types: readonly Type[], plain: readonly unknown[]): Type {
+function resultOf(spec: Spec, fn: string, types: readonly Type[], plain: readonly unknown[], options: Options | null): Type {
   const { result } = spec
+  // A default can have more digits than the column.
+  const instead = options?.default
+  if (instead instanceof Expression) return widest(types[0], instead.type)!
   switch (result) {
     case "same": return withEmpty(types[0], false)
+    case "round": return roundedType(types[0], Number(options?.digits ?? 0))
     case "widest": {
       const values = fn === "when" ? types.filter((_, index) => isCaseValue(index, types.length)) : types
       return values.reduce((found, type) => widest(found, type)!, withEmpty(values[0], false))
@@ -257,6 +264,8 @@ function whyOf(spec: Spec, types: readonly Type[], reasons: readonly Why[], plai
     case "last": return reasons[reasons.length - 1]
     case "all": return reasons.includes(null) ? null : reasons[0]
     case "when": return reasons.length % 2 === 0 ? "" : first(reasons.filter((_, index) => isCaseValue(index, reasons.length)))
+    // An empty item could be the one that isn't found.
+    case "item": return first(reasons) ?? (types[0].item!.empty ? "" : null)
     case "field": return reasons[0] ?? (fieldOf(types[0], plain[0])!.empty ? "" : null)
     default: return first(reasons)
   }
@@ -299,7 +308,7 @@ function make(fn: string, given: readonly unknown[], plain: readonly unknown[] =
   }
   const types = args.map(arg => arg.type)
   const says = whyOf(spec, types, types.map(type => type.empty ? "" : null), plain, options)
-  return new Expression({ is: "call", fn, args, plain, options }, withEmpty(resultOf(spec, fn, types, plain), says !== null), parts)
+  return new Expression({ is: "call", fn, args, plain, options }, withEmpty(resultOf(spec, fn, types, plain, options), says !== null), parts)
 }
 
 const called = (fn: string): string => `${camel(fn)}()`
@@ -587,12 +596,16 @@ function unitOption(unit: unknown, method: string, units: readonly string[]): st
 }
 const dateUnits = ["year", "quarter", "month", "week", "day"], timeUnits = ["hour", "minute", "second"]
 
-export function checkDigits(digits: unknown, scale: unknown, method: string): [number, number] {
-  if (!Number.isInteger(digits) || !Number.isInteger(scale) || (digits as number) < 1 || (digits as number) > 38
-      || (scale as number) < 0 || (scale as number) > (digits as number)) {
-    refuse(`A decimal has 1 to 38 digits, and its scale is part of them. ${shown(digits)} and ${shown(scale)} don't fit. Write ${method}(12, 2).`)
-  }
-  return [digits as number, scale as number]
+/** Why there is no decimal with these digits, or null when there is one. */
+export function wrongDigits(digits: unknown, scale: unknown, method: string): string | null {
+  const fits = Number.isInteger(digits) && Number.isInteger(scale) && (digits as number) >= 1 && (digits as number) <= 38
+    && (scale as number) >= 0 && (scale as number) <= (digits as number)
+  return fits ? null
+    : `A decimal has 1 to 38 digits, and its scale is part of them. ${shown(digits)} and ${shown(scale)} don't fit. Write ${method}(12, 2).`
+}
+function checkDigits(digits: unknown, scale: unknown, method: string): [number, number] {
+  const wrong = wrongDigits(digits, scale, method)
+  return wrong === null ? [digits as number, scale as number] : refuse(wrong)
 }
 
 /** toDate("dd/MM/yyyy", { errors: "null" }), with either one left out. */
@@ -839,7 +852,7 @@ export function bind(value: Expression, step: Step, grouped = true): Bound {
         wire.push(options)
       }
       if (why === null && !grouped && spec.total === "total" && spec.empty !== "never") why = " when there are no rows"
-      return { wire, type: withEmpty(resultOf(spec, fn, types, plain), why !== null), why }
+      return { wire, type: withEmpty(resultOf(spec, fn, types, plain, node.options), why !== null), why }
     }
     default: return refuse("This is a type without a name. Give it one in model() or shape().")
   }
@@ -897,14 +910,20 @@ export function hereColumn(step: Step, index: number, name: string, type: Type):
 }
 
 /** A column maker's result, before a model gives it a name. */
-export function declared<K extends Kind>(type: Type): Column<K> {
-  return new Expression({ is: "declared" }, type, 0) as unknown as Column<K>
+export function declared<K extends Kind>(type: Type, wrong: string | null = null): Column<K> {
+  return new Expression({ is: "declared", wrong }, type, 0) as unknown as Column<K>
 }
-/** The type that a maker such as `text().optional()` declares, or null when it is a column or a calculation. */
-export function declaredType(value: unknown): Type | null {
+/** What a maker such as `text().optional()` declares, or null when it is a column or a calculation. */
+export function declaration(value: unknown): { readonly type: Type; readonly wrong: string | null } | null {
   if (!(value instanceof Expression)) return null
-  const { node, type } = value
-  return node.is === "declared" || (node.is === "optional" && node.of.node.is === "declared") ? type : null
+  const node = value.node.is === "optional" ? value.node.of.node : value.node
+  return node.is === "declared" ? { type: value.type, wrong: node.wrong } : null
+}
+/** The type that a maker declares for this column, or null when it is a column or a calculation. */
+export function declaredType(value: unknown, name: string): Type | null {
+  const found = declaration(value)
+  if (found === null) return null
+  return found.wrong === null ? found.type : refuse(`The type of ${quoted(name)} isn't possible. ${found.wrong}`)
 }
 
 export function shapeEntries(shape: unknown, step: string, example: string): [string, unknown][] {

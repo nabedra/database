@@ -50,6 +50,9 @@ pub enum Expr {
         value: Box<Expr>,
         to: DataType,
     },
+    /// A condition that is also true in the rows where calculating it is an error. It takes rows
+    /// away early, and the condition itself comes later and tells the error of a row that is left.
+    TrueIfFails(Box<Expr>),
 }
 
 /// A value in the plan itself.
@@ -112,6 +115,7 @@ impl Expr {
                 }
                 convert::widen(value, to)
             }
+            Self::TrueIfFails(condition) => Bound::true_if_fails(condition.bind(schema)?),
         }
     }
 }

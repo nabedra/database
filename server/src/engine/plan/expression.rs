@@ -30,7 +30,7 @@ pub(super) fn all_columns(columns: &[Column]) -> Vec<Expr> {
 fn inside(expr: &Expr) -> Vec<&Expr> {
     match &expr.kind {
         Kind::Column(_) | Kind::Value(_) => Vec::new(),
-        Kind::Cast(value) => vec![value],
+        Kind::Cast(value) | Kind::TrueIfFails(value) => vec![value],
         Kind::Call { arguments, .. } => arguments.iter().collect(),
         Kind::Over {
             total, per, order, ..
@@ -79,6 +79,7 @@ pub(super) fn change(expr: &Expr, with: &impl Fn(&Expr) -> Option<Expr>) -> Expr
     }
     let kind = match &expr.kind {
         Kind::Cast(value) => Kind::Cast(Box::new(change(value, with))),
+        Kind::TrueIfFails(value) => Kind::TrueIfFails(Box::new(change(value, with))),
         Kind::Call {
             function,
             arguments,
@@ -148,16 +149,35 @@ pub(super) fn both(all: Vec<Expr>) -> Option<Expr> {
 }
 
 /// Whether some row can make this fail. Such a condition stays where it was written, because earlier
-/// steps can take that row away.
+/// steps can take that row away. Only [`early`] of it goes further.
 pub(super) fn can_fail(expr: &Expr) -> bool {
     use Function as F;
-    if reads(expr).is_empty() {
-        return false;
-    }
     let own = match &expr.kind {
+        Kind::Column(_) | Kind::Value(_) | Kind::TrueIfFails(_) => return false,
+        Kind::Call { .. } if reads(expr).is_empty() => return fails(expr),
         Kind::Call {
-            function, options, ..
+            function,
+            arguments,
+            options,
         } => match function {
+            // A float has room for every result, if only as infinity.
+            F::Add | F::Sub | F::Mul | F::Neg | F::Abs | F::Round if expr.ty.is_float() => false,
+            F::Sqrt
+            | F::Pow
+            | F::Exp
+            | F::Ln
+            | F::Log10
+            | F::Log2
+            | F::Sin
+            | F::Cos
+            | F::Tan
+            | F::Atan2 => false,
+            F::Floor | F::Ceil | F::Sign if arguments[0].ty.is_integer() => false,
+            F::ToFloat if arguments[0].ty.is_number() => false,
+            F::ToInt if arguments[0].ty.is_integer() => false,
+            F::ToText => false,
+            // Their result can be longer than a text can be.
+            F::Repeat | F::PadStart | F::PadEnd => true,
             F::ToInt | F::ToFloat | F::ToDecimal | F::ToBool | F::ToDate | F::ToTimestamp => {
                 !options.empty_on_error
             }
@@ -186,6 +206,27 @@ pub(super) fn can_fail(expr: &Expr) -> bool {
     own || inside(expr).into_iter().any(can_fail)
 }
 
+/// Whether a calculation without columns is an error.
+fn fails(expr: &Expr) -> bool {
+    let nothing = std::sync::Arc::new(arrow_schema::Schema::empty());
+    let options = arrow_array::RecordBatchOptions::new().with_row_count(Some(1));
+    let row = arrow_array::RecordBatch::try_new_with_options(nothing.clone(), Vec::new(), &options);
+    row.is_ok_and(|row| {
+        let value = engine(expr).bind(&nothing);
+        value.and_then(|value| value.evaluate(&row)).is_err()
+    })
+}
+
+/// What a condition that can fail asks of rows before the step that it waits for: it is true where the
+/// condition fails, so it takes away only rows that the condition takes away too, and no row's error is
+/// told before that step had its chance to take the row away. The condition itself stays.
+pub(super) fn early(condition: &Expr) -> Expr {
+    Expr {
+        kind: Kind::TrueIfFails(Box::new(condition.clone())),
+        ..condition.clone()
+    }
+}
+
 /// The engine's form. Options go after the arguments, in the place each function reads them.
 pub(super) fn engine(expr: &Expr) -> Engine {
     match &expr.kind {
@@ -204,6 +245,7 @@ pub(super) fn engine(expr: &Expr) -> Engine {
             value: Box::new(engine(value)),
             to: data_type(&expr.ty),
         },
+        Kind::TrueIfFails(value) => Engine::TrueIfFails(Box::new(engine(value))),
         Kind::Call {
             function,
             arguments,
@@ -222,7 +264,11 @@ pub(super) fn engine(expr: &Expr) -> Engine {
                 args,
             }
         }
-        Kind::Over { .. } => unreachable!("a window calculates it before"),
+        // A window calculated it before. Binding says that there is no such function.
+        Kind::Over { .. } => Engine::Call {
+            function: "over".into(),
+            args: Vec::new(),
+        },
     }
 }
 
@@ -342,7 +388,7 @@ pub(super) fn describe(expr: &Expr, columns: &[Column]) -> String {
             .get(*index)
             .map_or_else(|| "?".into(), |column| column.name.clone()),
         Kind::Value(value) => written(value),
-        Kind::Cast(value) => describe(value, columns),
+        Kind::Cast(value) | Kind::TrueIfFails(value) => describe(value, columns),
         Kind::Call {
             function,
             arguments,

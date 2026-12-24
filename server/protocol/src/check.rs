@@ -134,6 +134,9 @@ pub enum Kind {
         order: Vec<TypedOrder>,
         last: Option<Last>,
     },
+    /// A condition that is also true where it fails. No plan can ask for it: the server's optimizer makes
+    /// it to take rows away before the step that the condition itself has to wait for.
+    TrueIfFails(Box<Expr>),
 }
 
 pub(crate) fn check(plan: &Plan, tables: &impl Schemas) -> Result<TypedPlan> {
@@ -581,7 +584,10 @@ impl<'a> Totals<'a> {
                     column.name
                 ))
             }
-            Expression::Over(_) => unreachable!("refused before"),
+            // `select` refuses it with the name of its column.
+            Expression::Over(_) => {
+                wrong("over and a total can't be in one select. Use two selects")
+            }
         }
     }
 }
@@ -812,7 +818,7 @@ fn describe(expr: &Expr, input: &[Column]) -> String {
             format!("the number {text} ({})", expr.ty)
         }
         Kind::Value(_) => format!("a value ({})", expr.ty),
-        Kind::Cast(inner) => describe(inner, input),
+        Kind::Cast(inner) | Kind::TrueIfFails(inner) => describe(inner, input),
         Kind::Call { function, .. } => {
             format!("the result of \"{}\" ({})", function.name(), expr.ty)
         }
@@ -935,7 +941,9 @@ impl Call<'_> {
         let count = self.arguments.len();
         let places: Vec<usize> = match self.function {
             Add | Sub | Mul | Mod | Div | Floordiv | Eq | Ne | Lt | Le | Gt | Ge | Between
-            | IsIn | SameAs | Greatest | Least | FillNull | NullIf => (0..count).collect(),
+            | IsIn | SameAs | Greatest | Least | FillNull | NullIf | Previous | Next => {
+                (0..count).collect()
+            }
             When => (0..count)
                 .filter(|index| index % 2 == 1 || (index + 1 == count && count % 2 == 1))
                 .collect(),
@@ -975,7 +983,7 @@ impl Call<'_> {
         };
         let kept = matches!(
             self.function,
-            Add | Sub | Mul | Mod | Floordiv | Greatest | Least | When | FillNull
+            Add | Sub | Mul | Mod | Floordiv | Greatest | Least | When | FillNull | Previous | Next
         );
         for index in places {
             match self.arguments[index].kind {
@@ -1154,7 +1162,13 @@ fn result(call: &mut Call<'_>, options: &Options, group: Group) -> Result<(Colum
         },
         Floordiv => call.unify(0..2, true)?,
         // Its digits after the point are zeros, so the type stays.
-        Neg | Abs | Round => first(),
+        Neg | Abs => first(),
+        Round => match first() {
+            ColumnType::Decimal { digits, scale } => {
+                rounded(digits, scale, options.number.unwrap_or(0))
+            }
+            other => other,
+        },
         Floor | Ceil | Sign => ColumnType::Int64,
         Ln | Log10 | Log2 => {
             replace(&mut call.arguments[0], |expr| {
@@ -1278,19 +1292,25 @@ fn result(call: &mut Call<'_>, options: &Options, group: Group) -> Result<(Colum
                 ty: item.ty.clone(),
                 nullable: false,
             };
-            match common(&item_expr, &call.arguments[1]) {
-                Some(ty) if same_shape(&ty, &item.ty) => {
-                    replace(&mut call.arguments[1], |expr| cast(expr, &item.ty));
-                }
-                _ => {
-                    return wrong(format!(
-                        "{} has items of type {}, and {} isn't",
-                        call.describe(0),
-                        item.ty,
-                        call.describe(1)
-                    ));
-                }
+            let Some(ty) = common(&item_expr, &call.arguments[1]) else {
+                return wrong(format!(
+                    "{} has items of type {}, and {} isn't",
+                    call.describe(0),
+                    item.ty,
+                    call.describe(1)
+                ));
+            };
+            let value = &mut call.arguments[1];
+            if let (Kind::Value(Value::Float(_)), ColumnType::Float32) = (&value.kind, &item.ty) {
+                // It takes the size of the items, as next to a column.
+                value.ty = ColumnType::Float32;
+            } else if matches!(ty, ColumnType::List(_) | ColumnType::Record(_)) {
+                // They differ at most in what can be empty.
+                replace(value, |expr| cast(expr, &ty));
+                let list = ColumnType::List(Box::new(ty.with(item.nullable)));
+                replace(&mut call.arguments[0], |expr| cast(expr, &list));
             }
+            // Numbers of different sizes meet in the engine, which finds the exact value or none.
             return Ok((ColumnType::Bool, any_empty || item.nullable));
         }
         ListGet => {
@@ -1430,6 +1450,19 @@ fn arithmetic(call: &mut Call<'_>) -> Result<ColumnType> {
         ColumnType::Decimal { .. } => decimal_result(call),
         other => other,
     })
+}
+
+/// PySpark's digits for `round`, which can carry into one digit more before the point.
+fn rounded(digits: u8, scale: u8, keep: i64) -> ColumnType {
+    let whole = i32::from(digits - scale) + 1;
+    let most = i32::from(MAX_DECIMAL_DIGITS);
+    if keep < 0 {
+        // The zeros it puts before the point need their digits too.
+        let zeros = 1 + i32::try_from(keep.unsigned_abs()).map_or(most, |zeros| zeros.min(most));
+        return decimal(whole.max(zeros).min(most), 0);
+    }
+    let scale = i32::try_from(keep).map_or(i32::from(scale), |keep| keep.min(scale.into()));
+    decimal((whole + scale).min(most), scale)
 }
 
 /// PySpark's digits for `+ - * / %` on two decimals, with loss of scale allowed as it does by default.

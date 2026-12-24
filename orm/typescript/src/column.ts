@@ -29,7 +29,20 @@ type Full<K> = Exclude<K, null>
 type Whole = "int" | SmallInt
 type Floating = "float" | "float32"
 /** The kinds that go with K. Integers go with decimals and with floats, and those two don't mix. */
-type Family<K> = K extends Whole ? Numeric : K extends "decimal" ? "decimal" | Whole : K extends Floating ? Floating | Whole : K
+type Family<K> = K extends Whole ? Numeric : K extends "decimal" ? "decimal" | Whole : K extends Floating ? Floating | Whole : EitherEmpty<K>
+/** How many lists and records inside one another the next two types look through. More would be endless to tsc. */
+type Depth = 0 | 1 | 2 | 3
+type Less = [0, 0, 1, 2]
+/** The same lists and records, whether or not what is in them can be empty. */
+type EitherEmpty<K, D extends Depth = 3> = D extends 0 ? K
+  : K extends { readonly list: infer I } ? { readonly list: EitherEmpty<Full<I>, Less[D]> | null }
+  : K extends { readonly record: infer R } ? { readonly record: { readonly [P in keyof R]: EitherEmpty<Full<R[P]>, Less[D]> | null } } : K
+/** The list or the record that holds both: what can be empty in one can be empty in it. */
+type Holding<A, B, D extends Depth = 3> = D extends 0 ? A | B
+  : [A, B] extends [{ readonly list: infer I }, { readonly list: infer J }] ? { readonly list: Holding<Full<I>, Full<J>, Less[D]> | Null<I> | Null<J> }
+  : [A, B] extends [{ readonly record: infer R }, { readonly record: infer S }]
+    ? { readonly record: { readonly [P in keyof R]: P extends keyof S ? Holding<Full<R[P]>, Full<S[P]>, Less[D]> | Null<R[P]> | Null<S[P]> : R[P] } }
+  : A
 /** A value or a column that can be compared with a column of kind K. */
 type Same<K, N extends null> = LiteralOf<Full<K>> | Typed<AsKind<Family<Full<K>>> | N>
 type Text<N extends null> = string | Typed<"text" | N>
@@ -54,7 +67,7 @@ type Wider<A, B> = A extends unknown ? B extends unknown
   : Extract<A | B, Floating> extends never
     ? "int" extends A | B ? "int" : "int32" extends A | B ? "int32" : "int16" extends A | B ? "int16" : "int8"
   : "float" : never : never
-type Beside<K, V> = K extends Numeric ? Wider<K, Full<KindBeside<K, V>>> : K
+type Beside<K, V> = K extends Numeric ? Wider<K, Full<KindBeside<K, V>>> : Holding<K, Full<KindBeside<K, V>>>
 type Summed<K> = K extends Whole ? "int" : K extends Floating ? "float" : K
 type Averaged<K> = K extends "decimal" ? "decimal" : "float"
 type Divided<K, B> = K extends unknown ? B extends unknown ? "decimal" extends K | B ? "decimal" : K | B extends "float32" ? "float32" : "float" : never : never
@@ -62,6 +75,12 @@ type Divided<K, B> = K extends unknown ? B extends unknown ? "decimal" extends K
 type Operand<K> = (K extends "decimal" ? number | bigint | string : K extends Whole ? number | bigint | `${number}` : number | bigint)
   | Typed<AsKind<Family<K>> | null>
 type NullOf<V> = V extends Typed<infer B> ? Null<B> : never
+
+/** The columns that union() can put under those of S. */
+export type Alike<S> = { readonly [P in keyof S]: Typed<AsKind<Family<Full<KindOf<S[P]>>>> | null> }
+export type United<S, T extends Alike<S>> = Flat<
+  { readonly [P in keyof S]: Column<AsKind<Beside<Full<KindOf<S[P]>>, T[P]>> | Null<KindOf<S[P]>> | NullOf<T[P]>> }
+>
 
 export interface Conversion { errors: "null" }
 /** Empty values go last. */
@@ -297,7 +316,8 @@ interface BoolKind<K extends Kind | null> {
 
 interface ListOf<K extends Kind | null, I extends Kind | null> {
   listLength(): Column<"int" | Null<K>>
-  listContains<N extends null = never>(value: LiteralOf<Full<I>> | Typed<AsKind<Family<Full<I>>> | N>): Column<"bool" | Null<K> | N>
+  /** Whether an item is this value. Empty when none is and one of them is empty. */
+  listContains<N extends null = never>(value: LiteralOf<Full<I>> | Typed<AsKind<Family<Full<I>>> | N>): Column<"bool" | Null<K> | Null<I> | N>
   /** The item in this place, from 0, or empty. */
   listGet(place: number | bigint | Typed<Whole | null>): Column<I | null>
 }

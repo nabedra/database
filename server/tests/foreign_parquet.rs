@@ -114,7 +114,7 @@ fn files_of_duckdb_pandas_and_spark_give_the_values_they_were_given() {
         read_files += 1;
     }
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
-    assert!(read_files >= 11, "only {read_files} files");
+    assert!(read_files >= 14, "only {read_files} files");
 }
 
 #[test]
@@ -137,7 +137,7 @@ fn what_the_contract_has_no_type_for_is_refused_with_the_columns_name() {
         }
         refused += 1;
     }
-    assert!(refused >= 6, "only {refused} files");
+    assert!(refused >= 13, "only {refused} files");
 }
 
 #[test]

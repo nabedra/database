@@ -50,6 +50,8 @@ class Reading(Model, table="readings", key="id"):
     place: Column[int] = column(bits=16)
     level: Column[int] = column(bits=32)
     heat: Column[float] = column(bits=32)
+    near: Column[list[int]] = column(bits=8)
+    marks: Column[list[int | None]] = column(bits=8)
 
 
 class Sales(Model):
@@ -299,6 +301,40 @@ def math_on_small_numbers(db: Database) -> Query[Row]:
         both=Reading.level // place, part=place * 0.5, exact=place * Decimal("0.05"), total=place.sum().over(),
         most=greatest(place, 5), filled=place.null_if(100000).fill_null(0), kind=when(place > 100000, 1).otherwise(place),
         warm=heat * 0.5, warmer=heat + 1, cold=heat / 2)
+
+
+def rounding_a_decimal(db: Database) -> Query[Row]:
+    """9999999999.99 rounds to 10000000000, which has a digit more. What comes after keeps that type."""
+    return db.table(Order).select(
+        whole=Order.price.round(), tens=Order.price.round(-1), same=Order.price.round(5), mean=Order.price.round().avg().over(),
+        up=Order.price.round() > Order.price, either=when(Order.quantity > 1, Order.price.round()).otherwise(Order.price))
+
+
+def lists_of_small_numbers(db: Database) -> Query[Row]:
+    """Two lists of one item type are one type, also when only one of them can have empty items."""
+    near, marks = Reading.near, Reading.marks
+    return db.table(Reading).select(
+        has=marks.list_contains(7), never=marks.list_contains(300), first=near.list_get(0), same=near == marks, alike=marks.same_as(near),
+        either=when(Reading.place > 0, near).otherwise(marks), other=when(Reading.place > 0, marks).otherwise(near),
+        before=near.list_get(0).previous(default=0).over(order_by=Reading.id))
+
+
+def union_of_lists(db: Database) -> Query[Row]:
+    return (db.table(Reading).select(Reading.id, seen=Reading.near)
+        .union(db.table(Reading).select(Reading.id, seen=Reading.marks)))
+
+
+def not_a_number_as_a_value(db: Database) -> Query[Row]:
+    """A value alone is a column too: as a group, and in what over() looks at."""
+    nan = float("nan")
+    return db.table(Visit).select(odd=Visit.seconds.is_in([nan]), visits=count(), most=when(Visit.paid, nan).otherwise(0.0).max())
+
+
+def windows_over_values(db: Database) -> Query[Row]:
+    nan = float("nan")
+    return db.table(Visit).select(
+        Visit.id, place=row_number().over(order_by=[Visit.seconds == nan, Visit.id]),
+        total=Visit.weight.fill_null(nan).sum().over(Visit.page))
 
 
 def math_on_floats(db: Database) -> Query[Row]:

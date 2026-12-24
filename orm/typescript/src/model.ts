@@ -1,7 +1,7 @@
 /** Models: the tables and the answers a program works with. */
 import type { Column, Columns, Flat, KindOf, Shape, Typed } from "./column.js"
 import {
-  Expression, checkDigits, declared, declaredType, modelObject, ownerOf, shapeEntries,
+  Expression, declaration, declared, declaredType, modelObject, ownerOf, shapeEntries, wrongDigits,
 } from "./expression.js"
 import { checkName, decimalType, inWords, scalar, type Kind, type ListKind } from "./kinds.js"
 import { quoted, refuse, suggest } from "./mistakes.js"
@@ -22,19 +22,19 @@ export function int(bits: 32): Column<"int32">
 export function int(bits: 16): Column<"int16">
 export function int(bits: 8): Column<"int8">
 export function int(bits: 64 | 32 | 16 | 8 = 64): never {
-  if (![64, 32, 16, 8].includes(bits)) refuse(`int() has 64, 32, 16 or 8 bits, not ${String(bits)}. Write int().`)
-  return declared(scalar(bits === 64 ? "int" : `int${bits}`)) as never
+  const wrong = [64, 32, 16, 8].includes(bits) ? null : `int() has 64, 32, 16 or 8 bits, not ${String(bits)}. Write int().`
+  return declared(scalar(bits === 64 || wrong !== null ? "int" : `int${bits}`), wrong) as never
 }
 export function float(): Column<"float">
 export function float(bits: 64): Column<"float">
 export function float(bits: 32): Column<"float32">
 export function float(bits: 64 | 32 = 64): never {
-  if (bits !== 64 && bits !== 32) refuse(`float() has 64 or 32 bits, not ${String(bits)}. Write float().`)
-  return declared(scalar(bits === 64 ? "float" : "float32")) as never
+  const wrong = bits === 64 || bits === 32 ? null : `float() has 64 or 32 bits, not ${String(bits)}. Write float().`
+  return declared(scalar(bits === 32 ? "float32" : "float"), wrong) as never
 }
 /** An exact number: `decimal(12, 2)` has 12 digits, 2 of them after the point. Without them it has 18 and 4. */
 export function decimal(digits = 18, scale = 4): Column<"decimal"> {
-  return declared(decimalType(...checkDigits(digits, scale, "decimal")))
+  return declared(decimalType(digits, scale), wrongDigits(digits, scale, "decimal"))
 }
 export function bool(): Column<"bool"> { return declared(scalar("bool")) }
 export function date(): Column<"date"> { return declared(scalar("date")) }
@@ -42,18 +42,19 @@ export function date(): Column<"date"> { return declared(scalar("date")) }
 export function timestamp(): Column<"timestamp"> { return declared(scalar("timestamp")) }
 export function bytes(): Column<"bytes"> { return declared(scalar("bytes")) }
 export function list<K extends Kind | null>(item: Typed<K>): Column<{ readonly list: K }> {
-  const type = declaredType(item)
-  if (type === null) return refuse("list() needs the type of its items. Write list(text()).")
-  return declared<ListKind>({ name: "list", item: type, empty: false }) as unknown as Column<{ readonly list: K }>
+  const { type, wrong } = declaration(item) ?? { type: scalar("text"), wrong: "list() needs the type of its items. Write list(text())." }
+  return declared<ListKind>({ name: "list", item: type, empty: false }, wrong) as unknown as Column<{ readonly list: K }>
 }
 export function record<S extends Shape>(fields: S): Column<{ readonly record: { readonly [P in keyof S]: KindOf<S[P]> } }> {
+  let mistake: string | null = null
   const entries = Object.entries(fields).map(([name, field]) => {
-    const type = declaredType(field)
-    if (type === null) return refuse(`The field ${quoted(name)} of record() needs a type. Write ${name}: text().`)
+    const { type, wrong } = declaration(field)
+      ?? { type: scalar("text"), wrong: `The field ${quoted(name)} of record() needs a type. Write ${name}: text().` }
+    mistake ??= wrong
     return [checkName(name, "a field"), type] as const
   })
-  if (entries.length === 0) refuse("record() needs at least one field, such as record({ street: text() }).")
-  return declared({ name: "record", fields: entries, empty: false }) as never
+  if (entries.length === 0) mistake = "record() needs at least one field, such as record({ street: text() })."
+  return declared({ name: "record", fields: entries, empty: false }, mistake) as never
 }
 
 /** A table of the database: its name, its columns, and the one that tells its rows apart. */
@@ -62,7 +63,7 @@ export function model<S extends Shape, P extends KeyName<S> = never>(
 ): Model<S, P> {
   checkName(table, "a table")
   const entries = shapeEntries(columns, "model()", `model("${table}", { id: text() })`).map(([name, column]) => {
-    const type = declaredType(column)
+    const type = declaredType(column, name)
     if (type === null) return refuse(`${quoted(name)} needs a type. Write ${name}: text(), or shape() for a calculation.`)
     return [checkName(name, "a column"), type] as const
   })
@@ -86,7 +87,7 @@ export function shape<S extends Shape>(columns: S): Columns<S> {
   const entries = shapeEntries(columns, "shape()", "shape({ total: column.sum() })").map(([name, column]) => {
     if (!(column instanceof Expression)) return refuse(`shape() takes columns, not ${typeof column === "string" ? "text" : typeof column}. Write ${name}: column.sum().`)
     definitions.set(checkName(name, "a column"), column)
-    return [name, column.type] as const
+    return [name, declaredType(column, name) ?? column.type] as const
   })
   return modelObject({ label: "The shape", table: null, key: null, columns: entries, definitions }) as unknown as Columns<S>
 }

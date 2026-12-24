@@ -226,7 +226,7 @@ pub enum Last {
 }
 
 /// A value written in the query, already exact.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Value {
     Text(String),
     Int(i64),
@@ -237,6 +237,36 @@ pub enum Value {
     Timestamp(i64),
     Bytes(Vec<u8>),
     Null(ColumnType),
+}
+
+/// Two are the same when they are written the same. Unlike in a query, `NaN` is itself, or an expression
+/// that holds it would never be found again, and -0.0 isn't 0.0.
+impl PartialEq for Value {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Text(a), Self::Text(b)) => a == b,
+            (Self::Int(a), Self::Int(b)) => a == b,
+            (Self::Float(a), Self::Float(b)) => a.to_bits() == b.to_bits(),
+            (
+                Self::Decimal {
+                    value: a,
+                    digits: p1,
+                    scale: s1,
+                },
+                Self::Decimal {
+                    value: b,
+                    digits: p2,
+                    scale: s2,
+                },
+            ) => (a, p1, s1) == (b, p2, s2),
+            (Self::Bool(a), Self::Bool(b)) => a == b,
+            (Self::Date(a), Self::Date(b)) => a == b,
+            (Self::Timestamp(a), Self::Timestamp(b)) => a == b,
+            (Self::Bytes(a), Self::Bytes(b)) => a == b,
+            (Self::Null(a), Self::Null(b)) => a == b,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

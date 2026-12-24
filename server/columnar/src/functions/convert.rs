@@ -1,5 +1,6 @@
 //! Conversions: the ones a user asks for, and the ones that give two arguments one type.
 
+use std::borrow::Cow;
 use std::fmt::Write;
 use std::sync::Arc;
 
@@ -278,10 +279,33 @@ fn to_decimal(mut args: Args) -> Result<Bound> {
     })
 }
 
+/// Where the digits 0 to 9 of other scripts start: those that Java's `BigDecimal`, and so PySpark,
+/// reads in a decimal. PySpark reads only 0 to 9 in ints and floats.
+const ZEROS: [u16; 36] = [
+    0x0660, 0x06f0, 0x07c0, 0x0966, 0x09e6, 0x0a66, 0x0ae6, 0x0b66, 0x0be6, 0x0c66, 0x0ce6, 0x0d66,
+    0x0de6, 0x0e50, 0x0ed0, 0x0f20, 0x1040, 0x1090, 0x17e0, 0x1810, 0x1946, 0x19d0, 0x1a80, 0x1a90,
+    0x1b50, 0x1bb0, 0x1c40, 0x1c50, 0xa620, 0xa8d0, 0xa900, 0xa9d0, 0xa9f0, 0xaa50, 0xabf0, 0xff10,
+];
+
+/// The same text with the digits of other scripts as 0 to 9.
+fn plain_digits(text: &str) -> Cow<'_, str> {
+    if text.is_ascii() {
+        return Cow::Borrowed(text);
+    }
+    let plain = |char: char| {
+        let code = u32::from(char);
+        let last = ZEROS.partition_point(|zero| u32::from(*zero) <= code);
+        let digit = code - u32::from(*ZEROS.get(last.checked_sub(1)?)?);
+        char::from_digit(digit, 10)
+    };
+    Cow::Owned(text.chars().map(|c| plain(c).unwrap_or(c)).collect())
+}
+
 /// Reads a number such as `-12.5` or `1.25e3`, rounding half away from zero.
 fn parse_decimal(text: &str, digits: i32, scale: i32) -> Result<i128> {
     let wrong = || invalid(text, "number");
-    let (negative, number) = match trimmed(text) {
+    let plain = plain_digits(text);
+    let (negative, number) = match trimmed(&plain) {
         number if number.starts_with('-') => (true, &number[1..]),
         number => (false, number.strip_prefix('+').unwrap_or(number)),
     };
@@ -631,11 +655,21 @@ fn converted(array: &ArrayRef, to: &DataType) -> Result<ArrayRef> {
             let array = array.as_primitive::<Decimal128Type>();
             wider::<_, Float64Type>(array, to, |value| decimal_to_float(value, scale))
         }
-        (DataType::Decimal128(_, from), DataType::Decimal128(_, to_scale)) => {
+        (DataType::Decimal128(from_digits, from), DataType::Decimal128(digits, to_scale)) => {
             let change = *to_scale as i32 - *from as i32;
             let array = array.as_primitive::<Decimal128Type>();
             let one = power(change.abs());
             match change {
+                // As in a percentile, whose type has more digits after the point up to 38 in all.
+                1.. if *from_digits as i32 + change > *digits as i32 => {
+                    let digits = *digits as i32;
+                    let out = each_valid(array.len(), array.nulls(), |row| {
+                        let value = array.value(row).checked_mul(one);
+                        let value = value.filter(|value| fits(*value, digits));
+                        value.ok_or(Error::Overflow("more digits after the point"))
+                    })?;
+                    primitive::<Decimal128Type>(out, array.nulls().cloned(), to)
+                }
                 0.. => wider::<_, Decimal128Type>(array, to, |value| value.wrapping_mul(one)),
                 _ => wider::<_, Decimal128Type>(array, to, |value| half_up(value, one)),
             }
@@ -725,10 +759,7 @@ fn write_value(out: &mut Writer, array: &dyn Array, row: usize) -> Result<()> {
             dates::write_timestamp(out, value);
         }
         DataType::Utf8 => out.push(array.as_string::<i32>().value(row)),
-        DataType::Binary => match std::str::from_utf8(array.as_binary::<i32>().value(row)) {
-            Ok(text) => out.push(text),
-            Err(_) => return Err(invalid("a value of bytes", "text in UTF-8")),
-        },
+        DataType::Binary => write_bytes(out, array.as_binary::<i32>().value(row)),
         DataType::List(_) => {
             let items = array.as_list::<i32>().value(row);
             out.push("[");
@@ -747,6 +778,25 @@ fn write_value(out: &mut Writer, array: &dyn Array, row: usize) -> Result<()> {
         _ => {}
     }
     out.check(0, "to_text")
+}
+
+/// Bytes as the text they hold in UTF-8, with `�` where Java puts it for those that hold none.
+fn write_bytes(out: &mut Writer, mut bytes: &[u8]) {
+    loop {
+        let error = match std::str::from_utf8(bytes) {
+            Ok(text) => return out.push(text),
+            Err(error) => error,
+        };
+        let (text, rest) = bytes.split_at(error.valid_up_to());
+        out.push(&String::from_utf8_lossy(text));
+        out.push("\u{fffd}");
+        let wrong = match rest {
+            // Half of a pair of UTF-16 is one wrong character, and not three wrong bytes.
+            [0xed, 0xa0..=0xbf, 0x80..=0xbf, ..] => 3,
+            _ => error.error_len().unwrap_or(rest.len()),
+        };
+        bytes = &rest[wrong..];
+    }
 }
 
 fn write_inner(out: &mut Writer, array: &dyn Array, row: usize, first: bool) -> Result<()> {

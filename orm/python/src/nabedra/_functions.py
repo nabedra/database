@@ -1,12 +1,12 @@
 """What each function of orm/contract/olap/functions.json takes and gives, and the messages for a wrong use."""
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import re
 
 from ._types import (
     BOOL, DATE, FLOAT, INT, MOMENTS, NUMBERS, PHRASES, TEXT, TIMESTAMP, Type, arithmetic, decimal_type, fitted,
-    list_type, literal, shown, widest,
+    list_type, literal, rounded, shown, widest,
 )
 from .errors import QueryError
 
@@ -29,7 +29,8 @@ Result = Type | str | Callable[[Sequence[Type]], Type]
 class Function:
     """needs: one for each argument, the last one repeated when many. result: a type, "same" or a rule.
 
-    empty says when the answer is empty: "any" argument, "never", "always", "last" argument or "all" arguments.
+    empty says when the answer is empty: "any" argument, "never", "always", "last" argument or "all" arguments. With
+    "item" also when an item of the list can be: nobody knows whether an empty one is the one that isn't found.
     """
 
     __slots__ = ("empty", "many", "needs", "result", "total")
@@ -60,7 +61,8 @@ def _several(names: str, *args: object, **options: object) -> dict[str, Function
 FUNCTIONS: dict[str, Function] = {
     **_several("add sub mul div mod", "mix mix", "arithmetic"),
     "floordiv": Function("int int", lambda types: arithmetic("floordiv", types[0], types[1])),
-    **_several("neg abs round", "number"),
+    **_several("neg abs", "number"),
+    "round": Function("number", "round"),
     **_several("floor ceil sign", "number", INT),
     **_several("sqrt exp sin cos tan", "number", FLOAT),
     **_several("ln log10 log2", "number", FLOAT, "always"),
@@ -108,7 +110,7 @@ FUNCTIONS: dict[str, Function] = {
     "to_date": Function("readable", DATE),
     "to_timestamp": Function("instant", TIMESTAMP),
     "list_length": Function("list", INT),
-    "list_contains": Function("list item", BOOL),
+    "list_contains": Function("list item", BOOL, "item"),
     "list_get": Function("list int", lambda types: _item(types[0]), "always"),
     "field": Function("record", "field", "field"),
     "count_rows": Function("", INT, "never", total="total"),
@@ -249,7 +251,8 @@ def _fits(fn: str, value: object, kind: Type, near: Type | None) -> None:
 
 
 def check(fn: str, values: Sequence[object], types: Sequence[Bound], names: Callable[[int], str],
-          plain: Sequence[object] = ()) -> tuple[Type, list[list[object] | None]]:
+          plain: Sequence[object] = (), options: Mapping[str, object] | None = None,
+          ) -> tuple[Type, list[list[object] | None]]:
     """The type of fn over these arguments and the wire form of each plain Python value among them.
 
     types has None where values has a Python value. Raises QueryError with the correction.
@@ -300,6 +303,8 @@ def check(fn: str, values: Sequence[object], types: Sequence[Bound], names: Call
         return result, wires
     if result == "same":
         return found[0], wires
+    if result == "round":
+        return rounded(found[0], int(str((options or {}).get("digits", 0)))), wires
     if result == "digits":
         return decimal_type(int(str(plain[0])), int(str(plain[1]))), wires
     if result == "field":

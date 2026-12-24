@@ -1,5 +1,5 @@
 /** A question to the database, one step after another. */
-import type { Column, Columns, Condition, Flat, KindOf, Ordering, RowOf, RowShape, Shape, Typed } from "./column.js"
+import type { Alike, Column, Columns, Condition, Flat, KindOf, Ordering, RowOf, RowShape, Shape, Typed, United } from "./column.js"
 import { NotFoundError, ProtocolError, ValidationError } from "./errors.js"
 import {
   Expression, beyondOltp, bind, checkColumn, checkCondition, checkOrder, checkRow, declaredType, isPlainColumn, isUnfinished, label, orderWire, ownerOf,
@@ -87,7 +87,7 @@ function calculations(shape: unknown, step: Step, method: string, example: strin
     : owner.columns.map(([name, type]) => [name, step.refs.get(owner)?.has(name) ? (shape as Record<string, Expression>)[name] : type])
   return entries.map(([name, value]) => {
     checkName(name, "a column")
-    const declared = value instanceof Expression ? declaredType(value) : owner?.definitions === null ? value as Type : null
+    const declared = value instanceof Expression ? declaredType(value, name) : owner?.definitions === null ? value as Type : null
     if (declared === null) return [name, checkColumn(value, method, example)]
     const column = step.columns[step.named(name)]
     if (familyOf(column.type) !== familyOf(declared)) {
@@ -265,7 +265,7 @@ export class Query<S extends Shape> implements AsyncIterable<Flat<RowOf<S>>> {
   }
 
   /** The rows of both, repeated ones included. */
-  union(other: Query<S>): Query<S> {
+  union<T extends Shape & Alike<S>>(other: Query<T>): Query<United<S, T>> {
     const state = states.get(this)!
     const second = stateOf(other)
     needsOlap(state, "union()")
