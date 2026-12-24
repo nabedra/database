@@ -22,25 +22,29 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 import olap_machines
-from olap_machines import IMAGE, KEPT, PREFIX, QUERIES, ROOT, SAVE, Journey, clean, run
+from olap_machines import (BUCKET, IMAGE, KEPT, PREFIX, ROOT, SAVE, STORE_KEY, STORE_SECRET, Journey, clean, run)
 
-# One writer whose writes are timed one by one, then eight at once.
+FILES = f's3://{BUCKET}/files/'
+
+# One writer whose writes are timed one by one, then eight at once, each in its own table or all in one.
 WRITES = r'''
 import json, os, sys, threading, time
 from nabedra import Column, Database, Model
 from nabedra.errors import OverloadedError
 token = json.load(open('nabedra-database.auth.json'))['data_token']
 db = Database(url='http://127.0.0.1:8000', token=token, mode='olap')
-class Note(Model, table='notes', key='id'):
-    id: Column[int]
-    text: Column[str]
+def note(which):
+    class Note(Model, table=f'notes{which}', key='id'):
+        id: Column[int]
+        text: Column[str]
+    return Note
 if sys.argv[1] == 'make':
-    db.create_table(Note)
+    [db.create_table(note(which)) for which in range(8)]
     sys.exit()
-first, count, writers = map(int, sys.argv[2:])
-table = db.table(Note).describe().id
+first, count, writers, tables = map(int, sys.argv[2:])
+tables = [db.table(note(which)).describe().id for which in range(tables)]
 said, times, refused = threading.Lock(), [], []
-def write(number):
+def write(table, number):
     # Ten rows of a kilobyte that can't be made smaller.
     values = [[number * 10 + n for n in range(10)], [os.urandom(512).hex() for _ in range(10)]]
     began = time.perf_counter()
@@ -52,13 +56,13 @@ def write(number):
             refused.append(number)
             time.sleep(0.05)
     accepted = time.perf_counter() - began
-    receipt = receipt.wait(timeout=60, poll_interval=0.005)
+    receipt = receipt.wait(timeout=600, poll_interval=0.005)
     assert receipt.state == 'succeeded', receipt
     with said:
         times.append([accepted * 1000, (time.perf_counter() - began) * 1000])
 def writer(which):
     for number in range(which, count, writers):
-        write(first + number)
+        write(tables[which % len(tables)], first + number)
 began = time.perf_counter()
 threads = [threading.Thread(target=writer, args=(n,)) for n in range(writers)]
 [thread.start() for thread in threads]
@@ -78,11 +82,37 @@ import json, os, sys, time
 sys.path.insert(0, '/opt/repo/scripts/testing')
 import duckdb, olap_plans_against_duckdb as plans, plan_tpch
 from nabedra import Database
+from nabedra.errors import OverloadedError, UnknownOutcomeError
+from nabedra.table import Table
 db = Database('http://127.0.0.1:8000', os.environ['NABEDRA_TOKEN'], mode='olap', timeout=600)
 duck = duckdb.connect('/tmp/tpch.duck')
 if sys.argv[1] == 'load':
-    duck.execute(f'INSTALL tpch; LOAD tpch; CALL dbgen(sf={float(sys.argv[2])})')
+    # The tables get their rows from files in the bucket, because millions of rows through the ORM take an hour.
+    duck.execute(f'INSTALL tpch; LOAD tpch; INSTALL httpfs; LOAD httpfs; CALL dbgen(sf={float(sys.argv[2])})')
+    duck.execute(f"""CREATE SECRET (TYPE s3, KEY_ID '{os.environ['STORE_KEY']}', SECRET '{os.environ['STORE_SECRET']}',
+        ENDPOINT '{os.environ['STORE']}', URL_STYLE 'path', USE_SSL false, REGION 'us-east-1')""")
+    insert, Table.insert_many = Table.insert_many, lambda self, rows: None
     plans.tpch_tables(db, duck)
+    Table.insert_many = insert
+    order = {'lineitem': 'l_orderkey, l_linenumber', 'partsupp': 'ps_partkey, ps_suppkey'}
+    for name in sorted(table.name for table in db.tables()):
+        prefix = duck.execute(f'DESCRIBE {name}').fetchall()[0][0].split('_')[0]
+        table = db.table(name)
+        picked = ', '.join(f'row_number() OVER (ORDER BY {order[name]}) - 1 AS id' if slot.name == 'id' and name in order
+                           else f'{prefix}_{slot.name} AS "{slot.name}"' for slot in table._scope.slots)
+        duck.execute(f'CREATE OR REPLACE TEMP TABLE part AS SELECT {picked} FROM {name}')
+        rows, step, loaded = duck.execute('SELECT count(*) FROM part').fetchone()[0], 600_000, 0
+        for first in range(0, rows, step):
+            path = f"{os.environ['STORE_FILES']}{name}/{first}.parquet"
+            duck.execute(f"COPY (SELECT * FROM part LIMIT {step} OFFSET {first}) TO '{path}' (FORMAT parquet)")
+            while True:
+                try:
+                    table.load(path)
+                    break
+                except (OverloadedError, UnknownOutcomeError) as error:  # A file is loaded once, however often it is asked.
+                    print(name, first, error, file=sys.stderr)
+                    time.sleep(1)
+        assert table.count() == rows, name
     sys.exit()
 duck.execute('LOAD tpch')
 took, wrong = {}, {}
@@ -199,15 +229,16 @@ class Copies(Journey):
             time.sleep(20)
             two = self.cost()
             quiet = [(b - a) / (two[0] - one[0]) for a, b in zip(one[1:], two[1:])]
-            self.first.python(WRITES, 'write', str(first), '20', '1')  # The first ones open connections.
+            self.first.python(WRITES, 'write', str(first), '20', '1', '1')  # The first ones open connections.
             before = self.cost()
-            alone = json.loads(self.first.python(WRITES, 'write', str(first + 20), '300', '1').stdout)
+            alone = json.loads(self.first.python(WRITES, 'write', str(first + 20), '300', '1', '1').stdout)
             after = self.cost()
-            many = json.loads(self.first.python(WRITES, 'write', str(first + 320), '1200', '8').stdout)
+            many = json.loads(self.first.python(WRITES, 'write', str(first + 320), '800', '8', '8').stdout)
+            same = json.loads(self.first.python(WRITES, 'write', str(first + 1_120), '80', '8', '1').stdout)
             first += 2_000
             cost = [round(((b - a) - rest * (after[0] - before[0])) / alone['writes'])
                     for a, b, rest in zip(before[1:], after[1:], quiet)]
-            found[count] = dict(sent=cost[0], written=cost[1], sent_a_second_at_rest=round(quiet[0]), alone=alone, eight=many)
+            found[count] = dict(sent=cost[0], written=cost[1], sent_a_second_at_rest=round(quiet[0]), alone=alone, eight=many, eight_in_one_table=same)
             self.record(f'{count} machines take writes', True, **found[count])
         least, most = found[min(found)], found[max(found)]
         for what in ('sent', 'written'):
@@ -220,7 +251,10 @@ class Copies(Journey):
         token = json.loads(self.first.shell('cat nabedra-database.auth.json').stdout)['data_token']
         run('docker', 'run', '-d', '--init', '--name', PREFIX + 'client', '--network', f'container:{self.first.name}',
             '-v', f'{ROOT}/orm:/opt/repo/orm:ro', '-v', f'{ROOT}/scripts:/opt/repo/scripts:ro', '-e', 'NABEDRA_TOKEN',
-            '-e', 'PYTHONDONTWRITEBYTECODE=1', IMAGE, 'sleep', 'infinity', env={**os.environ, 'NABEDRA_TOKEN': token})
+            '-e', 'STORE', '-e', 'STORE_KEY', '-e', 'STORE_SECRET', '-e', 'STORE_FILES',
+            '-e', 'PYTHONPATH=/opt/repo/orm/python/src', '-e', 'PYTHONDONTWRITEBYTECODE=1', IMAGE, 'sleep', 'infinity',
+            env={**os.environ, 'NABEDRA_TOKEN': token, 'STORE': f'{self.store}:9000', 'STORE_KEY': STORE_KEY,
+                 'STORE_SECRET': STORE_SECRET, 'STORE_FILES': FILES})
         run('docker', 'exec', PREFIX + 'client', 'pip', 'install', '-q', '--root-user-action=ignore', 'duckdb==2.0.1', timeout=300)
         run('docker', 'exec', '-i', PREFIX + 'client', 'sh', '-c', 'cat > /tmp/questions.py', input=QUESTIONS)
 
@@ -233,7 +267,7 @@ class Copies(Journey):
         requests = self.counted(lambda: said.append(json.loads(self.questions('ask').splitlines()[-1])))
         kinds = Counter()
         for method, path in ((row[1], row[2].partition('?')[0]) for machine in requests for row in machine):
-            path = re.sub(r'[0-9a-f]{8}-[0-9a-f-]{27}|[0-9a-f]{16,}|\d+', '*', path.partition(f'{olap_machines.BUCKET}/')[2])
+            path = re.sub(r'[0-9a-f]{8}-[0-9a-f-]{27}|[0-9a-f]{16,}|\d+', '*', path.partition(f'{BUCKET}/')[2])
             kinds[f'{method} {path}'] += 1
         data = [sum(row[1] == 'GET' and '.parquet' in row[2] for row in machine) for machine in requests]
         found = dict(seconds=said[0]['seconds'], requests=sum(map(len, requests)), data=sum(data), data_of_each=data)
@@ -358,7 +392,7 @@ print(len(paths))
         self.record('a query has the room that copies of files took', all(one.get('rows') == 48_000 for one in said)
                     and used - copies > size - before[0] and copies < before[1], said=said, disk=size,
                     copies_before=before[1], free_before=size - before[0], most_rows_on_disk=used - copies, copies_then=copies)
-        self.record('copies take no more than three quarters', max(one[1] for one in seen) <= size * 0.76,
+        self.record('copies take no more than three quarters', max(one[1] for one in seen) * 4 <= size * 3,
                     most=max(one[1] for one in seen))
         # Another program fills the disk.
         filled = self.first.shell(f'dd if=/dev/zero of=/small/other bs=1M count={size * 8 // 10 >> 20} oflag=dsync '
@@ -368,7 +402,7 @@ print(len(paths))
     def run(self):
         steps = self.options.steps.split(',')
         if 'homes' in steps:
-            self.more = {'NABEDRA_TEST_OLAP_PIECE_BYTES': ''}  # The tables are large enough to be divided.
+            self.more = {'NABEDRA_TEST_OLAP_PIECE_BYTES': '', 'NABEDRA_FILES': FILES}  # The tables are large enough to be divided.
         if 'room' in steps:
             assert steps == ['room'], 'the step room has a cluster of its own'
             self.more = {'NABEDRA_DATA_DIR': '/small/data', 'NABEDRA_TEMP_DIR': '/small/temp'}
