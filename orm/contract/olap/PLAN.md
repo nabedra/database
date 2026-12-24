@@ -248,6 +248,7 @@ These are the documented rules the records ask for. Where PySpark 4 and DuckDB d
 | A value next to a small int column | Has the column's size, so `col.e * 100` of an `int8` is an error when it doesn't fit, never another number. PySpark works it out as an `int`. For that, write `col.e.to_int() * 100` |
 | Comparing decimals, and decimals with ints | Is exact. PySpark rounds both to one type of 38 digits first, so there `1 < 1.0000000001` can be false |
 | `percentile` between two floats whose distance no float holds | Is the value between them. PySpark gives `Infinity` |
+| `stddev`, `variance`, `correlation` of floats whose squares no float holds | Are the right number, or an error when no float holds it either. PySpark gives `Infinity`, `NaN` or 0 |
 | `floor`, `ceil`, `sign` | Give an `int`, and refuse a float that has none, such as `NaN` or `1e300` |
 | `extract` without a match, `list_get` outside the list | An empty value |
 | `split` | Cuts at a text, not at a pattern |
