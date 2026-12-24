@@ -1,4 +1,3 @@
-import { setTimeout as delay } from "node:timers/promises"
 import type { Column, Columns, Flat, KindOf, Shape } from "./column.js"
 import { NabedraError, NotFoundError, ProtocolError, TransportError, ValidationError } from "./errors.js"
 import { ownerOf, type Owner } from "./expression.js"
@@ -9,8 +8,10 @@ import { Query } from "./query.js"
 import { Table, fileSource, readColumns, readDescription, type BadRows, type FileFormat } from "./table.js"
 import {
   hasFields,
+  pause,
   retryableRead,
   Transport,
+  until,
   validDuration,
   type JsonObject,
   type ReceiptError,
@@ -118,7 +119,7 @@ export class RequestReceipt {
       const remaining = deadline - performance.now() / 1000
       if (remaining <= 0) throw expired()
       const waitMs = Math.min(2_147_483_647, Math.ceil(Math.min(interval, remaining) * 1000))
-      await delay(waitMs)
+      await pause(waitMs, this.#transport.signal)
       const budget = deadline - performance.now() / 1000
       if (budget <= 0) throw expired()
       try {
@@ -143,26 +144,53 @@ export class RequestReceipt {
 export class Database {
   readonly #transport: Transport
   readonly #connection: Connection
-  readonly #descriptions = new Map<string, Promise<TableDescription>>()
+  readonly #descriptions: Map<string, Promise<TableDescription>>
+  /** The transport without a signal, for what all requests need. */
+  readonly #shared: Transport
 
   constructor(options?: DatabaseOptions)
   constructor(url: string | null | undefined, options?: Omit<DatabaseOptions, "url">)
   constructor(url: string | null | undefined, token?: string | null, options?: Omit<DatabaseOptions, "url" | "token">)
   constructor(urlOrOptions?: DatabaseOptions | string | null, second?: string | null | Omit<DatabaseOptions, "url">,
     third: Omit<DatabaseOptions, "url" | "token"> = {}) {
+    if (urlOrOptions instanceof Database) {
+      // Only withSignal() gives these.
+      this.#shared = urlOrOptions.#shared
+      this.#transport = new Transport(this.#shared, second as unknown as AbortSignal)
+      this.#descriptions = urlOrOptions.#descriptions
+      this.#connection = this.#connect(urlOrOptions.mode)
+      return
+    }
     const options: DatabaseOptions = urlOrOptions !== null && typeof urlOrOptions === "object" ? urlOrOptions
       : second !== null && typeof second === "object" ? { ...second, url: urlOrOptions } : { ...third, url: urlOrOptions, token: second }
     const { url, token, mode = "oltp", timeout, caFile, database, apiUrl, readRetries } = options
     if (mode !== "olap" && mode !== "oltp") throw new ValidationError("Mode must be olap or oltp")
     if (apiUrl != null && url != null) throw new ValidationError("Supply url only once")
-    this.#transport = new Transport(apiUrl ?? url, token ?? process.env.NABEDRA_TOKEN, {
+    this.#shared = this.#transport = new Transport(apiUrl ?? url, token ?? process.env.NABEDRA_TOKEN, {
       timeout, caFile, database, readRetries,
     })
-    this.#connection = {
+    this.#descriptions = new Map()
+    this.#connection = this.#connect(mode)
+  }
+
+  #connect(mode: "olap" | "oltp"): Connection {
+    return {
       transport: this.#transport, mode,
       describe: (owner, again) => owner.pinned === undefined ? this.#describe(owner.table!, again) : Promise.resolve(owner.pinned),
       known: owner => owner.pinned === undefined && this.#descriptions.has(owner.table!),
     }
+  }
+
+  /**
+   * This database for work that can be cancelled: `db.withSignal(request.signal).table(orders)`. It shares the
+   * connections. When the signal aborts, each call that waits ends at once with the reason of the signal. A write that
+   * was already sent ends with UnknownOutcomeError, because it may have been saved.
+   */
+  withSignal(signal: AbortSignal): Database {
+    if (!(signal instanceof AbortSignal)) {
+      throw new ValidationError("withSignal() takes an AbortSignal. Write db.withSignal(AbortSignal.timeout(500)).")
+    }
+    return new Database(this as unknown as string, signal as unknown as string)
   }
 
   get mode(): "olap" | "oltp" {
@@ -244,15 +272,16 @@ export class Database {
   /** What the server says about a table. It is asked for once, and again when the table isn't the same any more. */
   #describe(name: string, again = false): Promise<TableDescription> {
     const known = this.#descriptions.get(name)
-    if (known !== undefined && !again) return known
-    const asked = this.#transport.request("table.describe", { name }, data => {
+    const { signal } = this.#transport
+    if (known !== undefined && !again) return until(known, signal)
+    const asked = this.#shared.request("table.describe", { name }, data => {
       const table = readDescription(data)
       if (table.name !== name) throw new ProtocolError("Described table name does not match requested name")
       return table
     })
     this.#descriptions.set(name, asked)
     asked.catch(() => { if (this.#descriptions.get(name) === asked) this.#descriptions.delete(name) })
-    return asked
+    return until(asked, signal)
   }
 
   /** Read the current descriptor of an exact OLAP table generation. */
