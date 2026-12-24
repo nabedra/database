@@ -1,6 +1,6 @@
 # OLAP-012: It answers all 22 TPC-H questions
 
-**PASS.** The five sentences and the negative control were observed, on a GitHub runner rather than the
+**PARTIAL_PASS.** The record wants scale 1 on the laptop, and that has not been seen yet. The five sentences and the negative control were observed, on a GitHub runner rather than the
 laptop, in two runs. Loading at scale 10 has a defect: `save()` answers "outcome unknown" after 25 s
 (see [Findings](#findings)). The verdict depends on reading "No query fails" as "none of the 22"
 (see [Readings](#readings)).
