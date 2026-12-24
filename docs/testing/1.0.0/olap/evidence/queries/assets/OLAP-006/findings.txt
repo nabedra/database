@@ -1,0 +1,132 @@
+== 1 worker
+nan-in-over: row_number().over(order_by=col.g == float('nan'))
+  ours  TransportError: Read did not complete; it changed nothing, so retry it (request actor ended before terminal settlement; reconcile its outcome)
+  duck  [1, 2, 3]
+  spark [1, 2, 3]
+nan-in-over: col.g.fill_null(float('nan')).sum().over()
+  ours  TransportError: Read did not complete; it changed nothing, so retry it (request actor ended before terminal settlement; reconcile its outcome)
+  duck  [6.0, 6.0, 6.0]
+  spark [6.0, 6.0, 6.0]
+round-decimal: col.n.round(2) then .distinct()
+  ours  ValidationError: a decimal has more than 7 digits
+  duck  [Decimal('2.00'), Decimal('1000.00'), Decimal('1.23')]
+  spark [Decimal('2.00'), Decimal('1000.00'), Decimal('1.23')]
+round-decimal: col.n.round(0).avg()
+  ours  [Decimal('334.33333333')]
+  duck  [334.3333333333333]
+  spark [Decimal('334.3333')]
+round-decimal: col.big union col.big.round(4)
+  ours  [Decimal('-52.8914028108'), Decimal('1.0000000001'), Decimal('2.0000000000'), Decimal('-52.8914000000'), Decimal('1.0000000000'), Decimal('2.0000000000')]
+  duck  [Decimal('-52.8914028108'), Decimal('1.0000000001'), Decimal('2.0000000000'), Decimal('-52.8914000000'), Decimal('1.0000000000'), Decimal('2.0000000000')]
+  spark [Decimal('-52.891402811'), Decimal('1.000000000'), Decimal('2.000000000'), Decimal('-52.891400000'), Decimal('1.000000000'), Decimal('2.000000000')]
+infinite-percentile: percentile(0.5) of -inf and 2.0
+  ours  [-inf]
+  duck  [-inf]
+  spark [nan]
+to-float-suffix: col.s.replace('a', '1d').to_float(errors='null')
+  ours  [None, None, None]
+  duck  [None, None, None]
+  spark [None, None, 1.0]
+nan-literal: select(g=col.g.is_in([float('nan')]), n=count())
+  ours  ValidationError: step 1 (select): column "g": "g" is next to a total and is neither a total nor a group. Put it in a total, or in a column of its own to make it a group
+  duck  [False]
+  spark [(False, 3)]
+constant-correlation: correlation of col.id - col.id with a column that has an infinity
+  ours  [nan]
+  duck  [nan]
+  spark [None]
+list-order: col.tags.max(), one list with an empty value in it
+  ours  [[None, 'a']]
+  duck  [[None, 'a']]
+  spark [['x']]
+time-without-date: col.s.replace('a', '12:30').to_timestamp(errors='null')
+  ours  [None, None, None]
+  duck  [None, None, None]
+  spark [None, None, datetime.datetime(2026, 12, 24, 12, 30)]
+round-decimal: col.big.round() < col.big
+  ours  [True, True, False]
+  duck  [True, True, False]
+  spark [True, False, False]
+error-before-filter: a quotient, explode(col.tags), then a filter that removes the row that divides by 0
+  ours  ValidationError: column "r": division by zero
+  duck  [2.0, 1.5, 1.5]
+  spark [2.0, 1.5, 1.5]
+float32-literal: t.where(col.h == 0.1)
+  ours  [1]
+  duck  []
+  spark []
+float32-literal: col.h + 0.1
+  ours  [0.20000000298023224, 2334.10009765625, 0.6000000238418579]
+  duck  [0.20000000149011612, 2334.1, 0.6]
+  spark [0.20000000149011612, 2334.1, 0.6]
+small-int-literal: col.e * 100
+  ours  LimitExceededError: column "r": the result of mul does not fit its type
+  duck  OutOfRangeException: Out of Range Error: Overflow in multiplication of INT8 (100 * 100)!
+  spark [10000, -12800, 100]
+to-decimal-digits: col.s.to_decimal(10, 2, errors='null')
+  ours  [None, None, None]
+  duck  [None, None, None]
+  spark [Decimal('12.00'), None, None]
+lower-of-upper: col.s.upper().lower()
+  ours  ['١٢', 'strasse', 'a']
+  duck  ['١٢', 'straße', 'a']
+  spark ['١٢', 'straße', 'a']
+bytes-to-text: col.raw.to_text()
+  ours  ValidationError: column "r": 'a value of bytes' is not a text in UTF-8
+  duck  ['abc', '\\xFF', 'a']
+  spark ['abc', '�', 'a']
+list-nullability: col.tags.fill_null(col.s.split(' '))
+  ours  QueryError: "tags" is a list and the calculation on "s" is a list, so they can't fill one column. Compare columns of one type.
+  duck  [['١٢'], ['x'], [None, 'a']]
+  spark [['١٢'], ['x'], [None, 'a']]
+== 3 workers
+nan-in-over: row_number().over(order_by=col.g == float('nan'))
+  ours  StorageError: cluster exchange failed
+nan-in-over: col.g.fill_null(float('nan')).sum().over()
+  ours  StorageError: cluster exchange failed
+round-decimal: col.n.round(2) then .distinct()
+  ours  ValidationError: a decimal has more than 7 digits
+round-decimal: col.n.round(0).avg()
+  ours  [Decimal('334.33333333')]
+round-decimal: col.big union col.big.round(4)
+  ours  [Decimal('-52.8914028108'), Decimal('1.0000000001'), Decimal('2.0000000000'), Decimal('-52.8914000000'), Decimal('1.0000000000'), Decimal('2.0000000000')]
+infinite-percentile: percentile(0.5) of -inf and 2.0
+  ours  [-inf]
+to-float-suffix: col.s.replace('a', '1d').to_float(errors='null')
+  ours  [None, None, None]
+nan-literal: select(g=col.g.is_in([float('nan')]), n=count())
+  ours  ValidationError: step 1 (select): column "g": "g" is next to a total and is neither a total nor a group. Put it in a total, or in a column of its own to make it a group
+constant-correlation: correlation of col.id - col.id with a column that has an infinity
+  ours  [nan]
+list-order: col.tags.max(), one list with an empty value in it
+  ours  [[None, 'a']]
+time-without-date: col.s.replace('a', '12:30').to_timestamp(errors='null')
+  ours  [None, None, None]
+round-decimal: col.big.round() < col.big
+  ours  [True, True, False]
+error-before-filter: a quotient, explode(col.tags), then a filter that removes the row that divides by 0
+  ours  ValidationError: column "r": division by zero
+float32-literal: t.where(col.h == 0.1)
+  ours  [1]
+float32-literal: col.h + 0.1
+  ours  [0.20000000298023224, 2334.10009765625, 0.6000000238418579]
+small-int-literal: col.e * 100
+  ours  LimitExceededError: column "r": the result of mul does not fit its type
+to-decimal-digits: col.s.to_decimal(10, 2, errors='null')
+  ours  [None, None, None]
+lower-of-upper: col.s.upper().lower()
+  ours  ['١٢', 'strasse', 'a']
+bytes-to-text: col.raw.to_text()
+  ours  ValidationError: column "r": 'a value of bytes' is not a text in UTF-8
+list-nullability: col.tags.fill_null(col.s.split(' '))
+  ours  QueryError: "tags" is a list and the calculation on "s" is a list, so they can't fill one column. Compare columns of one type.
+time-limit: a count that takes a minute, the same on 3 workers and on 1
+  3 workers: StorageError: read result unavailable (25 s)
+  1 worker: 80000000000 (98 s)
+record-second-write: insert() of a row whose record is empty, three times
+  3 workers: write 1 of an empty record: written (0 s)
+  3 workers: write 2 of an empty record: ValidationError: invalid prepared payload (0 s)
+  3 workers: write 3 of an empty record: ValidationError: invalid prepared payload (0 s)
+  1 worker: write 1 of an empty record: written (0 s)
+  1 worker: write 2 of an empty record: written (0 s)
+  1 worker: write 3 of an empty record: UnknownOutcomeError: mutation outcome is reconciling; retry the same identity and body (231 s)

@@ -1,4 +1,4 @@
-"""The smallest program of every finding, run against the server, DuckDB and PySpark.
+"""The smallest program of every finding, and of one difference that turned out not to be one, run against the server, DuckDB and PySpark.
 
     run.sh is not needed: with a built server and the Python that run.sh describes,
     OLAP006_BINARY=nabedra-db PYTHONPATH=orm/python/src:<this folder> python findings.py [--no-write]
@@ -114,6 +114,8 @@ def cases(t, df, con, spark_sql):
            lambda: [r[0] for r in df.selectExpr("id", "tags", "id / (id - 1) AS r")
                     .selectExpr("id", "r", "explode(tags) AS u").where("ceil(CAST(id AS DOUBLE)) > 1")
                     .select("r").collect()])
+    # The next three are not met by the random queries: their references write a literal in the column's size,
+    # as PLAN.md says. PLAN.md doesn't list what that does as a difference.
     yield ("float32-literal", "t.where(col.h == 0.1)",
            lambda: [row.id for row in t.where(col.h == 0.1).collect()],
            "SELECT id FROM t WHERE h = 0.1::DOUBLE", lambda: [r[0] for r in df.where(F.col("h") == 0.1).select("id").collect()])
@@ -123,6 +125,7 @@ def cases(t, df, con, spark_sql):
            spark(F.col("e") * 100))
     yield ("to-decimal-digits", "col.s.to_decimal(10, 2, errors='null')", ours(col.s.to_decimal(10, 2, errors="null")),
            "SELECT try_cast(s AS DECIMAL(10, 2)) FROM t ORDER BY id", spark(F.expr("try_cast(s AS DECIMAL(10, 2))")))
+    # Not a finding: PySpark's optimizer drops the upper(). Without that rule it answers as we do.
     yield ("lower-of-upper", "col.s.upper().lower()", ours(col.s.upper().lower()),
            "SELECT lower(upper(s)) FROM t ORDER BY id", spark(F.lower(F.upper("s"))))
     yield ("bytes-to-text", "col.raw.to_text()", ours(col.raw.to_text()), "SELECT CAST(raw AS VARCHAR) FROM t ORDER BY id",

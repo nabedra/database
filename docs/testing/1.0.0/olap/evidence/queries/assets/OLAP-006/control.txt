@@ -1,0 +1,26 @@
+Negative control: run 51386212230, check commit 30f86324, request t06-control-30f8632-164832.
+The server is built from a copy whose skip.rs reads the smallest value of a file as its largest.
+
+queries 800, failures 116
+verdicts {"same": 641, "wrong_rows": 59, "wrong_values": 51, "varies_rows": 31, "pyspark_holds": 38, "wrong_error": 5, "within_the_rules": 3, "same_error": 1, "wrong_error_pyspark": 1, "pyspark_holds_duck_error": 1}
+sets (number, rows, failures) [(2, 17789, 20), (4, 3624, 11), (7, 14996, 15), (12, 13256, 11), (17, 2049, 11), (20, 13440, 19), (23, 20488, 15), (25, 17821, 14)]
+
+Failures of the control that the full run does not have at the same set and query: 108 of 116
+of those {'wrong_rows': 59, 'wrong_values': 49} and 26 with fewer rows than PySpark
+
+Shrunk cases:
+
+set 2 query 12 wrong_rows
+  db.table(Fact).where((col.k == 20)).to_arrow()
+  ours  []
+  spark [(17676, 20, 'hot', 676, 98, -148, None, -592422791, 164133216576286690, 2.675, -244.5, 160.0625, Decimal('-0.01'), Decimal('-96.7705'), Decimal('-21.1253979946
+
+set 2 query 15 wrong_rows
+  db.table(Fact).where((col.a <= 8)).to_arrow()
+  ours  []
+  spark [(17788, None, 'hot', -764, 22, -1, -6, -2147483647, -12128641784413989, -1e+308, None, 0.10000000149011612, Decimal('5873.28'), Decimal('-999.9999'), Decimal('
+
+set 2 query 19 wrong_values
+  db.table(Fact).join(db.table(Fact.alias()).where((col.id < 248)).select(j_id=col.id), on=(col.id == col.j_id), how='full').to_arrow()
+  ours  [(247, 7, 'hot', -870, -11, None, -5, 1460935497, None, 433844.2232633161, 346.0, 351.79998779296875, Decimal('-2888.25'), Decimal('-999.9999'), Decimal('-98538
+  spark [(247, 7, 'hot', -870, -11, None, -5, 1460935497, None, 433844.2232633161, 346.0, 351.79998779296875, Decimal('-2888.25'), Decimal('-999.9999'), Decimal('-98538

@@ -1,0 +1,74 @@
+64e60779bc9de3c5fc940020dcfbcf1836571118bee91508a56910be8ca66ed9  nabedra-db
+db.table(Fact).where(col.id.is_in([9, 20, 335])).with_columns(c1=col.x.same_as(col.x), c2=col.dayx.weekday()).with_columns(w1=buckets(2).over(col.id, col.sk, order_by=[(col.nums.list_contains((-1)) | col.h.between((-137.0), float("nan"))), col.at.trunc("week"), col.id]), w2=dense_rank().over(col.sk, order_by=[col.z, col.id])).to_arrow()
+duck: [(9, 7, 'z0d0xexx-a_é', -601, 10, -143, 6, 1474122742, -8460886459702853726, 90293.71613385272, -12.5, 164.0, Decimal('-6615.62'), Decimal('-65.6696'), Decimal('12.0878146127'), 'a.c', 't', '', True, 2025-02-26, None, datetime(2005-03-17T12:54:30.999999), datetime(7848-12-07T17:15:36), b'PT', ('y3',), (17, 4, 9), (('p', 'NULL'), ('q', 18)), True, None, 1, 1), (20, 7, 'é', 676, -15, 49, 0, 94
+1-cold: TransportError: Read did not complete; it changed nothing, so retry it (request actor ended before terminal settlement; reconcile its outcome)
+1-warm: TransportError: Read did not complete; it changed nothing, so retry it (request actor ended before terminal settlement; reconcile its outcome)
+spark: [(9, 7, 'z0d0xexx-a_é', -601, 10, -143, 6, 1474122742, -8460886459702853726, 90293.71613385272, -12.5, 164.0, Decimal('-6615.62'), Decimal('-65.6696'), Decimal('12.0878146127'), 'a.c', 't', '', True, 2025-02-26, None, datetime(2005-03-17T12:54:30.999999), datetime(7848-12-07T17:15:36), b'PT', ('y3',), (17, 4, 9), (('p', 'NULL'), ('q', 18)), True, None, 1, 1), (20, 7, 'é', 676, -15, 49, 0, 9
+3-first: StorageError: cluster exchange failed
+3-again: StorageError: cluster exchange failed
+wrong_error {'ours': 'TransportError: Read did not complete; it changed nothing, so retry it (request actor ended before terminal settlement; reconcile its outcome)'}
+  wrong_error at set 11 query 45: db.table(Fact).with_columns(w1=buckets(2).over(col.id, col.sk, order_by=[col.h.between((-137.0), float("nan")), col.at.trunc("week"), col.id])).to_arrow()
+[
+ {
+  "orm": "db.table(Fact).with_columns(w1=buckets(2).over(col.id, col.sk, order_by=[col.h.between((-137.0), float(\"nan\")), col.at.trunc(\"week\"), col.id])).to_arrow()",
+  "duckdb_sql": "WITH s0 AS (SELECT \"id\", \"k\", \"sk\", \"a\", \"b\", \"c\", \"e\", \"w\", \"x\", \"f\", \"g\", \"h\", \"m\", \"n\", \"big\", \"s\", \"num\", \"dt\", \"z\", \"day\", \"dayx\", \"at\", \"atx\", \"raw\", \"tags\", \"nums\", \"rec\" FROM fact), s1 AS (SELECT \"id\", \"k\", \"sk\", \"a\", \"b\", \"c\", \"e\", \"w\", \"x\", \"f\", \"g\", \"h\", \"m\", \"n\", \"big\", \"s\", \"num\", 
+  "spark_sql": "WITH s0 AS (SELECT `id`, `k`, `sk`, `a`, `b`, `c`, `e`, `w`, `x`, `f`, `g`, `h`, `m`, `n`, `big`, `s`, `num`, `dt`, `z`, `day`, `dayx`, `at`, `atx`, `raw`, `tags`, `nums`, `rec` FROM fact), s1 AS (SELECT `id`, `k`, `sk`, `a`, `b`, `c`, `e`, `w`, `x`, `f`, `g`, `h`, `m`, `n`, `big`, `s`, `num`, `dt`, `z`, `day`, `dayx`, `at`, `atx`, `raw`, `tags`, `nums`, `rec`, CAST(ntile(2) OVER (
+  "rows": {},
+  "ops": [
+   "between",
+   "buckets",
+   "over",
+   "trunc",
+   "with_columns"
+  ],
+  "types_of_columns": {
+   "id": "int64",
+   "k": "int64",
+   "sk": "text",
+   "a": "int64",
+   "b": "int32",
+   "c": "int16",
+   "e": "int8",
+   "w": "int32",
+   "x": "int64",
+   "f": "float64",
+   "g": "float64",
+   "h": "float32",
+   "m": "dec(12,2)",
+   "n": "dec(7,4)",
+   "big": "dec(38,10)",
+   "s": "text",
+   "num": "text",
+   "dt": "text",
+   "z": "bool",
+   "day": "date",
+   "dayx": "date",
+   "at": "ts",
+   "atx": "ts",
+   "raw": "bytes",
+   "tags": "list(text)",
+   "nums": "list(int64)",
+   "rec": "rec",
+   "w1": "int64"
+  },
+  "answers": {
+   "ours": "TransportError: Read did not complete; it changed nothing, so retry it (request actor ended before terminal settlement; reconcile its outcome)",
+   "duck": "[]",
+   "spark": "[]"
+  },
+  "detail": {
+   "ours": "TransportError: Read did not complete; it changed nothing, so retry it (request actor ended before terminal settlement; reconcile its outcome)"
+  },
+  "id": "0-0",
+  "verdict": "wrong_error",
+  "dataset": 11,
+  "query": 45,
+  "others": 0,
+  "whole": "db.table(Fact).where(col.id.is_in([9, 20, 335])).with_columns(c1=col.x.same_as(col.x), c2=col.dayx.weekday()).with_columns(w1=buckets(2).over(col.id, col.sk, order_by=[(col.nums.list_contains((-1)) | col.h.between((-137.0), float(\"nan\"))), col.at.trunc(\"week\"), col.id]), w2=dense_rank().over(col.sk, order_by=[col.z, col.id])).to_arrow()",
+  "first_detail": {
+   "ours": "TransportError: Read did not complete; it changed nothing, so retry it (request actor ended before terminal settlement; reconcile its outcome)"
+  }
+ }
+]
+Ran 1 tests in 60.8s
+FAILED (failures=1)
