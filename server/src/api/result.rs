@@ -27,8 +27,8 @@ const NEXT: HeaderName = HeaderName::from_static("x-nabedra-next");
 pub(crate) struct Answer {
     pub status: u16,
     pub body: Vec<u8>,
-    /// Arrow, and what asks for its next part.
-    arrow: Option<Option<String>>,
+    /// Which request the Arrow in the body answers, and what asks for its next part.
+    arrow: Option<(Uuid, Option<String>)>,
 }
 
 impl From<EncodedResponse> for Answer {
@@ -52,12 +52,22 @@ impl Answer {
             StatusCode::from_u16(self.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
         let headers = response.headers_mut();
         headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(kind));
-        if let Some(next) = self.arrow.flatten()
+        if let Some((_, Some(next))) = self.arrow
             && let Ok(next) = HeaderValue::from_str(&next)
         {
             headers.insert(NEXT, next);
         }
         response
+    }
+
+    /// The body as JSON whatever it is, for a response whose head is sent already.
+    pub(super) fn into_json(self) -> Vec<u8> {
+        match self.arrow {
+            Some((id, next)) => {
+                first_part(id, ResultFormat::Arrow, self.body, next.as_deref()).body
+            }
+            None => self.body,
+        }
     }
 }
 
@@ -132,16 +142,20 @@ where
 fn as_arrow(body: &[u8]) -> Result<Answer, ProtocolError> {
     #[derive(Deserialize)]
     struct Success<'a> {
+        request_id: Uuid,
         #[serde(borrow)]
         data: ArrowPart<'a>,
     }
     let read = || {
-        let part = serde_json::from_slice::<Success>(body).ok()?.data;
+        let Success {
+            request_id,
+            data: part,
+        } = serde_json::from_slice(body).ok()?;
         let body = BASE64_STANDARD.decode(part.arrow.as_bytes()).ok()?;
         Some(Answer {
             status: 200,
             body,
-            arrow: Some(part.next),
+            arrow: Some((request_id, part.next)),
         })
     };
     read().ok_or_else(|| {
@@ -182,7 +196,7 @@ async fn next_part<B: Backend>(
         wire::Format::Arrow => Answer {
             status: 200,
             body: bytes,
-            arrow: Some(next),
+            arrow: Some((id, next)),
         },
     })
 }

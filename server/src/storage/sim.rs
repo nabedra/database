@@ -132,6 +132,8 @@ struct State {
     objects: BTreeMap<String, (Vec<u8>, String)>,
     /// When each object was written.
     written: BTreeMap<String, u64>,
+    /// How far its clock is ahead, in milliseconds.
+    ahead: u64,
     next_version: u64,
     step: u64,
     /// Deletes per key, so an in-flight conditional PUT can detect a concurrent one.
@@ -220,8 +222,8 @@ impl State {
             bytes: bytes.clone(),
         });
         self.objects.insert(key.into(), (bytes, etag.clone()));
-        self.written
-            .insert(key.into(), crate::node::queue_runtime::now_ms());
+        let now = crate::node::queue_runtime::now_ms() + self.ahead;
+        self.written.insert(key.into(), now);
         Ok(etag)
     }
 }
@@ -232,6 +234,9 @@ pub(crate) struct SimObjectStore(Arc<Mutex<State>>);
 impl SimObjectStore {
     pub fn new() -> Self {
         Self::default()
+    }
+    pub fn set_ahead(&self, ms: u64) {
+        self.0.lock().unwrap().ahead = ms;
     }
     pub fn inject(&self, rule: Rule) {
         self.0.lock().unwrap().rules.push(rule);

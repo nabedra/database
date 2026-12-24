@@ -2,6 +2,7 @@
 //! completion diagnostics all run inside the executor's owned operation.
 mod control;
 pub mod health;
+pub(crate) mod late;
 mod pins;
 mod queue;
 pub mod response;
@@ -175,12 +176,15 @@ async fn operations<B: ObjectStore + 'static>(
         Ok(operation) => operation,
         Err(error) => return failure(None, None, started, error),
     };
-    match operation.receive().await {
-        Ok(response) => response,
+    let answer = async move {
         // Join failures carry Unknown. No UUID is safely available here and no
         // assumption about whether a mutation committed is made.
-        Err(error) => failure(None, None, started, error),
-    }
+        operation
+            .receive()
+            .await
+            .unwrap_or_else(|error| refusal(None, None, started, error))
+    };
+    late::respond(answer, ()).await
 }
 
 fn authenticated(headers: &HeaderMap, token: &str) -> bool {
@@ -223,9 +227,9 @@ async fn execute_request<B: ObjectStore + 'static>(
     state: Arc<ApiState<B>>,
     request: Request,
     started: Instant,
-) -> Response {
+) -> result::Answer {
     if !json_content_type(request.headers()) {
-        return failure(
+        return refusal(
             None,
             None,
             started,
@@ -237,18 +241,18 @@ async fn execute_request<B: ObjectStore + 'static>(
     }
     let _staging = match staging(&state, request.headers()).await {
         Ok(charge) => charge,
-        Err(error) => return failure(None, None, started, error),
+        Err(error) => return refusal(None, None, started, error),
     };
     let bytes = match read_body(request.into_body()).await {
         Ok(bytes) => bytes,
-        Err(error) => return failure(None, None, started, error),
+        Err(error) => return refusal(None, None, started, error),
     };
     // This scan is only correlation metadata. The authoritative parser always
     // receives the original bytes, including raw scalar spellings and duplicates.
     let request_id = scan_request_id(&bytes);
     let parsed = match protocol::parse_request(&bytes) {
         Ok(parsed) => parsed,
-        Err(error) => return failure(request_id, None, started, error),
+        Err(error) => return refusal(request_id, None, started, error),
     };
     let request_id = Some(parsed.request_id);
     let name = Some(parsed.operation.name());
@@ -265,9 +269,9 @@ async fn execute_request<B: ObjectStore + 'static>(
     match result::answer(&*state, bytes, None, submit).await {
         Ok(answer) => {
             log_completion(answer.status, request_id, name, started, None);
-            answer.respond()
+            answer
         }
-        Err(error) => failure(request_id, name, started, error),
+        Err(error) => refusal(request_id, name, started, error),
     }
 }
 
@@ -466,6 +470,19 @@ fn scan_request_id(bytes: &[u8]) -> Option<Uuid> {
 
 fn not_applied(code: ErrorCode, message: &'static str) -> ProtocolError {
     ProtocolError::new(code, message, Outcome::NotApplied)
+}
+
+/// An error before or instead of an answer.
+fn refusal(
+    id: Option<Uuid>,
+    operation: Option<&'static str>,
+    started: Instant,
+    error: ProtocolError,
+) -> result::Answer {
+    let code = error.code;
+    let encoded = encode_error(id, error);
+    log_completion(encoded.status, id, operation, started, Some(code));
+    encoded.into()
 }
 
 fn failure(

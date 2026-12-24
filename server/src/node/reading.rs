@@ -49,14 +49,16 @@ impl Reader {
         Self(Arc::downgrade(worker))
     }
 
-    /// `None` when this machine can't answer reads now, so that the coordinator is asked.
+    /// `None` when this machine can't answer reads now, so that the coordinator is asked. A read takes as
+    /// long as it takes, and one that fails is tried again for `patience`.
     pub(crate) async fn answer(
         &self,
         request: Uuid,
         body: &[u8],
-        end: tokio::time::Instant,
+        patience: Duration,
     ) -> Option<EncodedResponse> {
         let (mut full, mut pause) = (0, Duration::from_millis(25));
+        let mut end = None;
         loop {
             let error = match self.0.upgrade()?.read_once(body.to_vec()).await {
                 Ok(answer) => return answer,
@@ -71,6 +73,7 @@ impl Reader {
                 ErrorCode::Overloaded => full < ATTEMPTS_WITHOUT_ROOM,
                 _ => false,
             };
+            let end = *end.get_or_insert_with(|| time::now() + patience);
             if !again || time::now() + pause >= end {
                 return Some(encode_error(Some(request), error));
             }

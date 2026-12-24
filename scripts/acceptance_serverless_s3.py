@@ -229,7 +229,8 @@ def error_message_kind(value):
     error=value.get('error') if isinstance(value,dict) else None
     message=error.get('message') if isinstance(error,dict) else None
     return {
-        'logical request outcome unavailable':'api_observation_unknown',
+        "the machine that did this doesn't answer, so nobody knows whether it was done. A save() with the same job is "
+        'safe to repeat. Look at the table before you repeat another change':'api_observation_unknown',
         'mutation outcome is unknown':'coordinator_unknown',
         'publication outcome is unknown':'publication_unknown',
         'cluster exchange failed':'cluster_exchange',

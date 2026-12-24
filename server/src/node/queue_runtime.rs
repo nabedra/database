@@ -1235,10 +1235,7 @@ pub(crate) async fn capture_request<B: ObjectStore>(
             {
                 return Ok(QueueCapture::NoSnapshot);
             }
-            return Err(http::operation_error(
-                crate::protocol::ErrorCode::NotFound,
-                "mutation was fenced before publication",
-            ));
+            return Err(super::coordinator::interrupted());
         }
         if let Some(schema) = binding.admitted_schema() {
             return Ok(QueueCapture::Mutation {
