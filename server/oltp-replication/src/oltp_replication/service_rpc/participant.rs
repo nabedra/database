@@ -4,13 +4,13 @@ use super::*;
 
 #[path = "participant_timestamp_point.rs"]
 pub(super) mod timestamp_point;
+pub(crate) use timestamp_point::{
+    VerifiedTimestampPointRejection, VerifiedTimestampPointResolution, VerifiedTimestampPointSeal,
+};
 use crate::oltp::mvcc::store::{
     ParticipantHandle, ResolutionEvidence, VerifiedParticipantResolution, VerifiedParticipantSeal,
     index::{IndexClosureReply, VerifiedIndexAttemptClosed},
     lifecycle::{LifecycleBinding, SealedLifecycleGuard, VerifiedLifecycleGuard},
-};
-pub(crate) use timestamp_point::{
-    VerifiedTimestampPointRejection, VerifiedTimestampPointResolution, VerifiedTimestampPointSeal,
 };
 
 pub(crate) struct ParticipantProofEndpoint {
@@ -52,8 +52,7 @@ impl ParticipantProofEndpoint {
                         if scope.queue_group_id == self.handle.identity().group_id
                             && txn.request_id == scope.request.request_id && txn.attempt == 1)
             }
-            Method::ParticipantTimestampPointSeal { .. }
-            | Method::ParticipantTimestampPointRejection { .. } => {
+            Method::ParticipantTimestampPointSeal { .. } | Method::ParticipantTimestampPointRejection { .. } => {
                 matches!(self.handle.identity().kind, GroupKind::Data { .. })
                     && matches!(header.action, ServiceAction::TimestampProof { .. })
             }
@@ -98,9 +97,7 @@ impl Endpoint for ParticipantProofEndpoint {
                 decode_budget_bytes: match header.method {
                     Method::ParticipantTimestampPointSeal { .. }
                     | Method::ParticipantTimestampPointRejection { .. }
-                    | Method::ParticipantTimestampPointResolution { .. } => {
-                        timestamp_point::DECODE_BYTES
-                    }
+                    | Method::ParticipantTimestampPointResolution { .. } => timestamp_point::DECODE_BYTES,
                     _ => 0,
                 },
             })
@@ -268,9 +265,7 @@ impl ParticipantProofClient {
             .encode_in(ByteClass::Progress, binding, 4096)?;
         let method = Method::ParticipantGuard;
         let response = if scoped {
-            self.client
-                .repeat_as(self.client.action, method, Some(payload))
-                .await?
+            self.client.repeat_as(self.client.action, method, Some(payload)).await?
         } else {
             self.client.call(method, Some(payload)).await?
         };

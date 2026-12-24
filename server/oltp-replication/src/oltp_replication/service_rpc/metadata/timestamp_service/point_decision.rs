@@ -50,9 +50,12 @@ impl VerifiedTimestampPointDecision {
     pub(crate) fn decision(&self) -> &PointDecision {
         &self.decision
     }
+
 }
 
-impl nabedra_oltp_types::authority::TimestampPointDecisionProof for VerifiedTimestampPointDecision {
+impl nabedra_oltp_types::authority::TimestampPointDecisionProof
+    for VerifiedTimestampPointDecision
+{
     fn into_parts(self) -> (PointDecision, Arc<ScratchLease>) {
         (self.decision, self.charge)
     }

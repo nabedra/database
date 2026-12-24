@@ -7,9 +7,9 @@ pub(crate) mod projection;
 const HOMES: &[u8] = b"status/timestamp-point-home/";
 pub(crate) const TIMESTAMP_POINT_LOCATOR_REPLY_LIMIT: usize = 4096;
 
-pub(crate) use nabedra_oltp_types::authority::valid_outcome;
 #[doc(hidden)]
 pub use nabedra_oltp_types::authority::{TimestampDecisionLocator, TimestampPointBinding};
+pub(crate) use nabedra_oltp_types::authority::valid_outcome;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -358,11 +358,7 @@ impl StatusHandle {
         self.machine
             .store()
             .read_metadata(LOCATOR_BUDGET, move |view| {
-                check_fence(
-                    view,
-                    authority,
-                    data_scope.map(ScopedStatusEpoch::from_scope),
-                )?;
+                check_fence(view, authority, data_scope.map(ScopedStatusEpoch::from_scope))?;
                 let request_id = txn.request_id;
                 let identity: IdentityRecord =
                     read(view, &key(IDENTITIES, request_id))?.ok_or_else(unknown)?;

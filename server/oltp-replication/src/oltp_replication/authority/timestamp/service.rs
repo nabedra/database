@@ -303,14 +303,7 @@ impl TimestampService for TimestampHandle {
         reservation: IdentityReservation,
         request: RequestBinding,
     ) -> ConsensusFuture<'a, IndexMetadataPin> {
-        Box::pin(TimestampHandle::index_metadata_pin(
-            self,
-            authority,
-            owner,
-            txn,
-            reservation,
-            request,
-        ))
+        Box::pin(TimestampHandle::index_metadata_pin(self, authority, owner, txn, reservation, request))
     }
     fn release_index_metadata<'a>(
         &'a self,

@@ -1,12 +1,12 @@
 //! Exact physical topology for a sealed offline genesis. Source group UUIDs
 //! survive; the target cluster, worker and pool are newly authorized identities.
 use super::*;
+use std::future::Future;
 use crate::{
     oltp::backup::restore::{OfflineRestoreTarget, RestoredGenesis, VerifiedRestorePlan},
     oltp_backup_repository::{ArchiveKeys, Repository, S3ArchiveConfig},
     oltp_replication::{owned::serialized_digest, types::CommitTs},
 };
-use std::future::Future;
 
 #[doc(hidden)]
 pub trait RegisteredRestore: Sized {

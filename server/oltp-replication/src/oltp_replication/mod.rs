@@ -19,10 +19,10 @@ pub mod typed_log;
 #[doc(hidden)]
 pub mod typed_network;
 pub mod types;
-pub use nabedra_transport::tls::TlsMaterial;
 #[doc(hidden)]
 pub use peer_directory::AppliedPeerDirectory;
 pub use proof::ReadySetHasher;
+pub use nabedra_transport::tls::TlsMaterial;
 
 #[doc(hidden)]
 pub fn raft_config() -> openraft::Config {

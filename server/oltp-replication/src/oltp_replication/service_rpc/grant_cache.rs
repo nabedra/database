@@ -813,10 +813,7 @@ mod tests {
         mode.store(REFUSED, Ordering::Relaxed);
         let refused_by = nabedra_rt::time::now() + Duration::from_secs(4);
         while cache.allowed(key.unwrap(), Some(4)) {
-            assert!(
-                nabedra_rt::time::now() < refused_by,
-                "a refused role stayed cached"
-            );
+            assert!(nabedra_rt::time::now() < refused_by, "a refused role stayed cached");
             nabedra_rt::time::sleep(Duration::from_millis(100)).await;
         }
         assert_eq!(cache.warm_len(), 0);

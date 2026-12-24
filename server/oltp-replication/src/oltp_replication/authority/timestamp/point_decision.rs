@@ -17,9 +17,7 @@ use uuid::Uuid;
 mod tests;
 
 #[doc(hidden)]
-pub use crate::oltp_replication::authority::status::identity::transaction::timestamp_point::{
-    TimestampDecisionLocator, TimestampPointBinding, TimestampPointManifest,
-};
+pub use crate::oltp_replication::authority::status::identity::transaction::timestamp_point::{TimestampDecisionLocator, TimestampPointBinding, TimestampPointManifest};
 
 pub(crate) use nabedra_oltp_types::authority::{PointDecision, matches_epoch};
 use nabedra_oltp_types::authority::{abandon_outcome, conflict_outcome, valid_position};
