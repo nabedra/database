@@ -42,8 +42,11 @@ cp "$CARGO_TARGET_DIR/release/nabedra-db" "$work/nabedra-db"
 case "-$request-" in *-speed-*)
   base=$(git -C "$root" merge-base origin/main HEAD)
   git -C "$root" worktree add -q --detach "$work/base" "$base"
-  cargo build --locked --release --manifest-path "$work/base/server/Cargo.toml" --bin nabedra-db
-  cp "$CARGO_TARGET_DIR/release/nabedra-db" "$work/nabedra-db.old"
+  # A target of its own: in a shared one a build can link the crates of the other worktree.
+  cargo build --locked --release --manifest-path "$work/base/server/Cargo.toml" --bin nabedra-db \
+    --target-dir "$work/base-target"
+  cp "$work/base-target/release/nabedra-db" "$work/nabedra-db.old"
+  rm -rf "$work/base-target"
   git -C "$root" worktree remove --force "$work/base"
   exec_part=("$root/scripts/testing/olap_speed_ab.py" --old "$work/nabedra-db.old" --new "$work/nabedra-db") ;;
 *-plans-*)
