@@ -1,0 +1,635 @@
+{
+ "sentences": {
+  "1": "All 22 answers equal the reference answers (scale 1)",
+  "2": "All 22 give the same rows in Python and TypeScript",
+  "3": "No query needs an intermediate result kept by the app",
+  "4": "All 22 at scale 1 on one machine take together at most 1.2 times PySpark's time, median of 3 runs",
+  "5": "No query fails at scale 10 on 3 workers with 4 GB each",
+  "control": "Leaving out one filter in one query is detected by (1)"
+ },
+ "verdicts": {
+  "5": {
+   "held": true,
+   "why": "44 of 44 answers (22 questions, both ORMs) came at scale 10 on 3 machines of 4 GiB, 243 s in all; 0 differ from DuckDB"
+  },
+  "1": {
+   "held": null,
+   "why": "the check did not get there"
+  },
+  "2": {
+   "held": null,
+   "why": "the check did not get there"
+  },
+  "3": {
+   "held": null,
+   "why": "the check did not get there"
+  },
+  "4": {
+   "held": null,
+   "why": "the check did not get there"
+  },
+  "control": {
+   "held": null,
+   "why": "the check did not get there"
+  }
+ },
+ "run": {
+  "where": {
+   "commit": "b6ddcb5d6d8433a7588c36a40b6614c6f17a6b1d",
+   "binary_sha256": "64e60779bc9de3c5fc940020dcfbcf1836571118bee91508a56910be8ca66ed9",
+   "version": "nabedra-db 0.5.1 olap",
+   "processors": 4,
+   "system": "Linux-7.0.0-1020-azure-x86_64-with-glibc2.39",
+   "memory": "               total        used        free      shared  buff/cache   available\nMem:            15Gi       1.2Gi        10Gi        50Mi       4.5Gi        14Gi\nSwap:          3.0Gi          0B       3.0Gi\n",
+   "disk": "Filesystem      Size  Used Avail Use% Mounted on\n/dev/root       145G   40G  105G  28% /\n",
+   "duckdb": "2.0.1",
+   "node": "v22.23.5",
+   "java": "openjdk version \"17.0.21.1\" 2026-11-17\nOpenJDK Runtime Environment Temurin-17.0.21.1+2 (build 17.0.21.1+2)\nOpenJDK 64-Bit Server VM Temurin-17.0.21.1+2 (build 17.0.21.1+2, mixed mode, sharing)",
+   "python": "3.11.18",
+   "github_run": "51353524640"
+  },
+  "data_big": {
+   "scale": "10",
+   "rows": {
+    "part": 2000000,
+    "supplier": 100000,
+    "partsupp": 8000000,
+    "customer": 1500000,
+    "orders": 15000000,
+    "lineitem": 59986052,
+    "nation": 25,
+    "region": 5
+   },
+   "seconds": 76,
+   "bytes": {
+    "part": 63295489,
+    "supplier": 7902064,
+    "partsupp": 437195994,
+    "customer": 123159396,
+    "orders": 581976743,
+    "lineitem": 2206364490,
+    "nation": 10161,
+    "region": 3861
+   }
+  },
+  "duckdb_big_seconds": 17,
+  "machines": [
+   {
+    "address": "172.18.0.3:8000",
+    "id": "d6fab2a2-ecd9-4053-a985-6c06db91c07b",
+    "joined_at": "2026-12-23T14:26Z",
+    "memory_bytes": 3221225472,
+    "state": "works",
+    "this": true,
+    "threads": 4,
+    "version": "0.5.1"
+   },
+   {
+    "address": "172.18.0.4:8000",
+    "id": "162f5e41-5262-4a12-a6af-7c33b1766c3b",
+    "joined_at": "2026-12-23T14:26Z",
+    "memory_bytes": 3221225472,
+    "state": "works",
+    "this": false,
+    "threads": 4,
+    "version": "0.5.1"
+   },
+   {
+    "address": "172.18.0.5:8000",
+    "id": "8211bee2-4db5-4dfc-acc7-6662b3925770",
+    "joined_at": "2026-12-23T14:26Z",
+    "memory_bytes": 3221225472,
+    "state": "works",
+    "this": false,
+    "threads": 4,
+    "version": "0.5.1"
+   }
+  ],
+  "save_big": {
+   "part": {
+    "seconds": 1.7,
+    "rows": 2000000
+   },
+   "supplier": {
+    "seconds": 0.4,
+    "rows": 100000
+   },
+   "partsupp": {
+    "seconds": 6.8,
+    "rows": 8000000
+   },
+   "customer": {
+    "seconds": 1.7,
+    "rows": 1500000
+   },
+   "orders": {
+    "seconds": 10.8,
+    "rows": 15000000
+   },
+   "lineitem": {
+    "seconds": 25.0,
+    "error": "UnknownOutcomeError: logical request outcome unavailable"
+   },
+   "nation": {
+    "seconds": 25.0,
+    "error": "UnknownOutcomeError: logical request outcome unavailable"
+   },
+   "region": {
+    "seconds": 3.8,
+    "rows": 5
+   }
+  },
+  "save_big_bytes_from_the_bucket": [
+   3435909357,
+   4034702,
+   4031757
+  ],
+  "loaded_big": {
+   "part": {
+    "seconds": 0.1,
+    "rows": 2000000,
+    "before_that": null,
+    "seconds_since_the_last_save_answered": 0.5
+   },
+   "supplier": {
+    "seconds": 0.1,
+    "rows": 100000,
+    "before_that": null,
+    "seconds_since_the_last_save_answered": 0.9
+   },
+   "partsupp": {
+    "seconds": 0.1,
+    "rows": 8000000,
+    "before_that": null,
+    "seconds_since_the_last_save_answered": 1.3
+   },
+   "customer": {
+    "seconds": 0.1,
+    "rows": 1500000,
+    "before_that": null,
+    "seconds_since_the_last_save_answered": 1.7
+   },
+   "orders": {
+    "seconds": 0.1,
+    "rows": 15000000,
+    "before_that": null,
+    "seconds_since_the_last_save_answered": 2.1
+   },
+   "lineitem": {
+    "seconds": 0.1,
+    "rows": 59986052,
+    "before_that": null,
+    "seconds_since_the_last_save_answered": 2.5
+   },
+   "nation": {
+    "seconds": 0.1,
+    "rows": 25,
+    "before_that": null,
+    "seconds_since_the_last_save_answered": 2.9
+   },
+   "region": {
+    "seconds": 0.1,
+    "rows": 5,
+    "before_that": null,
+    "seconds_since_the_last_save_answered": 3.3
+   }
+  },
+  "big": {
+   "q01": {
+    "seconds": 7.25,
+    "bytes_from_the_bucket": [
+     996675600,
+     1017979751,
+     1019689882
+    ],
+    "rows": 4,
+    "against_duckdb": null,
+    "largest_difference": {
+     "avg_qty": 1.1865669876439333e-08,
+     "avg_price": 1.2601643127154842e-11,
+     "avg_disc": 8.508076402186033e-06
+    }
+   },
+   "q02": {
+    "seconds": 1.61,
+    "bytes_from_the_bucket": [
+     245573198,
+     60382370,
+     40373519
+    ],
+    "rows": 100,
+    "against_duckdb": null,
+    "largest_difference": {}
+   },
+   "q03": {
+    "seconds": 7.95,
+    "bytes_from_the_bucket": [
+     2049056235,
+     345811671,
+     347351852
+    ],
+    "rows": 10,
+    "against_duckdb": null,
+    "largest_difference": {}
+   },
+   "q04": {
+    "seconds": 4.69,
+    "bytes_from_the_bucket": [
+     692624387,
+     473155434,
+     473602085
+    ],
+    "rows": 5,
+    "against_duckdb": null,
+    "largest_difference": {}
+   },
+   "q05": {
+    "seconds": 5.57,
+    "bytes_from_the_bucket": [
+     2132464081,
+     104718667,
+     104661358
+    ],
+    "rows": 5,
+    "against_duckdb": null,
+    "largest_difference": {}
+   },
+   "q06": {
+    "seconds": 3.71,
+    "bytes_from_the_bucket": [
+     603648365,
+     615432528,
+     617543187
+    ],
+    "rows": 1,
+    "against_duckdb": null,
+    "largest_difference": {}
+   },
+   "q07": {
+    "seconds": 6.57,
+    "bytes_from_the_bucket": [
+     1848393821,
+     607846878,
+     609882960
+    ],
+    "rows": 4,
+    "against_duckdb": null,
+    "largest_difference": {}
+   },
+   "q08": {
+    "seconds": 5.15,
+    "bytes_from_the_bucket": [
+     2657217495,
+     137156195,
+     126207884
+    ],
+    "rows": 2,
+    "against_duckdb": null,
+    "largest_difference": {
+     "mkt_share": 7.91366505862008e-06
+    }
+   },
+   "q09": {
+    "seconds": 9.76,
+    "bytes_from_the_bucket": [
+     3328671626,
+     45065893,
+     30337422
+    ],
+    "rows": 175,
+    "against_duckdb": null,
+    "largest_difference": {}
+   },
+   "q10": {
+    "seconds": 8.01,
+    "bytes_from_the_bucket": [
+     1394413943,
+     727343199,
+     729810151
+    ],
+    "rows": 20,
+    "against_duckdb": null,
+    "largest_difference": {}
+   },
+   "q11": {
+    "seconds": 0.77,
+    "bytes_from_the_bucket": [
+     263831414,
+     702352,
+     694065
+    ],
+    "rows": 8685,
+    "against_duckdb": null,
+    "largest_difference": {}
+   },
+   "q12": {
+    "seconds": 5.58,
+    "bytes_from_the_bucket": [
+     920448321,
+     614155390,
+     614651824
+    ],
+    "rows": 2,
+    "against_duckdb": null,
+    "largest_difference": {}
+   },
+   "q13": {
+    "seconds": 3.44,
+    "bytes_from_the_bucket": [
+     1047180992,
+     336939,
+     341817
+    ],
+    "rows": 46,
+    "against_duckdb": null,
+    "largest_difference": {}
+   },
+   "q14": {
+    "seconds": 4.02,
+    "bytes_from_the_bucket": [
+     688774416,
+     606374265,
+     607124220
+    ],
+    "rows": 1,
+    "against_duckdb": null,
+    "largest_difference": {
+     "promo_revenue": 3.507107375255232e-09
+    }
+   },
+   "q15": {
+    "seconds": 4.19,
+    "bytes_from_the_bucket": [
+     654506076,
+     606001713,
+     607815718
+    ],
+    "rows": 1,
+    "against_duckdb": null,
+    "largest_difference": {}
+   },
+   "q16": {
+    "seconds": 1.56,
+    "bytes_from_the_bucket": [
+     182157713,
+     55352582,
+     37990112
+    ],
+    "rows": 27840,
+    "against_duckdb": null,
+    "largest_difference": {}
+   },
+   "q17": {
+    "seconds": 3.28,
+    "bytes_from_the_bucket": [
+     1494012552,
+     32068998,
+     21561131
+    ],
+    "rows": 1,
+    "against_duckdb": null,
+    "largest_difference": {
+     "avg_yearly": 4.3392590348636786e-14
+    }
+   },
+   "q18": {
+    "seconds": 6.48,
+    "bytes_from_the_bucket": [
+     1265229086,
+     358123168,
+     318040587
+    ],
+    "rows": 100,
+    "against_duckdb": null,
+    "largest_difference": {}
+   },
+   "q19": {
+    "seconds": 7.66,
+    "bytes_from_the_bucket": [
+     1251600062,
+     1248223582,
+     1240799162
+    ],
+    "rows": 1,
+    "against_duckdb": null,
+    "largest_difference": {}
+   },
+   "q20": {
+    "seconds": 8.69,
+    "bytes_from_the_bucket": [
+     1138714944,
+     650325268,
+     637906208
+    ],
+    "rows": 1804,
+    "against_duckdb": null,
+    "largest_difference": {}
+   },
+   "q21": {
+    "seconds": 17.61,
+    "bytes_from_the_bucket": [
+     3478947448,
+     620933832,
+     622222501
+    ],
+    "rows": 100,
+    "against_duckdb": null,
+    "largest_difference": {}
+   },
+   "q22": {
+    "seconds": 1.0,
+    "bytes_from_the_bucket": [
+     161732169,
+     30473795,
+     17395374
+    ],
+    "rows": 7,
+    "against_duckdb": null,
+    "largest_difference": {}
+   },
+   "q01 typescript": {
+    "seconds": 6.97,
+    "rows": 4,
+    "against_duckdb": null,
+    "largest_difference": {
+     "avg_qty": 1.1865669876439333e-08,
+     "avg_price": 1.2601643127154842e-11,
+     "avg_disc": 8.508076402186033e-06
+    },
+    "against_python": null
+   },
+   "q02 typescript": {
+    "seconds": 1.24,
+    "rows": 100,
+    "against_duckdb": null,
+    "largest_difference": {},
+    "against_python": null
+   },
+   "q03 typescript": {
+    "seconds": 7.17,
+    "rows": 10,
+    "against_duckdb": null,
+    "largest_difference": {},
+    "against_python": null
+   },
+   "q04 typescript": {
+    "seconds": 4.36,
+    "rows": 5,
+    "against_duckdb": null,
+    "largest_difference": {},
+    "against_python": null
+   },
+   "q05 typescript": {
+    "seconds": 5.23,
+    "rows": 5,
+    "against_duckdb": null,
+    "largest_difference": {},
+    "against_python": null
+   },
+   "q06 typescript": {
+    "seconds": 3.63,
+    "rows": 1,
+    "against_duckdb": null,
+    "largest_difference": {},
+    "against_python": null
+   },
+   "q07 typescript": {
+    "seconds": 6.7,
+    "rows": 4,
+    "against_duckdb": null,
+    "largest_difference": {},
+    "against_python": null
+   },
+   "q08 typescript": {
+    "seconds": 4.91,
+    "rows": 2,
+    "against_duckdb": null,
+    "largest_difference": {
+     "mkt_share": 7.91366505862008e-06
+    },
+    "against_python": null
+   },
+   "q09 typescript": {
+    "seconds": 9.28,
+    "rows": 175,
+    "against_duckdb": null,
+    "largest_difference": {},
+    "against_python": null
+   },
+   "q10 typescript": {
+    "seconds": 7.41,
+    "rows": 20,
+    "against_duckdb": null,
+    "largest_difference": {},
+    "against_python": null
+   },
+   "q11 typescript": {
+    "seconds": 0.6,
+    "rows": 8685,
+    "against_duckdb": null,
+    "largest_difference": {},
+    "against_python": null
+   },
+   "q12 typescript": {
+    "seconds": 5.33,
+    "rows": 2,
+    "against_duckdb": null,
+    "largest_difference": {},
+    "against_python": null
+   },
+   "q13 typescript": {
+    "seconds": 3.1,
+    "rows": 46,
+    "against_duckdb": null,
+    "largest_difference": {},
+    "against_python": null
+   },
+   "q14 typescript": {
+    "seconds": 3.7,
+    "rows": 1,
+    "against_duckdb": null,
+    "largest_difference": {
+     "promo_revenue": 3.507107375255232e-09
+    },
+    "against_python": null
+   },
+   "q15 typescript": {
+    "seconds": 3.95,
+    "rows": 1,
+    "against_duckdb": null,
+    "largest_difference": {},
+    "against_python": null
+   },
+   "q16 typescript": {
+    "seconds": 1.39,
+    "rows": 27840,
+    "against_duckdb": null,
+    "largest_difference": {},
+    "against_python": null
+   },
+   "q17 typescript": {
+    "seconds": 2.84,
+    "rows": 1,
+    "against_duckdb": null,
+    "largest_difference": {
+     "avg_yearly": 4.3392590348636786e-14
+    },
+    "against_python": null
+   },
+   "q18 typescript": {
+    "seconds": 6.48,
+    "rows": 100,
+    "against_duckdb": null,
+    "largest_difference": {},
+    "against_python": null
+   },
+   "q19 typescript": {
+    "seconds": 7.67,
+    "rows": 1,
+    "against_duckdb": null,
+    "largest_difference": {},
+    "against_python": null
+   },
+   "q20 typescript": {
+    "seconds": 7.99,
+    "rows": 1804,
+    "against_duckdb": null,
+    "largest_difference": {},
+    "against_python": null
+   },
+   "q21 typescript": {
+    "seconds": 17.29,
+    "rows": 100,
+    "against_duckdb": null,
+    "largest_difference": {},
+    "against_python": null
+   },
+   "q22 typescript": {
+    "seconds": 0.86,
+    "rows": 7,
+    "against_duckdb": null,
+    "largest_difference": {},
+    "against_python": null
+   }
+  },
+  "ended_at_the_end": [],
+  "machines_memory": {
+   "m1": {
+    "peak": "4.00 GiB",
+    "oom_kills": 0
+   },
+   "m2": {
+    "peak": "0.48 GiB",
+    "oom_kills": 0
+   },
+   "m3": {
+    "peak": "0.47 GiB",
+    "oom_kills": 0
+   }
+  }
+ },
+ "findings": [
+  "(5) saving lineitem at scale 10 on 3 machines: UnknownOutcomeError: logical request outcome unavailable",
+  "(5) saving nation at scale 10 on 3 machines: UnknownOutcomeError: logical request outcome unavailable"
+ ]
+}

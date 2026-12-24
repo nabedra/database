@@ -1,0 +1,18 @@
+save with a key that clashes, while nobody uses the table: (answer, the same again, rows added)
+    5 x ('ConflictError', 'ConflictError', 0)
+    told anything but ConflictError: 0 of 5
+save with a key that clashes, while one reader uses the table: (answer, the same again, rows added)
+    3 x ('ConflictError', 'ConflictError', 0)
+    2 x ('ConflictError', '0', 0)
+    told anything but ConflictError: 2 of 5
+save with a key that clashes, while one writer uses the table: (answer, the same again, rows added)
+    5 x ('ConflictError', 'ConflictError', 0)
+    told anything but ConflictError: 0 of 5
+load with a key that clashes, while nobody uses the table: (answer, the same again, rows added)
+    5 x ('ConflictError', 'ConflictError', 0)
+    told anything but ConflictError: 0 of 5
+load with a key that clashes, while one reader uses the table: (answer, the same again, rows added)
+    3 x ('ConflictError', 'ConflictError', 0)
+    1 x ('Loaded(files=1, rows=0, bad_rows=0)', 'Loaded(files=0, rows=0, bad_rows=0)', 0)
+    1 x ('ConflictError', 'Loaded(files=1, rows=0, bad_rows=0)', 0)
+    told anything but ConflictError: 2 of 5

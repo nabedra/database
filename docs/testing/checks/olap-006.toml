@@ -1,0 +1,13 @@
+id = "olap-006"
+module = "olap"
+kinds = ["D", "R"]
+guarantees = ["OLAP-G06"]
+tiers = ["T2"]
+# Record OLAP-006 of 1.0, "The same query gives the same answer as DuckDB and PySpark". One dispatch runs
+# one share of the 200 data sets: the request ID ends in -<k>of<n>. See helpers/OLAP-006/run.sh.
+command = ["bash", "docs/testing/1.0.0/olap/helpers/OLAP-006/run.sh"]
+cwd = "."
+timeout_s = 19800
+needs = ["docker"]
+result_parser = "unittest"
+env = { CARGO_PROFILE_RELEASE_LTO = "off", CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "16" }

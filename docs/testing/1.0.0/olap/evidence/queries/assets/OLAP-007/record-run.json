@@ -1,0 +1,646 @@
+{
+ "seed": 7,
+ "sentences": {
+  "1": "Integer and decimal results equal a calculation with unlimited precision",
+  "2": "Every overflow is an error with the column's name",
+  "3": "Float sums are the same bytes on 1, 2 and 3 workers and within 1 part in 10^12 of the exact value",
+  "4": "Counts above 2^53 are right in both ORMs",
+  "control": "A build that adds partial sums in the order of arrival gives different bytes between runs and fails (3)"
+ },
+ "processors": 4,
+ "binaries": {
+  "real": "64e60779bc9de3c5fc940020dcfbcf1836571118bee91508a56910be8ca66ed9",
+  "hooks": "5493f013e93b21b0c45f63f595125c88af2e0728bb0021ad0aa1ef7f23cfd265",
+  "control": "0d14b995898cde2311315fbf79f8de7e10512fd3d4c6a0c58a43cb8add515e68"
+ },
+ "sums_of_large_counts": {
+  "0": "9007199254740993",
+  "1": "9007199254740995",
+  "2": "1152921504606846977",
+  "3": "9223372036854775807",
+  "4": "9007199254740993",
+  "5": "-9007199254740993"
+ },
+ "rewritten_answers": {
+  "values": [
+   "9007199254740993",
+   "9007199254740995",
+   "1152921504606846977",
+   "9223372036854775807"
+  ],
+  "by_operation": {
+   "query.count": 10,
+   "query.collect": 60,
+   "query.save": 10,
+   "table.load": 10,
+   "table.export": 10
+  },
+  "examples": [
+   {
+    "operation": "query.count",
+    "server": "{\"request_id\":\"dd7b83d5-aa70-43cb-bb61-b44ce7d286d8\",\"data\":12}",
+    "sent_on": "{\"request_id\":\"dd7b83d5-aa70-43cb-bb61-b44ce7d286d8\",\"data\":9007199254740993}"
+   },
+   {
+    "operation": "query.collect",
+    "server": "{\"request_id\":\"25fa40a3-daf5-4b15-a451-54912abf23c7\",\"data\":{\"columns\":[[\"count_rows\",\"int\"],[\"count_column\",\"int\"],[\"count_distinct\",\"int\"]],\"values\":[[12],[12],[9]],\"next\":null}}",
+    "sent_on": "{\"request_id\":\"25fa40a3-daf5-4b15-a451-54912abf23c7\",\"data\":{\"columns\":[[\"count_rows\",\"int\"],[\"count_column\",\"int\"],[\"count_distinct\",\"int\"]],\"values\":[[9007199254740993],[9007199254740993],[9007199254740993]],\"next\":null}}"
+   },
+   {
+    "operation": "query.collect",
+    "server": "{\"request_id\":\"7462c0eb-794b-48e1-8310-9400ec0e13c5\",\"data\":{\"columns\":[[\"count_rows\",\"int\"],[\"count_column\",\"int\"],[\"count_distinct\",\"int\"]],\"values\":[[12],[12],[9]],\"next\":null}}",
+    "sent_on": "{\"request_id\":\"7462c0eb-794b-48e1-8310-9400ec0e13c5\",\"data\":{\"columns\":[[\"count_rows\",\"int\"],[\"count_column\",\"int\"],[\"count_distinct\",\"int\"]],\"values\":[[9007199254740993],[9007199254740993],[9007199254740993]],\"next\":null}}"
+   },
+   {
+    "operation": "query.collect",
+    "server": "{\"request_id\":\"ff12d66a-256c-4ceb-87a1-d9672b138225\",\"data\":{\"columns\":[[\"count_rows\",\"int\"],[\"count_column\",\"int\"],[\"count_distinct\",\"int\"]],\"values\":[[12],[12],[9]],\"next\":null}}",
+    "sent_on": "{\"request_id\":\"ff12d66a-256c-4ceb-87a1-d9672b138225\",\"data\":{\"columns\":[[\"count_rows\",\"int\"],[\"count_column\",\"int\"],[\"count_distinct\",\"int\"]],\"values\":[[9007199254740993],[9007199254740993],[9007199254740993]],\"next\":null}}"
+   },
+   {
+    "operation": "query.collect",
+    "server": "{\"request_id\":\"1446dd1e-bc18-49e1-809d-bb9d4127c2dd\",\"data\":{\"columns\":[[\"id\",\"int\"],[\"count_over\",\"int\"]],\"values\":[[0,1,10,11,12,20,21,30,31,40,50,51],[12,12,12,12,12,12,12,12,12,12,12,12]],\"next\":null}}",
+    "sent_on": "{\"request_id\":\"1446dd1e-bc18-49e1-809d-bb9d4127c2dd\",\"data\":{\"columns\":[[\"id\",\"int\"],[\"count_over\",\"int\"]],\"values\":[[0,1,10,11,12,20,21,30,31,40,50,51],[9007199254740993,9007199254740993,9007199254740993,9007199254740993,9007199254740993,9007199254740993,9007199254740993,9007199254740993,9007199254"
+   },
+   {
+    "operation": "query.collect",
+    "server": "{\"request_id\":\"2bb474ac-1db8-4da7-b3b7-8e8eedca56b0\",\"data\":{\"columns\":[[\"g\",\"int\"],[\"count_rows\",\"int\"]],\"values\":[[0,1,2,3,4,5],[2,3,2,2,1,2]],\"next\":null}}",
+    "sent_on": "{\"request_id\":\"2bb474ac-1db8-4da7-b3b7-8e8eedca56b0\",\"data\":{\"columns\":[[\"g\",\"int\"],[\"count_rows\",\"int\"]],\"values\":[[0,1,2,3,4,5],[9007199254740993,9007199254740993,9007199254740993,9007199254740993,9007199254740993,9007199254740993]],\"next\":null}}"
+   }
+  ]
+ },
+ "counts_total_s": 14.3,
+ "counts": {
+  "counts above 2^53 compared": 112,
+  "rows inserted": 1236192,
+  "data sets loaded": 1000,
+  "integer and decimal results compared": 334560,
+  "float results compared": 496410,
+  "counts compared": 631029,
+  "data sets asked on 1": 1000,
+  "overflow errors that name the column": 4355,
+  "roads to an overflow that ended in an error": 79,
+  "totals at the very end of their type that answered": 3,
+  "data sets asked on 2": 1000,
+  "data sets asked on 3": 1000,
+  "data sets asked on 3 again": 1179,
+  "values compared between runs": 444608,
+  "large rounds on 1": 3,
+  "large rounds on 2": 3,
+  "large rounds on 3": 3
+ },
+ "problems": {
+  "2: an overflow without the column or with another error": 2,
+  "2: save() of a total that does not fit: no error that names the column": 2,
+  "also: a total that fits cannot be saved": 2
+ },
+ "examples": {
+  "message": {
+   "LimitExceededError limit_exceeded": "column \"total_v\": the result of sum does not fit its type",
+   "a total": "LimitExceededError: column \"total_v\": the result of sum does not fit its type",
+   "a total for each group": "LimitExceededError: column \"total_v\": the result of sum does not fit its type",
+   "first()": "LimitExceededError: column \"total_v\": the result of sum does not fit its type",
+   "show()": "LimitExceededError: column \"total_v\": the result of sum does not fit its type",
+   "for row in query": "LimitExceededError: column \"total_v\": the result of sum does not fit its type",
+   "to_arrow()": "LimitExceededError: column \"total_v\": the result of sum does not fit its type",
+   "sorted, the first row only": "LimitExceededError: column \"total_v\": the result of sum does not fit its type",
+   "kept by the total afterwards": "LimitExceededError: column \"total_v\": the result of sum does not fit its type",
+   "two totals added": "LimitExceededError: column \"both\": the result of add does not fit its type",
+   "a total plus one": "LimitExceededError: column \"one_more\": the result of add does not fit its type",
+   "a total of a product": "LimitExceededError: column \"squares\": the result of sum does not fit its type",
+   "a decimal total": "LimitExceededError: column \"money_total\": the result of sum does not fit its type",
+   "a decimal total for each group": "LimitExceededError: column \"money_total\": the result of sum does not fit its type",
+   "a decimal average past 10^34, the most its type holds": "LimitExceededError: column \"mean_money\": the result of avg does not fit its type",
+   "two decimal totals added": "LimitExceededError: column \"both\": the result of add does not fit its type",
+   "a float total": "LimitExceededError: column \"wide_total\": the result of sum does not fit its type",
+   "a float total for each group": "LimitExceededError: column \"wide_total\": the result of sum does not fit its type",
+   "over the whole group": "LimitExceededError: column \"running\": the result of sum does not fit its type",
+   "over a running window": "LimitExceededError: column \"running\": the result of sum does not fit its type",
+   "over the last 300 rows": "LimitExceededError: column \"running\": the result of sum does not fit its type",
+   "over the whole result": "LimitExceededError: column \"running\": the result of sum does not fit its type",
+   "a float window": "LimitExceededError: column \"running\": the result of sum does not fit its type",
+   "over the rows of a union": "LimitExceededError: column \"total_v\": the result of sum does not fit its type",
+   "after a join that repeats rows": "LimitExceededError: column \"total_v\": the result of sum does not fit its type",
+   "one pair of 60,000, all rows": "LimitExceededError: column \"total_v\": the result of sum does not fit its type",
+   "one pair of 60,000, row by row": "LimitExceededError: column \"total_v\": the result of sum does not fit its type",
+   "saved to a table": "LimitExceededError: column \"total_v\": the result of sum does not fit its type"
+  },
+  "2: an overflow without the column or with another error": [
+   {
+    "road": "saved to a table",
+    "workers": 2,
+    "column": "total_v",
+    "error": "UnknownOutcomeError: logical request outcome unavailable"
+   },
+   {
+    "road": "saved to a table",
+    "workers": 3,
+    "column": "total_v",
+    "error": "UnknownOutcomeError: logical request outcome unavailable"
+   }
+  ],
+  "2: save() of a total that does not fit: no error that names the column": [
+   {
+    "table": "large_numbers",
+    "rows": 10000000,
+    "workers": 2,
+    "road": "save()",
+    "column": "over_s",
+    "outcome": "UnknownOutcomeError: logical request outcome unavailable"
+   },
+   {
+    "table": "large_numbers",
+    "rows": 10000000,
+    "workers": 3,
+    "road": "save()",
+    "column": "over_s",
+    "outcome": "UnknownOutcomeError: logical request outcome unavailable"
+   }
+  ],
+  "also: a total that fits cannot be saved": [
+   {
+    "table": "large_numbers",
+    "rows": 10000000,
+    "workers": 2,
+    "road": "save()",
+    "column": "edge_s",
+    "error": "UnknownOutcomeError: logical request outcome unavailable"
+   },
+   {
+    "table": "large_numbers",
+    "rows": 10000000,
+    "workers": 3,
+    "road": "save()",
+    "column": "edge_s",
+    "error": "UnknownOutcomeError: logical request outcome unavailable"
+   }
+  ]
+ },
+ "errors": [],
+ "load_s": 695.8,
+ "ask_1_s": 148.5,
+ "division_1": {
+  "tables": 1391,
+  "with_several_files": 609,
+  "read_by_two_machines_or_more": 0,
+  "read_by_a_machine_that_was_not_asked": 0,
+  "most_files": 256
+ },
+ "explain": {
+  "1": {
+   "explain": "Reads 75 of 75 files, 19,614 rows and 492.3 KB. The work is done from the bottom up:\n  1. calculate columns g, total_v, all_rows (about 3,922 rows)\n  2.   total sum(v), count_rows() for each g (about 3,922 rows)\n  3.     read \"d573\": 75 of 75 files, 19,614 rows, 492.3 KB, columns g, v (about 19,614 rows)\n\nThe last time it ran, it took 46.5 ms, with at most 321.3 KB of memory and 0 bytes of temporary disk:\n  1. calculate columns g, total_v, all_rows\n     rows in 6, rows out 6, time 0.0 ms, memory 145 bytes, temporary disk 0 bytes\n  2.   total sum(v), count_rows() for each g\n       rows in 19,614, rows out 6, time 4.9 ms, memory 245.6 KB, temporary disk 0 bytes\n  3.     read \"d573\": 75 of 75 files, 19,614 rows, 492.3 KB, columns g, v\n         rows in 19,614, rows out 19,614, time 163.8 ms, memory 0 bytes, temporary disk 0 bytes, 75 requests to the bucket for 492.3 KB, 153.5 ms of the time waiting for it\nThe time of a step is that of all its threads together.\nBiggest cost: step 3, with 97% of the work. It read 75 small files of 6.6 KB on average. Fewer and larger files make it faster.\n",
+   "files_read_by_each_machine": [
+    75
+   ]
+  },
+  "2": {
+   "explain": "Reads 75 of 75 files, 19,614 rows and 492.3 KB. The work is done from the bottom up:\n  1. calculate columns g, total_v, all_rows (about 3,922 rows)\n  2.   total sum(v), count_rows() for each g (about 3,922 rows)\n  3.     read \"d573\": 75 of 75 files, 19,614 rows, 492.3 KB, columns g, v (about 19,614 rows)\n\nThe last time it ran, it took 0.8 ms, with at most 65.5 KB of memory and 0 bytes of temporary disk:\n  1. calculate columns g, total_v, all_rows\n     rows in 6, rows out 6, time 0.0 ms, memory 145 bytes, temporary disk 0 bytes\n  2.   total sum(v), count_rows() for each g\n       rows in 19,614, rows out 6, time 7.9 ms, memory 104.0 KB, temporary disk 0 bytes\n  3.     read \"d573\": 75 of 75 files, 19,614 rows, 492.3 KB, columns g, v\n         rows in 19,614, rows out 19,614, time 89.2 ms, memory 0 bytes, temporary disk 0 bytes, 75 requests to the bucket for 492.3 KB, 79.6 ms of the time waiting for it\nThe time of a step is that of all its threads together.\nBiggest cost: step 3, with 91% of the work. It read 75 small files of 6.6 KB on average. Fewer and larger files make it faster.\n",
+   "files_read_by_each_machine": [
+    37,
+    38
+   ]
+  },
+  "3": {
+   "explain": "Reads 75 of 75 files, 19,614 rows and 492.3 KB. The work is done from the bottom up:\n  1. calculate columns g, total_v, all_rows (about 3,922 rows)\n  2.   total sum(v), count_rows() for each g (about 3,922 rows)\n  3.     read \"d573\": 75 of 75 files, 19,614 rows, 492.3 KB, columns g, v (about 19,614 rows)\n\nThe last time it ran, it took 0.7 ms, with at most 65.5 KB of memory and 0 bytes of temporary disk:\n  1. calculate columns g, total_v, all_rows\n     rows in 6, rows out 6, time 0.0 ms, memory 145 bytes, temporary disk 0 bytes\n  2.   total sum(v), count_rows() for each g\n       rows in 19,614, rows out 6, time 7.6 ms, memory 104.0 KB, temporary disk 0 bytes\n  3.     read \"d573\": 75 of 75 files, 19,614 rows, 492.3 KB, columns g, v\n         rows in 19,614, rows out 19,614, time 107.7 ms, memory 0 bytes, temporary disk 0 bytes, 75 requests to the bucket for 492.3 KB, 96.6 ms of the time waiting for it\nThe time of a step is that of all its threads together.\nBiggest cost: step 3, with 93% of the work. It read 75 small files of 6.6 KB on average. Fewer and larger files make it faster.\n",
+   "files_read_by_each_machine": [
+    25,
+    25,
+    25
+   ]
+  }
+ },
+ "ask_2_s": 464.7,
+ "division_2": {
+  "tables": 1391,
+  "with_several_files": 609,
+  "read_by_two_machines_or_more": 599,
+  "read_by_a_machine_that_was_not_asked": 605,
+  "most_files": 256
+ },
+ "ask_3_s": 511.7,
+ "division_3": {
+  "tables": 1391,
+  "with_several_files": 609,
+  "read_by_two_machines_or_more": 605,
+  "read_by_a_machine_that_was_not_asked": 609,
+  "most_files": 256
+ },
+ "differing_between_runs": [],
+ "data_sets": {
+  "count": 1000,
+  "rows": 885037,
+  "largest": 19614,
+  "by_kind": {
+   "int8 small": 10,
+   "int8 cancel": 14,
+   "int8 uniform": 9,
+   "int8 extremes": 7,
+   "int16 small": 14,
+   "int16 uniform": 9,
+   "int16 extremes": 8,
+   "int16 cancel": 9,
+   "int32 small": 13,
+   "int32 extremes": 18,
+   "int32 uniform": 9,
+   "int32 cancel": 10,
+   "int64 uniform": 13,
+   "int64 cancel": 10,
+   "int64 extremes": 14,
+   "int64 edge": 79,
+   "int64 small": 14,
+   "dec edge": 84,
+   "dec small": 49,
+   "dec uniform": 57,
+   "dec extremes": 60,
+   "dec cancel": 50,
+   "float64 lose": 23,
+   "float64 mixed": 26,
+   "float64 ties": 22,
+   "float64 money": 21,
+   "float64 huge": 19,
+   "float64 zeros": 32,
+   "float64 wide": 22,
+   "float64 cancel": 30,
+   "float64 edge": 19,
+   "float64 special": 24,
+   "float64 subnormal": 22,
+   "float32 huge": 9,
+   "float32 edge": 8,
+   "float32 money": 8,
+   "float32 ties": 12,
+   "float32 mixed": 11,
+   "float32 wide": 9,
+   "float32 cancel": 10,
+   "float32 zeros": 10,
+   "float32 special": 11,
+   "float32 subnormal": 9,
+   "float32 lose": 13,
+   "float64 groups with only nulls": 4,
+   "dec empty table": 5,
+   "float32 all null groups": 5,
+   "dec groups with only nulls": 3,
+   "int8 all null groups": 6,
+   "int8 groups with only nulls": 5,
+   "float32 all null values": 2,
+   "int64 all null values": 4,
+   "float32 groups with only nulls": 6,
+   "int8 all null values": 5,
+   "dec all null values": 2,
+   "int64 all null groups": 4,
+   "int64 groups with only nulls": 7,
+   "float64 all null values": 3,
+   "dec all null groups": 4,
+   "float64 empty table": 2,
+   "int64 empty table": 2,
+   "float64 all null groups": 1
+  },
+  "tables": 1391
+ },
+ "sets_total_s": 3649.3,
+ "large": {
+  "rows": 10000000,
+  "load_and_reference_s": 263.0,
+  "files_read_by_each_machine": {
+   "large_numbers": {
+    "1": [
+     222
+    ],
+    "2": [
+     165,
+     167
+    ],
+    "3": [
+     146,
+     150,
+     112
+    ]
+   },
+   "large_floats": {
+    "1": [
+     123
+    ],
+    "2": [
+     60,
+     63
+    ],
+    "3": [
+     80,
+     63,
+     60
+    ]
+   },
+   "large_floats_b": {
+    "1": [
+     119
+    ],
+    "2": [
+     90,
+     87
+    ],
+    "3": [
+     57,
+     62,
+     62
+    ]
+   }
+  },
+  "save": {
+   "1 machines, over_s": {
+    "outcome": "LimitExceededError: column \"over_s\": the result of sum does not fit its type",
+    "seconds": 1.5
+   },
+   "1 machines, edge_s": {
+    "outcome": "saved",
+    "seconds": 1.4
+   },
+   "2 machines, over_s": {
+    "outcome": "UnknownOutcomeError: logical request outcome unavailable",
+    "seconds": 25.0
+   },
+   "2 machines, edge_s": {
+    "outcome": "UnknownOutcomeError: logical request outcome unavailable",
+    "seconds": 25.0
+   },
+   "3 machines, over_s": {
+    "outcome": "UnknownOutcomeError: logical request outcome unavailable",
+    "seconds": 25.0
+   },
+   "3 machines, edge_s": {
+    "outcome": "UnknownOutcomeError: logical request outcome unavailable",
+    "seconds": 25.0
+   }
+  },
+  "ask_1_s": 132.4,
+  "ask_2_s": 215.0,
+  "ask_3_s": 201.3,
+  "explain_on_3": "Reads 123 of 123 files, 10,000,000 rows and 517.2 MB. The work is done from the bottom up:\n  1. calculate columns g, f_s (about 2,000,000 rows)\n  2.   total sum(f) for each g (about 2,000,000 rows)\n  3.     read \"large_floats\": 123 of 123 files, 10,000,000 rows, 517.2 MB, columns g, f (about 10,000,000 rows)\n\nThe last time it ran, it took 0.3 ms, with at most 40.4 KB of memory and 0 bytes of temporary disk:\n  1. calculate columns g, f_s\n     rows in 6, rows out 6, time 0.0 ms, memory 97 bytes, temporary disk 0 bytes\n  2.   total sum(f) for each g\n       rows in 10,000,000, rows out 6, time 1.99 s, memory 14.0 MB, temporary disk 0 bytes\n  3.     read \"large_floats\": 123 of 123 files, 10,000,000 rows, 517.2 MB, columns g, f\n         rows in 10,000,000, rows out 10,000,000, time 4.14 s, memory 0 bytes, temporary disk 0 bytes, 123 requests to the bucket for 517.2 MB, 2.79 s of the time waiting for it\nThe time of a step is that of all its threads together.\nBiggest cost: step 3, with 67% of the work. Most of it was waiting for the bucket, which gave 517.2 MB in 2.79 s.\n",
+  "values_that_differ_between_runs": 0
+ },
+ "large_total_s": 854.1,
+ "control": {
+  "data_sets": 40,
+  "differ_between_runs_on_3_machines": 36,
+  "differ_between_1_and_3_machines_or_runs": 37,
+  "problems": {
+   "rule: s is not the exact value rounded once": 1327,
+   "rule: a is not the exact value rounded once": 1469,
+   "3: s is off by more than 1 part in 10^12": 65,
+   "3: a is off by more than 1 part in 10^12": 65,
+   "3: different answers between runs": 37
+  },
+  "division": {
+   "tables": 80,
+   "with_several_files": 80,
+   "read_by_two_machines_or_more": 80,
+   "read_by_a_machine_that_was_not_asked": 80,
+   "most_files": 256
+  },
+  "examples": {
+   "rule: s is not the exact value rounded once": [
+    {
+     "data_set": 573,
+     "table": "d573",
+     "how": "cancel",
+     "rows": 19614,
+     "workers": 1,
+     "groups": true,
+     "group": 0,
+     "values": 13778,
+     "got": "0x1.1e1a507706f68p+104",
+     "want": "0x1.1e1a507706f69p+104",
+     "type": "float64"
+    },
+    {
+     "data_set": 573,
+     "table": "d573",
+     "how": "cancel",
+     "rows": 19614,
+     "workers": 1,
+     "groups": true,
+     "group": 2,
+     "values": 887,
+     "got": "0x1.4cd11fe17139cp+102",
+     "want": "0x1.4cd11fe17139bp+102",
+     "type": "float64"
+    },
+    {
+     "data_set": 561,
+     "table": "d561",
+     "how": "mixed",
+     "rows": 2224,
+     "workers": 1,
+     "groups": true,
+     "group": 0,
+     "values": 1608,
+     "got": "0x1.445a445c1bc89p+1022",
+     "want": "0x1.445a445c1bc8ap+1022",
+     "type": "float64"
+    }
+   ],
+   "rule: a is not the exact value rounded once": [
+    {
+     "data_set": 573,
+     "table": "d573",
+     "how": "cancel",
+     "rows": 19614,
+     "workers": 1,
+     "groups": true,
+     "group": 0,
+     "values": 13778,
+     "got": "0x1.5437852ded010p+90",
+     "want": "0x1.5437852ded011p+90",
+     "type": "float64"
+    },
+    {
+     "data_set": 573,
+     "table": "d573",
+     "how": "cancel",
+     "rows": 19614,
+     "workers": 1,
+     "groups": true,
+     "group": 1,
+     "values": 984,
+     "got": "-0x1.a2979bc99dd59p+92",
+     "want": "-0x1.a2979bc99dd5ap+92",
+     "type": "float64"
+    },
+    {
+     "data_set": 573,
+     "table": "d573",
+     "how": "cancel",
+     "rows": 19614,
+     "workers": 1,
+     "groups": true,
+     "group": 2,
+     "values": 887,
+     "got": "0x1.8038b6440bce1p+92",
+     "want": "0x1.8038b6440bce0p+92",
+     "type": "float64"
+    }
+   ],
+   "3: s is off by more than 1 part in 10^12": [
+    {
+     "data_set": 583,
+     "table": "d583b",
+     "how": "lose",
+     "rows": 1427,
+     "workers": 1,
+     "groups": false,
+     "group": "all",
+     "values": 1341,
+     "got": "0x1.4e00000000000p+10",
+     "want": "0x1.4ec0000000000p+10",
+     "type": "float64"
+    },
+    {
+     "data_set": 651,
+     "table": "d651",
+     "how": "lose",
+     "rows": 1289,
+     "workers": 1,
+     "groups": false,
+     "group": "all",
+     "values": 1208,
+     "got": "0x1.2e00000000000p+10",
+     "want": "0x1.2d80000000000p+10",
+     "type": "float64"
+    },
+    {
+     "data_set": 651,
+     "table": "d651b",
+     "how": "lose",
+     "rows": 1289,
+     "workers": 1,
+     "groups": true,
+     "group": 0,
+     "values": 942,
+     "got": "0x1.d680000000000p+9",
+     "want": "0x1.d600000000000p+9",
+     "type": "float64"
+    }
+   ],
+   "3: a is off by more than 1 part in 10^12": [
+    {
+     "data_set": 583,
+     "table": "d583b",
+     "how": "lose",
+     "rows": 1427,
+     "workers": 1,
+     "groups": false,
+     "group": "all",
+     "values": 1341,
+     "got": "0x1.fe174a42d0d8ep-1",
+     "want": "0x1.ff3c841ab9f06p-1",
+     "type": "float64"
+    },
+    {
+     "data_set": 651,
+     "table": "d651",
+     "how": "lose",
+     "rows": 1289,
+     "workers": 1,
+     "groups": false,
+     "group": "all",
+     "values": 1208,
+     "got": "0x1.0000000000000p+0",
+     "want": "0x1.ff26fe4dfc9c0p-1",
+     "type": "float64"
+    },
+    {
+     "data_set": 651,
+     "table": "d651b",
+     "how": "lose",
+     "rows": 1289,
+     "workers": 1,
+     "groups": true,
+     "group": 0,
+     "values": 942,
+     "got": "0x1.ff74db95781e7p-1",
+     "want": "0x1.fee9b72af03cep-1",
+     "type": "float64"
+    }
+   ],
+   "3: different answers between runs": [
+    {
+     "data_set": 561,
+     "key": [
+      false,
+      "grouped:0:s"
+     ],
+     "type": "float64",
+     "values": {
+      "1 0 d561": "7fd445a445c1bc89",
+      "1 0 d561b": "7fd445a445c1bc8a",
+      "3 0 d561": "7fd445a445c1bc89",
+      "3 0 d561b": "7fd445a445c1bc8a",
+      "3 1 d561": "7fd445a445c1bc89",
+      "3 1 d561b": "7fd445a445c1bc8a",
+      "3 2 d561": "7fd445a445c1bc8a",
+      "3 2 d561b": "7fd445a445c1bc8a",
+      "3 3 d561": "7fd445a445c1bc89",
+      "3 3 d561b": "7fd445a445c1bc8a",
+      "3 4 d561": "7fd445a445c1bc8a",
+      "3 4 d561b": "7fd445a445c1bc8a",
+      "3 5 d561": "7fd445a445c1bc8a",
+      "3 5 d561b": "7fd445a445c1bc8a"
+     }
+    },
+    {
+     "data_set": 573,
+     "key": [
+      false,
+      "grouped:0:s"
+     ],
+     "type": "float64",
+     "values": {
+      "1 0 d573": "4671e1a507706f68",
+      "1 0 d573b": "4671e1a507706f68",
+      "3 0 d573": "4671e1a507706f69",
+      "3 0 d573b": "4671e1a507706f6a",
+      "3 1 d573": "4671e1a507706f67",
+      "3 1 d573b": "4671e1a507706f68",
+      "3 2 d573": "4671e1a507706f68",
+      "3 2 d573b": "4671e1a507706f6b",
+      "3 3 d573": "4671e1a507706f69",
+      "3 3 d573b": "4671e1a507706f68",
+      "3 4 d573": "4671e1a507706f6c",
+      "3 4 d573b": "4671e1a507706f6a",
+      "3 5 d573": "4671e1a507706f69",
+      "3 5 d573b": "4671e1a507706f6a"
+     }
+    },
+    {
+     "data_set": 583,
+     "key": [
+      false,
+      "grouped:0:s"
+     ],
+     "type": "float64",
+     "values": {
+      "1 0 d583": "c34ffffffffffdbe",
+      "1 0 d583b": "c34ffffffffffdc0",
+      "3 0 d583": "c34ffffffffffdbf",
+      "3 0 d583b": "c34ffffffffffdc0",
+      "3 1 d583": "c34ffffffffffdbe",
+      "3 1 d583b": "c34ffffffffffdc0",
+      "3 2 d583": "c34ffffffffffdbf",
+      "3 2 d583b": "c34ffffffffffdc0",
+      "3 3 d583": "c34ffffffffffdbe",
+      "3 3 d583b": "c34ffffffffffdc0",
+      "3 4 d583": "c34ffffffffffdbe",
+      "3 4 d583b": "c34ffffffffffdc0",
+      "3 5 d583": "c34ffffffffffdbe",
+      "3 5 d583b": "c34ffffffffffdc0"
+     }
+    }
+   ]
+  }
+ },
+ "control_total_s": 445.5,
+ "verdicts": {
+  "1": "held",
+  "2": "FAILED",
+  "3": "held",
+  "4": "held",
+  "control": "held"
+ }
+}

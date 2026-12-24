@@ -1,0 +1,1077 @@
+{
+ "sentences": {
+  "1": "All 22 answers equal the reference answers (scale 1)",
+  "2": "All 22 give the same rows in Python and TypeScript",
+  "3": "No query needs an intermediate result kept by the app",
+  "4": "All 22 at scale 1 on one machine take together at most 1.2 times PySpark's time, median of 3 runs",
+  "5": "No query fails at scale 10 on 3 workers with 4 GB each",
+  "control": "Leaving out one filter in one query is detected by (1)"
+ },
+ "verdicts": {
+  "1": {
+   "held": true,
+   "why": "88 of 88 answers (22 questions, both ORMs, Parquet files and own tables) pass at scale 1"
+  },
+  "2": {
+   "held": true,
+   "why": "44 of 44 pairs equal"
+  },
+  "3": {
+   "held": true,
+   "why": "all 22 are one query each, built with no server to ask, and each is answered by one collect(); queries.py and queries.ts"
+  },
+  "control": {
+   "held": true,
+   "why": "without l_quantity < 24: row 1, revenue: '568264314.8435', the reference has '123141078.2283'; with it: passes"
+  },
+  "4": {
+   "held": true,
+   "why": "median of 3 sums at scale 1: nabedra 6.52 s, PySpark 4.3.0 28.69 s, both from the same Parquet files of the same bucket: 0.23 times. From own tables 7.98 s; PySpark from the local disk 27.00 s; nabedra restarted before each run 6.59 s"
+  },
+  "5": {
+   "held": false,
+   "why": "21 of 22 answered at scale 10 on 3 machines of 4 GiB in 102 s in all; 0 differ from DuckDB"
+  }
+ },
+ "run": {
+  "where": {
+   "commit": "a3cef3ad382491dc861c4da0dc0f978b0e58135b",
+   "binary_sha256": "64e60779bc9de3c5fc940020dcfbcf1836571118bee91508a56910be8ca66ed9",
+   "version": "nabedra-db 0.5.1 olap",
+   "processors": 4,
+   "system": "Linux-7.0.0-1020-azure-x86_64-with-glibc2.39",
+   "memory": "               total        used        free      shared  buff/cache   available\nMem:            15Gi       1.2Gi        10Gi        50Mi       4.4Gi        14Gi\nSwap:          3.0Gi          0B       3.0Gi\n",
+   "disk": "Filesystem      Size  Used Avail Use% Mounted on\n/dev/root       145G   40G  105G  28% /\n",
+   "duckdb": "2.0.1",
+   "node": "v22.23.5",
+   "java": "openjdk version \"17.0.21.1\" 2026-11-17\nOpenJDK Runtime Environment Temurin-17.0.21.1+2 (build 17.0.21.1+2)\nOpenJDK 64-Bit Server VM Temurin-17.0.21.1+2 (build 17.0.21.1+2, mixed mode, sharing)",
+   "python": "3.11.18",
+   "github_run": "51344720041"
+  },
+  "data_small": {
+   "scale": "1",
+   "rows": {
+    "part": 200000,
+    "supplier": 10000,
+    "partsupp": 800000,
+    "customer": 150000,
+    "orders": 1500000,
+    "lineitem": 6001215,
+    "nation": 25,
+    "region": 5
+   },
+   "seconds": 5,
+   "bytes": {
+    "part": 6322812,
+    "supplier": 792375,
+    "partsupp": 42339286,
+    "customer": 12318884,
+    "orders": 56102553,
+    "lineitem": 205482956,
+    "nation": 2440,
+    "region": 1065
+   }
+  },
+  "save_small": {
+   "part": {
+    "seconds": 0.4,
+    "rows": 200000
+   },
+   "supplier": {
+    "seconds": 0.1,
+    "rows": 10000
+   },
+   "partsupp": {
+    "seconds": 1.6,
+    "rows": 800000
+   },
+   "customer": {
+    "seconds": 0.4,
+    "rows": 150000
+   },
+   "orders": {
+    "seconds": 1.8,
+    "rows": 1500000
+   },
+   "lineitem": {
+    "seconds": 7.0,
+    "rows": 6001215
+   },
+   "nation": {
+    "seconds": 0.0,
+    "rows": 25
+   },
+   "region": {
+    "seconds": 0.0,
+    "rows": 5
+   }
+  },
+  "against_reference": {
+   "q01 python files": {
+    "wrong": null,
+    "largest_difference": {
+     "avg_qty": 1.518514718190493e-08,
+     "avg_price": 9.884898429348156e-12,
+     "avg_disc": 8.51756896318723e-06
+    }
+   },
+   "q02 python files": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q03 python files": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q04 python files": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q05 python files": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q06 python files": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q07 python files": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q08 python files": {
+    "wrong": null,
+    "largest_difference": {
+     "mkt_share": 1.153912147548823e-05
+    }
+   },
+   "q09 python files": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q10 python files": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q11 python files": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q12 python files": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q13 python files": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q14 python files": {
+    "wrong": null,
+    "largest_difference": {
+     "promo_revenue": 2.2807490750041876e-08
+    }
+   },
+   "q15 python files": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q16 python files": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q17 python files": {
+    "wrong": null,
+    "largest_difference": {
+     "avg_yearly": 8.200201933509126e-13
+    }
+   },
+   "q18 python files": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q19 python files": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q20 python files": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q21 python files": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q22 python files": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q01 typescript files": {
+    "wrong": null,
+    "largest_difference": {
+     "avg_qty": 1.518514718190493e-08,
+     "avg_price": 9.884898429348156e-12,
+     "avg_disc": 8.51756896318723e-06
+    }
+   },
+   "q02 typescript files": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q03 typescript files": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q04 typescript files": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q05 typescript files": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q06 typescript files": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q07 typescript files": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q08 typescript files": {
+    "wrong": null,
+    "largest_difference": {
+     "mkt_share": 1.153912147548823e-05
+    }
+   },
+   "q09 typescript files": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q10 typescript files": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q11 typescript files": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q12 typescript files": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q13 typescript files": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q14 typescript files": {
+    "wrong": null,
+    "largest_difference": {
+     "promo_revenue": 2.2807490750041876e-08
+    }
+   },
+   "q15 typescript files": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q16 typescript files": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q17 typescript files": {
+    "wrong": null,
+    "largest_difference": {
+     "avg_yearly": 8.200201933509126e-13
+    }
+   },
+   "q18 typescript files": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q19 typescript files": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q20 typescript files": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q21 typescript files": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q22 typescript files": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q01 python tables": {
+    "wrong": null,
+    "largest_difference": {
+     "avg_qty": 1.518514718190493e-08,
+     "avg_price": 9.884898429348156e-12,
+     "avg_disc": 8.51756896318723e-06
+    }
+   },
+   "q02 python tables": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q03 python tables": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q04 python tables": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q05 python tables": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q06 python tables": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q07 python tables": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q08 python tables": {
+    "wrong": null,
+    "largest_difference": {
+     "mkt_share": 1.153912147548823e-05
+    }
+   },
+   "q09 python tables": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q10 python tables": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q11 python tables": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q12 python tables": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q13 python tables": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q14 python tables": {
+    "wrong": null,
+    "largest_difference": {
+     "promo_revenue": 2.2807490750041876e-08
+    }
+   },
+   "q15 python tables": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q16 python tables": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q17 python tables": {
+    "wrong": null,
+    "largest_difference": {
+     "avg_yearly": 8.200201933509126e-13
+    }
+   },
+   "q18 python tables": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q19 python tables": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q20 python tables": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q21 python tables": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q22 python tables": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q01 typescript tables": {
+    "wrong": null,
+    "largest_difference": {
+     "avg_qty": 1.518514718190493e-08,
+     "avg_price": 9.884898429348156e-12,
+     "avg_disc": 8.51756896318723e-06
+    }
+   },
+   "q02 typescript tables": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q03 typescript tables": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q04 typescript tables": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q05 typescript tables": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q06 typescript tables": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q07 typescript tables": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q08 typescript tables": {
+    "wrong": null,
+    "largest_difference": {
+     "mkt_share": 1.153912147548823e-05
+    }
+   },
+   "q09 typescript tables": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q10 typescript tables": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q11 typescript tables": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q12 typescript tables": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q13 typescript tables": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q14 typescript tables": {
+    "wrong": null,
+    "largest_difference": {
+     "promo_revenue": 2.2807490750041876e-08
+    }
+   },
+   "q15 typescript tables": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q16 typescript tables": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q17 typescript tables": {
+    "wrong": null,
+    "largest_difference": {
+     "avg_yearly": 8.200201933509126e-13
+    }
+   },
+   "q18 typescript tables": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q19 typescript tables": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q20 typescript tables": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q21 typescript tables": {
+    "wrong": null,
+    "largest_difference": {}
+   },
+   "q22 typescript tables": {
+    "wrong": null,
+    "largest_difference": {}
+   }
+  },
+  "timing": {
+   "processors": 4,
+   "memory_budget": "nabedra 8 GiB (default), spark.driver.memory 8g",
+   "spark": "4.3.0",
+   "warm_up_sums": {
+    "nabedra files": 6.031,
+    "pyspark s3": 40.209,
+    "nabedra tables": 7.096,
+    "pyspark local": 27.293,
+    "nabedra files restarted": 6.617
+   },
+   "sums": {
+    "nabedra files": [
+     6.52,
+     6.542,
+     6.273
+    ],
+    "pyspark s3": [
+     28.765,
+     28.688,
+     26.818
+    ],
+    "nabedra tables": [
+     8.01,
+     7.981,
+     7.384
+    ],
+    "pyspark local": [
+     27.706,
+     26.998,
+     25.589
+    ],
+    "nabedra files restarted": [
+     6.754,
+     6.594,
+     6.564
+    ]
+   },
+   "medians": {
+    "nabedra files": 6.52,
+    "pyspark s3": 28.688,
+    "nabedra tables": 7.981,
+    "pyspark local": 26.998,
+    "nabedra files restarted": 6.594
+   },
+   "per_query_medians": {
+    "q01": {
+     "nabedra files": 0.261,
+     "pyspark s3": 2.514,
+     "nabedra tables": 0.429,
+     "pyspark local": 2.668,
+     "nabedra files restarted": 0.306
+    },
+    "q02": {
+     "nabedra files": 0.065,
+     "pyspark s3": 0.634,
+     "nabedra tables": 0.169,
+     "pyspark local": 0.64,
+     "nabedra files restarted": 0.069
+    },
+    "q03": {
+     "nabedra files": 0.464,
+     "pyspark s3": 1.424,
+     "nabedra tables": 0.525,
+     "pyspark local": 1.197,
+     "nabedra files restarted": 0.546
+    },
+    "q04": {
+     "nabedra files": 0.172,
+     "pyspark s3": 0.94,
+     "nabedra tables": 0.202,
+     "pyspark local": 1.025,
+     "nabedra files restarted": 0.177
+    },
+    "q05": {
+     "nabedra files": 0.33,
+     "pyspark s3": 1.762,
+     "nabedra tables": 0.366,
+     "pyspark local": 1.595,
+     "nabedra files restarted": 0.341
+    },
+    "q06": {
+     "nabedra files": 0.116,
+     "pyspark s3": 0.204,
+     "nabedra tables": 0.171,
+     "pyspark local": 0.33,
+     "nabedra files restarted": 0.122
+    },
+    "q07": {
+     "nabedra files": 0.302,
+     "pyspark s3": 1.508,
+     "nabedra tables": 0.313,
+     "pyspark local": 1.513,
+     "nabedra files restarted": 0.311
+    },
+    "q08": {
+     "nabedra files": 0.329,
+     "pyspark s3": 0.967,
+     "nabedra tables": 0.351,
+     "pyspark local": 0.993,
+     "nabedra files restarted": 0.35
+    },
+    "q09": {
+     "nabedra files": 0.559,
+     "pyspark s3": 1.686,
+     "nabedra tables": 0.663,
+     "pyspark local": 1.651,
+     "nabedra files restarted": 0.56
+    },
+    "q10": {
+     "nabedra files": 0.368,
+     "pyspark s3": 1.611,
+     "nabedra tables": 0.457,
+     "pyspark local": 1.39,
+     "nabedra files restarted": 0.41
+    },
+    "q11": {
+     "nabedra files": 0.051,
+     "pyspark s3": 0.637,
+     "nabedra tables": 0.113,
+     "pyspark local": 0.548,
+     "nabedra files restarted": 0.05
+    },
+    "q12": {
+     "nabedra files": 0.262,
+     "pyspark s3": 1.185,
+     "nabedra tables": 0.317,
+     "pyspark local": 0.898,
+     "nabedra files restarted": 0.262
+    },
+    "q13": {
+     "nabedra files": 0.334,
+     "pyspark s3": 1.315,
+     "nabedra tables": 0.229,
+     "pyspark local": 1.156,
+     "nabedra files restarted": 0.339
+    },
+    "q14": {
+     "nabedra files": 0.199,
+     "pyspark s3": 0.477,
+     "nabedra tables": 0.217,
+     "pyspark local": 0.427,
+     "nabedra files restarted": 0.203
+    },
+    "q15": {
+     "nabedra files": 0.131,
+     "pyspark s3": 0.794,
+     "nabedra tables": 0.165,
+     "pyspark local": 0.864,
+     "nabedra files restarted": 0.143
+    },
+    "q16": {
+     "nabedra files": 0.09,
+     "pyspark s3": 0.736,
+     "nabedra tables": 0.174,
+     "pyspark local": 0.918,
+     "nabedra files restarted": 0.093
+    },
+    "q17": {
+     "nabedra files": 0.193,
+     "pyspark s3": 1.771,
+     "nabedra tables": 0.177,
+     "pyspark local": 1.693,
+     "nabedra files restarted": 0.193
+    },
+    "q18": {
+     "nabedra files": 0.307,
+     "pyspark s3": 2.782,
+     "nabedra tables": 0.293,
+     "pyspark local": 2.724,
+     "nabedra files restarted": 0.304
+    },
+    "q19": {
+     "nabedra files": 0.356,
+     "pyspark s3": 0.638,
+     "nabedra tables": 0.502,
+     "pyspark local": 0.404,
+     "nabedra files restarted": 0.346
+    },
+    "q20": {
+     "nabedra files": 0.354,
+     "pyspark s3": 0.851,
+     "nabedra tables": 0.447,
+     "pyspark local": 0.704,
+     "nabedra files restarted": 0.382
+    },
+    "q21": {
+     "nabedra files": 1.071,
+     "pyspark s3": 3.117,
+     "nabedra tables": 0.987,
+     "pyspark local": 3.021,
+     "nabedra files restarted": 1.076
+    },
+    "q22": {
+     "nabedra files": 0.095,
+     "pyspark s3": 0.666,
+     "nabedra tables": 0.102,
+     "pyspark local": 0.542,
+     "nabedra files restarted": 0.092
+    }
+   },
+   "errors": {},
+   "peak_memory": {
+    "nabedra": "2.08 GiB",
+    "spark_jvm": "9.22 GiB"
+   }
+  },
+  "data_big": {
+   "scale": "10",
+   "rows": {
+    "part": 2000000,
+    "supplier": 100000,
+    "partsupp": 8000000,
+    "customer": 1500000,
+    "orders": 15000000,
+    "lineitem": 59986052,
+    "nation": 25,
+    "region": 5
+   },
+   "seconds": 67,
+   "bytes": {
+    "part": 63295489,
+    "supplier": 7902064,
+    "partsupp": 437195994,
+    "customer": 123159396,
+    "orders": 581976743,
+    "lineitem": 2206364490,
+    "nation": 10161,
+    "region": 3861
+   }
+  },
+  "duckdb_big_seconds": 10,
+  "machines": [
+   {
+    "address": "172.18.0.3:8000",
+    "id": "782efb21-be56-4f2d-a086-f41be4d71384",
+    "joined_at": "2026-12-23T13:54Z",
+    "memory_bytes": 3221225472,
+    "state": "works",
+    "this": true,
+    "threads": 4,
+    "version": "0.5.1"
+   },
+   {
+    "address": "172.18.0.4:8000",
+    "id": "f51555fe-ff8c-4e75-8f8f-f6568afa196e",
+    "joined_at": "2026-12-23T13:54Z",
+    "memory_bytes": 3221225472,
+    "state": "works",
+    "this": false,
+    "threads": 4,
+    "version": "0.5.1"
+   },
+   {
+    "address": "172.18.0.5:8000",
+    "id": "47b214e7-2d14-4f6c-b106-b30fad2126fc",
+    "joined_at": "2026-12-23T13:54Z",
+    "memory_bytes": 3221225472,
+    "state": "works",
+    "this": false,
+    "threads": 4,
+    "version": "0.5.1"
+   }
+  ],
+  "save_big": {
+   "part": {
+    "seconds": 2.5,
+    "rows": 2000000
+   },
+   "supplier": {
+    "seconds": 0.4,
+    "rows": 100000
+   },
+   "partsupp": {
+    "seconds": 9.8,
+    "rows": 8000000
+   },
+   "customer": {
+    "seconds": 2.5,
+    "rows": 1500000
+   },
+   "orders": {
+    "seconds": 18.1,
+    "rows": 15000000
+   },
+   "lineitem": {
+    "seconds": 25.0,
+    "error": "UnknownOutcomeError: logical request outcome unavailable"
+   },
+   "nation": {
+    "seconds": 25.0,
+    "error": "UnknownOutcomeError: logical request outcome unavailable"
+   },
+   "region": {
+    "seconds": 25.0,
+    "error": "UnknownOutcomeError: logical request outcome unavailable"
+   }
+  },
+  "save_big_bytes_from_the_bucket": [
+   3446976378,
+   5587929,
+   5583322
+  ],
+  "big": {
+   "q01": {
+    "seconds": 8.64,
+    "bytes_from_the_bucket": [
+     2191417,
+     564934,
+     560658
+    ],
+    "error": "NotFoundError: table not found",
+    "ended": [],
+    "from_files": "right"
+   },
+   "q02": {
+    "seconds": 1.5,
+    "bytes_from_the_bucket": [
+     255555058,
+     30279768,
+     60381387
+    ],
+    "rows": 100,
+    "against_duckdb": null,
+    "largest_difference": {}
+   },
+   "q03": {
+    "seconds": 6.5,
+    "bytes_from_the_bucket": [
+     2048272250,
+     346288658,
+     347673076
+    ],
+    "rows": 10,
+    "against_duckdb": null,
+    "largest_difference": {}
+   },
+   "q04": {
+    "seconds": 3.46,
+    "bytes_from_the_bucket": [
+     689272320,
+     459717887,
+     490342560
+    ],
+    "rows": 5,
+    "against_duckdb": null,
+    "largest_difference": {}
+   },
+   "q05": {
+    "seconds": 4.29,
+    "bytes_from_the_bucket": [
+     2125332445,
+     113568377,
+     104671077
+    ],
+    "rows": 5,
+    "against_duckdb": null,
+    "largest_difference": {}
+   },
+   "q06": {
+    "seconds": 3.07,
+    "bytes_from_the_bucket": [
+     662002834,
+     484400049,
+     690272811
+    ],
+    "rows": 1,
+    "against_duckdb": null,
+    "largest_difference": {}
+   },
+   "q07": {
+    "seconds": 5.08,
+    "bytes_from_the_bucket": [
+     1882458647,
+     551088131,
+     608486747
+    ],
+    "rows": 4,
+    "against_duckdb": null,
+    "largest_difference": {}
+   },
+   "q08": {
+    "seconds": 3.9,
+    "bytes_from_the_bucket": [
+     2654952628,
+     129768756,
+     137109277
+    ],
+    "rows": 2,
+    "against_duckdb": null,
+    "largest_difference": {
+     "mkt_share": 7.91366505862008e-06
+    }
+   },
+   "q09": {
+    "seconds": 7.75,
+    "bytes_from_the_bucket": [
+     3335846817,
+     22752551,
+     44982862
+    ],
+    "rows": 175,
+    "against_duckdb": null,
+    "largest_difference": {}
+   },
+   "q10": {
+    "seconds": 6.09,
+    "bytes_from_the_bucket": [
+     1395544992,
+     693267787,
+     758212795
+    ],
+    "rows": 20,
+    "against_duckdb": null,
+    "largest_difference": {}
+   },
+   "q11": {
+    "seconds": 0.63,
+    "bytes_from_the_bucket": [
+     263778734,
+     672666,
+     684389
+    ],
+    "rows": 8685,
+    "against_duckdb": null,
+    "largest_difference": {}
+   },
+   "q12": {
+    "seconds": 3.94,
+    "bytes_from_the_bucket": [
+     935535080,
+     569599022,
+     643132140
+    ],
+    "rows": 2,
+    "against_duckdb": null,
+    "largest_difference": {}
+   },
+   "q13": {
+    "seconds": 2.92,
+    "bytes_from_the_bucket": [
+     1047194511,
+     302847,
+     307255
+    ],
+    "rows": 46,
+    "against_duckdb": null,
+    "largest_difference": {}
+   },
+   "q14": {
+    "seconds": 3.15,
+    "bytes_from_the_bucket": [
+     699307275,
+     591869468,
+     607171338
+    ],
+    "rows": 1,
+    "against_duckdb": null,
+    "largest_difference": {
+     "promo_revenue": 3.507107375255232e-09
+    }
+   },
+   "q15": {
+    "seconds": 3.08,
+    "bytes_from_the_bucket": [
+     697270325,
+     518610169,
+     650128211
+    ],
+    "rows": 1,
+    "against_duckdb": null,
+    "largest_difference": {}
+   },
+   "q16": {
+    "seconds": 1.12,
+    "bytes_from_the_bucket": [
+     190851591,
+     28155833,
+     55312192
+    ],
+    "rows": 27840,
+    "against_duckdb": null,
+    "largest_difference": {}
+   },
+   "q17": {
+    "seconds": 2.42,
+    "bytes_from_the_bucket": [
+     1499392315,
+     16042854,
+     32024758
+    ],
+    "rows": 1,
+    "against_duckdb": null,
+    "largest_difference": {
+     "avg_yearly": 4.3392590348636786e-14
+    }
+   },
+   "q18": {
+    "seconds": 5.27,
+    "bytes_from_the_bucket": [
+     1263297720,
+     319317956,
+     358726560
+    ],
+    "rows": 100,
+    "against_duckdb": null,
+    "largest_difference": {}
+   },
+   "q19": {
+    "seconds": 5.66,
+    "bytes_from_the_bucket": [
+     1376031791,
+     1026658008,
+     1336167365
+    ],
+    "rows": 1,
+    "against_duckdb": null,
+    "largest_difference": {}
+   },
+   "q20": {
+    "seconds": 6.9,
+    "bytes_from_the_bucket": [
+     1155887197,
+     584842074,
+     679599009
+    ],
+    "rows": 1804,
+    "against_duckdb": null,
+    "largest_difference": {}
+   },
+   "q21": {
+    "seconds": 15.7,
+    "bytes_from_the_bucket": [
+     3481996144,
+     614544902,
+     622016506
+    ],
+    "rows": 100,
+    "against_duckdb": null,
+    "largest_difference": {}
+   },
+   "q22": {
+    "seconds": 0.94,
+    "bytes_from_the_bucket": [
+     163793776,
+     15135252,
+     30453937
+    ],
+    "rows": 7,
+    "against_duckdb": null,
+    "largest_difference": {}
+   }
+  },
+  "machines_memory": {
+   "m1": {
+    "peak": "4.00 GiB",
+    "oom_kills": 0
+   },
+   "m2": {
+    "peak": "0.31 GiB",
+    "oom_kills": 0
+   },
+   "m3": {
+    "peak": "0.29 GiB",
+    "oom_kills": 0
+   }
+  }
+ },
+ "findings": [
+  "(5) saving lineitem at scale 10 on 3 machines: UnknownOutcomeError: logical request outcome unavailable",
+  "(5) saving nation at scale 10 on 3 machines: UnknownOutcomeError: logical request outcome unavailable",
+  "(5) saving region at scale 10 on 3 machines: UnknownOutcomeError: logical request outcome unavailable",
+  "(5) q01 at scale 10: NotFoundError: table not found"
+ ]
+}

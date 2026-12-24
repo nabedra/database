@@ -1,0 +1,20 @@
+The release build of the record run (SHA-256 64e60779...d9), WSL2 on a 16-processor laptop, the machines
+talking to the bucket directly.
+
+Reads 2 of 2 files, 200,000 rows and 45.6 MB. The work is done from the bottom up:
+1 machine(s), 200000 rows: total that does not fit   0.1 s  LimitExceededError: column "total": the result of sum does not fit its type
+1 machine(s), 200000 rows: save() of it         0.1 s  LimitExceededError: column "total": the result of sum does not fit its type
+1 machine(s), 200000 rows: save() of a total that fits   0.2 s  answered 1
+Reads 2 of 2 files, 300,000 rows and 68.4 MB. The work is done from the bottom up:
+1 machine(s), 300000 rows: total that does not fit   0.1 s  LimitExceededError: column "total": the result of sum does not fit its type
+1 machine(s), 300000 rows: save() of it         0.1 s  LimitExceededError: column "total": the result of sum does not fit its type
+1 machine(s), 300000 rows: save() of a total that fits   0.2 s  answered 1
+Reads 2 of 2 files, 200,000 rows and 45.6 MB. The work is done from the bottom up:
+2 machine(s), 200000 rows: total that does not fit   0.2 s  LimitExceededError: column "total": the result of sum does not fit its type
+2 machine(s), 200000 rows: save() of it         0.2 s  LimitExceededError: column "total": the result of sum does not fit its type
+2 machine(s), 200000 rows: save() of a total that fits   0.2 s  answered 1
+Reads 2 of 2 files, 300,000 rows and 68.4 MB. The work is done from the bottom up:
+2 machine(s), 300000 rows: total that does not fit   0.3 s  LimitExceededError: column "total": the result of sum does not fit its type
+2 machine(s), 300000 rows: save() of it        25.0 s  UnknownOutcomeError: logical request outcome unavailable
+2 machine(s), 300000 rows: save() of a total that fits  25.0 s  UnknownOutcomeError: logical request outcome unavailable
+tables ['fits_1_200000', 'fits_1_300000', 'fits_2_200000', 't200000', 't300000']

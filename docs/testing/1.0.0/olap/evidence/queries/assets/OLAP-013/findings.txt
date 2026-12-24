@@ -1,0 +1,26 @@
+F1 written 1000-01-01, Spark reads: Row(d='1000-01-01', t='1000-01-01 00:00:00')
+F1 written 1000-01-01, we read: [Row(d=datetime.date(1000, 1, 6), t=datetime.datetime(1000, 1, 6, 0, 0, tzinfo=datetime.timezone.utc))]
+F1 written 0001-01-01, Spark reads: Row(d='0001-01-01', t='0001-01-01 00:00:00')
+F1 written 0001-01-01, we read: refused, ValidationError: s3://outside/f6b/part-….parquet: column "d" has a day outside the years 1 to 9999
+F2 insert at=Other(): Street(name=None)
+F2 insert at={'nmae': 'Main'}: Street(name=None)
+F2 insert at=uuid.UUID: refused, ValidationError: "at" is a record, and one row has UUID. Give it a model or a dict.
+F2 insert at=<map>: { name: null }
+F2 insert at=<set>: { name: null }
+F2 insert at=<date>: { name: null }
+F2 insert at=<regexp>: { name: null }
+F3 duration of 1 s: [Row(took=1)]
+F3 duration of 1 ns: [Row(took=1)]
+F3 pandas period 2026-01-01: [Row(day=20454)]
+F4 list(int8).list_contains(1): refused, ValidationError: step 1 (where): "n" (list(int8)) has items of type int8, and the number 1 isn't
+F4 list(float32).list_contains(0.5): refused, ValidationError: step 1 (where): "f" (list(float32)) has items of type float32, and the number 0.5 (float) isn't
+F4 typescript list(int8).listContains(1): refused, step 1 (where): "n" (list(int8)) has items of type int8, and the number 1 isn't
+F4 typescript list(float32).listContains(0.5): refused, step 1 (where): "f" (list(float32)) has items of type float32, and the number 0.5 (float) isn't
+F5 DuckDB reads its file: [(-2147483648,), (2147483647,)]
+F5 pyarrow reads it: refused, OSError: Unexpected end of stream: InitBlock EOF
+F5 we read it: refused, ValidationError: s3://outside/f7/a.parquet: this Parquet file can't be read: Parquet argument error: Parquet error: 'min_delta' too large
+F6 python column(digits=39): refused, QueryError: A decimal has 1 to 38 digits, and its scale is part of them. 39 and 0 don't fit. Write column(12, 2).
+F6 decimal(39, 0): refused, A decimal has 1 to 38 digits, and its scale is part of them. 39 and 0 don't fit. Write decimal(12, 2).
+F7 python lone surrogate: refused, ValidationError: Operation payload must encode as finite UTF-8 JSON
+note: keys where a < b: [1]
+note: a in ascending order: [[1, 2], [1, None]]

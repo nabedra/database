@@ -58,16 +58,16 @@ A wrong answer is worse than no answer.
 
 I would use PySpark, DuckDB or ClickHouse today.
 
-- 🟡 I filter, group and total large tables and the answer is right. *[Compared](../benchmarks/olap-comparison.md) with other engines on 100,000 rows. One run had 1,000,000.* [OLAP-006], [OLAP-007], [OLAP-026]
+- 🟡 I filter, group and total large tables and the answer is right. *Totals were exact in 1,000 data sets. Of 50,000 random questions, [337 showed a defect](../testing/1.0.0/olap/evidence/queries/OLAP-006.md).* [OLAP-006], [OLAP-007], [OLAP-026]
 - I read a result of any size as a stream, complete or with an error. [OLAP-019]
 - 🟡 A question over 100 million rows is as quick as in PySpark, and quicker with more machines. *Seen for [one join](../benchmarks/olap-050-profile/README.md) of a million rows.* [OLAP-035], [OLAP-037]
-- I can ask all 22 questions of TPC-H, the usual test. [OLAP-012]
+- 🟡 I can ask all 22 questions of TPC-H, the usual test. *[All right in both languages](../testing/1.0.0/olap/evidence/queries/OLAP-012.md), and quicker than PySpark on a GitHub runner. The laptop is still to do.* [OLAP-012]
 - I join tables. [OLAP-009]
 - I compute columns, rank rows inside groups, and count distinct values. [OLAP-008], [OLAP-010], [OLAP-011]
-- ⚪ I load and query the Parquet, CSV and JSON files in my bucket. [OLAP-017]
-- ⚪ I write the result of a query to a table, as a job that can be repeated. [OLAP-016]
+- I load and query the Parquet, CSV and JSON files in my bucket. [OLAP-017]
+- 🟡 I write the result of a query to a table, as a job that can be repeated. *With 10 million rows, [jobs that group or merge don't finish](../testing/1.0.0/olap/evidence/data/OLAP-016.md).* [OLAP-016]
 - 🟡 A chart answers in under 50 ms, with 32 people looking. *[About 130 ms on 0.3.0 with one person](../releases/v0.3.0.md), and [90 answers per second on 0.3.1](../benchmarks/olap-warm-reads.md) with 32.* [OLAP-034], [OLAP-036]
-- A query larger than memory finishes. [OLAP-015]
+- 🟡 A query larger than memory finishes. *[Most do](../testing/1.0.0/olap/evidence/queries/OLAP-015.md), but some get the server killed.* [OLAP-015]
 - 🟡 If a worker dies, my query is slower and still right. *Seen once on 0.4.* [OLAP-020]
 - 🟡 I train a model straight from a table. Each process gets its own share and goes on after a crash. *[Seen with two processes](../testing/evidence/olap-streaming/README.md) before 0.3.* [OLAP-030], [OLAP-031], [OLAP-032]
 - 🟡 I add a machine with one command, and take it out with another. *Not released. With [25 machines of 16 processors and 4 GiB](../testing/1.0.0/olap/evidence/cluster/OLAP-040.md) queries fail.* [OLAP-040]
