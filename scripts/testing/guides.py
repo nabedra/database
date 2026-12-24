@@ -563,14 +563,15 @@ def free(port: int) -> bool:
     return True
 
 
-def misspell(blocks: list[Block], language: str) -> list[Block]:
-    """The same page with one wrong name in its last program."""
+def misspell(blocks: list[Block], language: str) -> tuple[str, list[Block]]:
+    """The same page with one wrong name in its last program, and that name."""
     last = [block for block in blocks if block.kind == language][-1]
-    wrong = re.sub(r"\.(\w)(\w+)\(", r".\1x\2(", last.code, count=1)
-    if wrong == last.code:
+    found = re.search(r"\.(\w)(\w+)\(", last.code)
+    if not found:
         raise Failed(f"{last.where} has no name to misspell")
-    changed = Block(last.page, last.line, last.kind, wrong, last.on, last.shown)
-    return [changed if block is last else block for block in blocks]
+    name = f"{found[1]}x{found[2]}"
+    changed = Block(last.page, last.line, last.kind, last.code.replace(found[0], f".{name}(", 1), last.on, last.shown)
+    return name, [changed if block is last else block for block in blocks]
 
 
 def main() -> int:
@@ -623,13 +624,16 @@ def main() -> int:
             print(f"  {time.monotonic() - began:.0f} s", flush=True)
         if not options.without_control:
             for language in languages:
-                print(f"{FIRST} with a misspelled name in {language}", flush=True)
+                name, blocks = misspell(blocks_of(FIRST), language)
+                print(f"{FIRST} with the misspelled {name} in {language}", flush=True)
                 try:
                     options.types, types = None, options.types
                     guides.types, checks = (lambda *_: None), guides.types  # type: ignore[method-assign]
-                    guides.page(FIRST, language, misspell(blocks_of(FIRST), language))
+                    guides.page(FIRST, language, blocks)
                 except Failed as error:
-                    print(f"  fails, as it must: {str(error).strip().splitlines()[-1].strip()}", flush=True)
+                    said = [line.strip() for line in str(error).splitlines() if name in line and "Error" in line]
+                    failures += not said
+                    print(f"  fails, as it must: {said[0]}" if said else f"FAILED for another reason: {error}", flush=True)
                 else:
                     failures += 1
                     print("FAILED: a misspelled name wasn't noticed", flush=True)

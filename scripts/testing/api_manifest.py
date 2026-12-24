@@ -120,7 +120,7 @@ def python_class(module, native, cls):
         members.update(vars(base))
     if "__aiter__" in members:
         members.pop("__iter__", None)  # It only says to write async for.
-    yield entry(module, name, "class", bases=[annotation(base) for base in
+    yield entry(module, name, "class", bases=[re.sub(r"typing\.Optional\[([^\[\]]+)\]", r"\1 | None", annotation(base)) for base in  # Python 3.11
                 vars(cls).get("__orig_bases__", cls.__bases__) if base is not object and not private(base)],
                 **native_name(native, name))
     constructor = members.get("__init__")
