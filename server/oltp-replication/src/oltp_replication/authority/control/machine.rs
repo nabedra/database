@@ -13,10 +13,10 @@ use uuid::Uuid;
 pub(super) mod data_worker;
 pub(super) mod direct;
 pub(super) mod group_damage;
-pub(super) mod placement;
-pub(super) mod pool_drain;
 pub(super) mod replacement;
 pub(super) mod restart;
+pub(super) mod placement;
+pub(super) mod pool_drain;
 pub(super) mod scoped_queue;
 pub(super) mod system_recovery;
 mod system_trust;
@@ -312,205 +312,72 @@ fn apply_initialized(
     {
         return fault(Fault::Busy);
     }
-    if matches!(
-        command,
-        PrepareRestart { .. }
-            | PrepareDataWorker { .. }
-            | CompleteDataWorker { .. }
-            | BeginDataWorkerJoin { .. }
-            | BeginJoin { .. }
-            | BeginRemoval { .. }
-            | BeginQueueRemoval { .. }
-            | BeginOwnerFence { .. }
-            | BeginColdFence { .. }
-            | Enroll { .. }
-    ) && load::<Uuid>(tx, placement::ACTIVE)?.is_some()
-    {
+    if matches!(command,
+        PrepareRestart { .. } | PrepareDataWorker { .. } | CompleteDataWorker { .. }
+        | BeginDataWorkerJoin { .. } | BeginJoin { .. } | BeginRemoval { .. } | BeginQueueRemoval { .. }
+        | BeginOwnerFence { .. } | BeginColdFence { .. } | Enroll { .. }
+    ) && load::<Uuid>(tx, placement::ACTIVE)?.is_some() {
         return fault(Fault::Busy);
     }
     match command {
-        SystemRecovery {
-            operation_id,
-            command,
-        } => system_recovery::apply(tx, scope, state, position, *operation_id, command),
+        SystemRecovery { operation_id, command } =>
+            system_recovery::apply(tx, scope, state, position, *operation_id, command),
         DirectCapability {
             operation_id,
             actor,
             action,
             unix_ms,
         } => direct::apply(tx, state, position, *operation_id, *actor, action, *unix_ms),
-        ScopedQueue {
-            operation_id,
-            actor,
-            action,
-            authorization,
-        } => scoped_queue::apply(
-            tx,
-            scope,
-            state,
-            *operation_id,
-            *actor,
-            action,
-            authorization.as_ref(),
-        ),
+        ScopedQueue { operation_id, actor, action, authorization } => {
+            scoped_queue::apply(tx, scope, state, *operation_id, *actor, action, authorization.as_ref())
+        }
         EnsureScopedQueue {
             operation_id,
             expected,
             run_id,
             authorization,
-        } => scoped_queue::ensure(
-            tx,
-            scope,
-            state,
-            *operation_id,
-            expected,
-            *run_id,
-            authorization,
-        ),
-        BeginWorkerDrain {
-            operation_id,
-            worker,
-            authorization,
-            intent,
-        } => worker_drain::begin(tx, state, *operation_id, *worker, authorization, intent),
-        BeginWorkerDrainRemoval {
-            operation_id,
-            worker,
-            authorization,
-            id,
-            expected,
-            placement_revision,
-            policy,
-            growth_revision,
-        } => worker_drain::begin_removal(
-            tx,
-            state,
-            *operation_id,
-            *worker,
-            authorization,
-            *id,
-            *expected,
-            *placement_revision,
-            *policy,
-            *growth_revision,
-        ),
+        } => scoped_queue::ensure(tx, scope, state, *operation_id, expected, *run_id, authorization),
+        BeginWorkerDrain { operation_id, worker, authorization, intent } =>
+            worker_drain::begin(tx, state, *operation_id, *worker, authorization, intent),
+        BeginWorkerDrainRemoval { operation_id, worker, authorization, id, expected, placement_revision, policy, growth_revision } =>
+            worker_drain::begin_removal(tx, state, *operation_id, *worker, authorization, *id, *expected, *placement_revision, *policy, *growth_revision),
         CloseDataWorker { proof, .. } => worker_drain::close(tx, scope, state, proof),
-        EksWorkerReplacement {
-            operation_id,
-            worker,
-            authorization,
-            request,
-        } => replacement::apply(
-            tx,
-            scope,
-            state,
-            *operation_id,
-            *worker,
-            authorization,
-            request,
-        ),
-        CompleteEksWorkerReplacement {
-            worker, mounted, ..
-        } => replacement::complete(tx, scope, state, *worker, mounted),
-        PoolDrain {
-            operation_id,
-            worker,
-            authorization,
-            command,
-        } => pool_drain::apply(
-            tx,
-            scope,
-            state,
-            *operation_id,
-            *worker,
-            authorization,
-            command,
-        ),
-        PrepareDataWorker {
-            intent,
-            authorization,
-            ..
-        } => data_worker::prepare(tx, scope, state, intent, authorization),
-        CompleteDataWorker {
-            intent,
-            mount,
-            proof,
-            ..
-        } => data_worker::complete(tx, scope, state, intent, mount, proof),
-        BeginDataWorkerJoin {
-            operation_id,
-            claim_id,
-            worker,
-            expected,
-        } => data_worker::begin_join(tx, state, *operation_id, *worker, *claim_id, *expected),
-        RegisterRestartMount {
-            worker,
-            pool_id,
-            generation,
-            public_key,
-            authorization,
-            ..
-        } => restart::register_mount(
-            tx,
-            state,
-            *worker,
-            *pool_id,
-            *generation,
-            *public_key,
-            authorization,
-        ),
-        PrepareRestart {
-            operation_id,
-            intent,
-            authorization,
-        } => {
+        EksWorkerReplacement { operation_id, worker, authorization, request } =>
+            replacement::apply(tx, scope, state, *operation_id, *worker, authorization, request),
+        CompleteEksWorkerReplacement { worker, mounted, .. } =>
+            replacement::complete(tx, scope, state, *worker, mounted),
+        PoolDrain { operation_id, worker, authorization, command } =>
+            pool_drain::apply(tx, scope, state, *operation_id, *worker, authorization, command),
+        PrepareDataWorker { intent, authorization, .. } =>
+            data_worker::prepare(tx, scope, state, intent, authorization),
+        CompleteDataWorker { intent, mount, proof, .. } =>
+            data_worker::complete(tx, scope, state, intent, mount, proof),
+        BeginDataWorkerJoin { operation_id, claim_id, worker, expected } =>
+            data_worker::begin_join(tx, state, *operation_id, *worker, *claim_id, *expected),
+        RegisterRestartMount { worker, pool_id, generation, public_key, authorization, .. } =>
+            restart::register_mount(tx, state, *worker, *pool_id, *generation, *public_key, authorization),
+        PrepareRestart { operation_id, intent, authorization } => {
             if tx.get(data_worker::PREPARED)?.is_some() {
                 return fault(Fault::Busy);
             }
             restart::prepare(tx, scope, state, *operation_id, intent, authorization)
         }
-        CompleteRestart {
-            operation_id,
-            intent,
-            proof,
-            exclusion,
-        } => restart::complete(tx, scope, state, *operation_id, intent, proof, exclusion),
-        BeginReplicaMove {
-            operation_id,
-            plan,
-            authorization,
-        } => placement::begin(tx, scope, state, *operation_id, plan, authorization),
-        ArmReplicaMove {
-            transition_id,
-            worker,
-            authorization,
-            guard,
-            ..
-        } => placement::arm(tx, state, *transition_id, *worker, authorization, guard),
-        CancelReplicaMove {
-            transition_id,
-            worker,
-            authorization,
-            ..
-        } => placement::cancel(tx, state, *transition_id, *worker, authorization),
-        PublishReplicaMove {
-            proof,
-            authorization,
-            ..
-        } => placement::publish(tx, scope, state, proof, authorization),
-        GroupDamaged { worker, report, .. } => {
-            group_damage::report(tx, scope, position, *worker, report)
-        }
-        GroupDamageReplacementBegin {
-            authorization,
-            plan,
-            ..
-        } => group_damage::begin(tx, scope, state, position, authorization, plan),
-        GroupDamageReplaced {
-            authorization,
-            proof,
-            ..
-        } => group_damage::replaced(tx, scope, state, authorization, proof),
+        CompleteRestart { operation_id, intent, proof, exclusion } =>
+            restart::complete(tx, scope, state, *operation_id, intent, proof, exclusion),
+        BeginReplicaMove { operation_id, plan, authorization } =>
+            placement::begin(tx, scope, state, *operation_id, plan, authorization),
+        ArmReplicaMove { transition_id, worker, authorization, guard, .. } =>
+            placement::arm(tx, state, *transition_id, *worker, authorization, guard),
+        CancelReplicaMove { transition_id, worker, authorization, .. } =>
+            placement::cancel(tx, state, *transition_id, *worker, authorization),
+        PublishReplicaMove { proof, authorization, .. } =>
+            placement::publish(tx, scope, state, proof, authorization),
+        GroupDamaged { worker, report, .. } =>
+            group_damage::report(tx, scope, position, *worker, report),
+        GroupDamageReplacementBegin { authorization, plan, .. } =>
+            group_damage::begin(tx, scope, state, position, authorization, plan),
+        GroupDamageReplaced { authorization, proof, .. } =>
+            group_damage::replaced(tx, scope, state, authorization, proof),
         ReplicaRetired {
             authorization,
             proof,
@@ -518,15 +385,7 @@ fn apply_initialized(
             ..
         } => {
             if let Some(plan) = load(tx, &placement::move_key(proof.generation))? {
-                return placement::retire(
-                    tx,
-                    scope,
-                    state,
-                    plan,
-                    proof,
-                    remote.as_ref(),
-                    authorization,
-                );
+                return placement::retire(tx, scope, state, plan, proof, remote.as_ref(), authorization);
             }
             if remote.is_some() || !stamp(authorization, state.policy) {
                 return fault(Fault::Unauthorized);
@@ -611,9 +470,7 @@ fn apply_initialized(
             ..
         } => {
             if system_recovery::blocked_enrollment(tx, next)?
-                || tx
-                    .get(&key(data_worker::REGISTERED, next.worker_id))?
-                    .is_some()
+                || tx.get(&key(data_worker::REGISTERED, next.worker_id))?.is_some()
                 || load::<super::DataWorkerIntent>(tx, data_worker::PREPARED)?
                     .is_some_and(|intent| intent.enrollment.worker_id == next.worker_id)
             {
@@ -622,10 +479,7 @@ fn apply_initialized(
             if matches!(state.pending, Some(Pending::Ready(_))) {
                 return fault(Fault::Busy);
             }
-            if state
-                .restart
-                .as_ref()
-                .is_some_and(|restart| restart.intent.previous.worker_id == next.worker_id)
+            if state.restart.as_ref().is_some_and(|restart| restart.intent.previous.worker_id == next.worker_id)
                 && !matches!(&state.pending, Some(Pending::Fence(fence)) if fence.cold)
             {
                 return fault(Fault::Busy);
@@ -857,9 +711,7 @@ fn apply_initialized(
             }
             let mut within = BTreeSet::new();
             for member in replicas.iter() {
-                if pool_drain::blocks_pool(tx, member.pool_id)?
-                    || worker_drain::blocks_worker(tx, member.worker_id)?
-                {
+                if pool_drain::blocks_pool(tx, member.pool_id)? || worker_drain::blocks_worker(tx, member.worker_id)? {
                     return fault(Fault::Busy);
                 }
                 if !direct::admits_worker_id(tx, member.worker_id)? {
@@ -870,9 +722,7 @@ fn apply_initialized(
                     || !within.insert(member.worker_id)
                     || load::<WorkerRecord>(tx, &key(WORKERS, member.worker_id))?.is_none()
                     || (!matches!(build.identity.kind, GroupKind::Data { .. })
-                        && tx
-                            .get(&key(data_worker::REGISTERED, member.worker_id))?
-                            .is_some())
+                        && tx.get(&key(data_worker::REGISTERED, member.worker_id))?.is_some())
                     || tx
                         .get(&member_worker_key(*generation, member.worker_id))?
                         .is_some()
@@ -987,22 +837,10 @@ fn apply_initialized(
             expected,
             target,
         } => {
-            if tx
-                .get(&key(data_worker::REGISTERED, target.worker_id))?
-                .is_some()
-            {
+            if tx.get(&key(data_worker::REGISTERED, target.worker_id))?.is_some() {
                 return fault(Fault::Unauthorized);
             }
-            begin_ready(
-                tx,
-                state,
-                *operation_id,
-                *expected,
-                *target,
-                ReadyChange::Join,
-                None,
-                false,
-            )
+            begin_ready(tx, state, *operation_id, *expected, *target, ReadyChange::Join, None, false)
         }
         BeginRemoval {
             operation_id,
@@ -1090,9 +928,7 @@ fn apply_initialized(
             if *expected != state.ready
                 || !stamp(authorization, state.policy)
                 || !current_ready(tx, state, *next_owner)?
-                || tx
-                    .get(&key(data_worker::REGISTERED, next_owner.worker_id))?
-                    .is_some()
+                || tx.get(&key(data_worker::REGISTERED, next_owner.worker_id))?.is_some()
             {
                 return fault(Fault::Stale);
             }
@@ -1140,17 +976,11 @@ fn apply_initialized(
                 return fault(Fault::Conflict);
             }
             if state.restart.take().is_some() {
-                state.enrollment_revision = state
-                    .enrollment_revision
-                    .checked_add(1)
-                    .ok_or_else(unknown)?;
+                state.enrollment_revision = state.enrollment_revision.checked_add(1).ok_or_else(unknown)?;
             }
             if tx.get(data_worker::PREPARED)?.is_some() {
                 tx.delete(data_worker::PREPARED)?;
-                state.enrollment_revision = state
-                    .enrollment_revision
-                    .checked_add(1)
-                    .ok_or_else(unknown)?;
+                state.enrollment_revision = state.enrollment_revision.checked_add(1).ok_or_else(unknown)?;
             }
             let next = ReadyMembership {
                 view: AuthorityView {
@@ -1344,8 +1174,7 @@ fn begin_ready(
     if change == ReadyChange::Join && !direct::admits(tx, target)? {
         return fault(Fault::DirectCapabilityRequired);
     }
-    if change == ReadyChange::Join
-        && worker_drain::blocks_worker(tx, target.worker_id)?
+    if change == ReadyChange::Join && worker_drain::blocks_worker(tx, target.worker_id)?
         && !replacement::can_join(tx, target)?
     {
         return fault(Fault::Busy);
@@ -1548,16 +1377,11 @@ fn publish_ready(
     if let Some(fault) = data_worker::publish_mount(tx, state, &pending)? {
         return Ok(ControlReply::Rejected(fault));
     }
-    if pending.change == ReadyChange::Join
-        && state.restart.as_ref().is_some_and(|restart| {
-            restart.enrolled && WorkerIdentity::from(&restart.intent.next) == pending.target
-        })
-    {
+    if pending.change == ReadyChange::Join && state.restart.as_ref().is_some_and(|restart| {
+        restart.enrolled && WorkerIdentity::from(&restart.intent.next) == pending.target
+    }) {
         state.restart = None;
-        state.enrollment_revision = state
-            .enrollment_revision
-            .checked_add(1)
-            .ok_or_else(unknown)?;
+        state.enrollment_revision = state.enrollment_revision.checked_add(1).ok_or_else(unknown)?;
     }
     Ok(ControlReply::Published {
         ready: state.ready,
@@ -1645,10 +1469,7 @@ pub(super) fn process_exclusion_key(worker: WorkerIdentity) -> Vec<u8> {
     key.extend_from_slice(&worker.enrollment_revision.to_be_bytes());
     key
 }
-fn record_process_exclusion(
-    tx: &mut GroupTransaction<'_>,
-    stamp: &ExclusionStamp,
-) -> Result<(), ProtocolError> {
+fn record_process_exclusion(tx: &mut GroupTransaction<'_>, stamp: &ExclusionStamp) -> Result<(), ProtocolError> {
     save(tx, &process_exclusion_key(stamp.worker), &stamp.worker)
 }
 pub(super) fn ready_prefix(generation: Uuid) -> Vec<u8> {
@@ -1766,9 +1587,7 @@ fn register_initial_data(
         0
     };
     for (index, member) in replicas.iter().enumerate() {
-        if pool_drain::blocks_pool(tx, member.pool_id)?
-            || worker_drain::blocks_worker(tx, member.worker_id)?
-        {
+        if pool_drain::blocks_pool(tx, member.pool_id)? || worker_drain::blocks_worker(tx, member.worker_id)? {
             return fault(Fault::Busy);
         }
         if load::<WorkerRecord>(tx, &key(WORKERS, member.worker_id))?.is_none() {

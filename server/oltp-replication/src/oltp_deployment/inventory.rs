@@ -200,10 +200,7 @@ impl WorkerPools {
     }
 
     fn entry(&self, id: Uuid) -> Result<Option<Entry>, ProtocolError> {
-        let closing = self
-            .closing
-            .lock()
-            .map_err(|_| unavailable("worker pool drain unavailable"))?;
+        let closing = self.closing.lock().map_err(|_| unavailable("worker pool drain unavailable"))?;
         if closing.contains_key(&id) {
             return Ok(None);
         }
@@ -269,10 +266,7 @@ impl WorkerPools {
         control: &ControlHandle,
     ) -> Result<OltpPool, ProtocolError> {
         config.validate()?;
-        if control
-            .pool_drain_blocks_placement(config.mount.identity.pool_id)
-            .await?
-        {
+        if control.pool_drain_blocks_placement(config.mount.identity.pool_id).await? {
             return Err(unavailable("pool generation is draining or closed"));
         }
         let pools = self.clone();
@@ -307,10 +301,7 @@ impl WorkerPools {
             .ok_or_else(|| unavailable("secondary pools require a mounted primary pool"))?;
         same_worker(&primary, &config.mount)?;
         let id = config.mount.identity.pool_id;
-        if self
-            .closing
-            .lock()
-            .map_err(|_| unavailable("worker pool drain unavailable"))?
+        if self.closing.lock().map_err(|_| unavailable("worker pool drain unavailable"))?
             .contains_key(&id)
         {
             return Err(unavailable("pool generation is closing"));
@@ -377,11 +368,7 @@ impl WorkerPools {
             return Ok(true);
         };
         let record = control.growth(claim).await?;
-        Ok(completion_matches(
-            record.as_ref(),
-            mount,
-            entry.retained_startup,
-        ))
+        Ok(completion_matches(record.as_ref(), mount, entry.retained_startup))
     }
 
     /// A retained Control placement can reopen its replica before the worker
@@ -410,9 +397,7 @@ impl WorkerPools {
                 .is_none_or(|mount| !same_open_mount(mount, &observed))
             || !self.approved(control, &entry, &observed).await?
         {
-            return Err(unavailable(
-                "retained replica pool mount or growth claim differs",
-            ));
+            return Err(unavailable("retained replica pool mount or growth claim differs"));
         }
         Ok(entry.pool)
     }
@@ -428,9 +413,7 @@ impl WorkerPools {
         control: &ControlHandle,
     ) -> Result<OltpPool, ProtocolError> {
         if control.pool_drain_blocks_placement(id).await? {
-            return Err(unavailable(
-                "placement pool generation is draining or closed",
-            ));
+            return Err(unavailable("placement pool generation is draining or closed"));
         }
         self.eligible_mount(id, worker, generation, control).await
     }
@@ -446,13 +429,8 @@ impl WorkerPools {
         {
             return Err(unavailable("placement intent no longer owns this pool"));
         }
-        self.eligible_mount(
-            plan.request.target.pool_id,
-            plan.request.worker,
-            plan.request.pool_generation,
-            control,
-        )
-        .await
+        self.eligible_mount(plan.request.target.pool_id, plan.request.worker,
+            plan.request.pool_generation, control).await
     }
 
     async fn eligible_mount(
@@ -493,17 +471,14 @@ impl WorkerPools {
             .shared
             .reserve_scratch(ByteClass::Progress, (self.limit + 1) * (12 << 10))?;
         let entries: Vec<_> = {
-            let closing = self
-                .closing
-                .lock()
-                .map_err(|_| unavailable("worker pool drain unavailable"))?;
+            let closing = self.closing.lock().map_err(|_| unavailable("worker pool drain unavailable"))?;
             self.entries
-                .lock()
-                .map_err(|_| unavailable("worker pool inventory unavailable"))?
-                .iter()
-                .filter(|(pool, _)| !closing.contains_key(pool))
-                .map(|(_, entry)| entry.clone())
-                .collect()
+            .lock()
+            .map_err(|_| unavailable("worker pool inventory unavailable"))?
+            .iter()
+            .filter(|(pool, _)| !closing.contains_key(pool))
+            .map(|(_, entry)| entry.clone())
+            .collect()
         };
         let snapshots = self
             .shared
@@ -521,13 +496,9 @@ impl WorkerPools {
         let mut pools = Vec::with_capacity(self.limit);
         for (entry, observed) in snapshots {
             let eligible = match &observed {
-                Some(mount) => {
-                    ready
-                        && !control
-                            .pool_drain_blocks_placement(entry.pool.identity().pool_id)
-                            .await?
-                        && self.approved(control, &entry, mount).await?
-                }
+                Some(mount) => ready
+                    && !control.pool_drain_blocks_placement(entry.pool.identity().pool_id).await?
+                    && self.approved(control, &entry, mount).await?,
                 None => false,
             };
             pools.push(PoolCapacity {

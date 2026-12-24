@@ -3,6 +3,7 @@
 //! are executed by the actual leader and the caller waits for local application
 //! before any ControlHandle reads its local machine.
 use super::{ControlCommand, ControlEndpoint, ControlReply, DataWorkerIntent, RestartMountKey};
+use nabedra_resources::perf_stage;
 use crate::{
     oltp::pool::{ByteClass, ChargedBytes, ExecutionClass, ScratchLease, WorkerSharedResources},
     oltp_replication::{
@@ -17,7 +18,6 @@ use crate::{
     },
     protocol::{ErrorCode, Outcome, ProtocolError},
 };
-use nabedra_resources::perf_stage;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use tokio::time::Instant;
@@ -30,9 +30,7 @@ const DECODE: usize = 2 << 20;
 const MAX_TOKEN: usize = 8192;
 const READ_TIMEOUT: Duration = Duration::from_secs(3);
 const READ_PEER_TIMEOUT: Duration = Duration::from_millis(500);
-fn zero(value: &u64) -> bool {
-    *value == 0
-}
+fn zero(value: &u64) -> bool { *value == 0 }
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Operation {
@@ -79,12 +77,7 @@ impl DataWorkerClient {
         group: GroupIdentity,
         routes: Vec<(u64, WorkerIdentity)>,
     ) -> Self {
-        Self {
-            client,
-            shared,
-            group,
-            routes,
-        }
+        Self { client, shared, group, routes }
     }
 
     #[doc(hidden)]
@@ -96,16 +89,12 @@ impl DataWorkerClient {
         key: &RestartMountKey,
     ) -> Result<ControlReply, ProtocolError> {
         let (mount, proof) = intent.prove(&self.group, mount, key)?;
-        self.submit(
-            Operation::CompleteDataWorker,
-            ControlCommand::CompleteDataWorker {
-                operation_id,
-                intent: Box::new(intent.clone()),
-                mount,
-                proof,
-            },
-        )
-        .await
+        self.submit(Operation::CompleteDataWorker, ControlCommand::CompleteDataWorker {
+            operation_id,
+            intent: Box::new(intent.clone()),
+            mount,
+            proof,
+        }).await
     }
 
     #[doc(hidden)]
@@ -116,23 +105,13 @@ impl DataWorkerClient {
         expected: ReadyMembership,
         projected_token: Option<&str>,
     ) -> Result<ControlReply, ProtocolError> {
-        let credential = projected_token
-            .map(|token| {
-                self.shared
-                    .encode_in(ByteClass::Progress, &token, MAX_TOKEN + 2)
-            })
-            .transpose()?;
-        self.submit_with_credential(
-            Operation::BeginDataWorkerJoin,
-            ControlCommand::BeginDataWorkerJoin {
-                operation_id,
-                worker: intent.worker(),
-                claim_id: intent.claim_id,
-                expected,
-            },
-            credential,
-        )
-        .await
+        let credential = projected_token.map(|token| self.shared.encode_in(ByteClass::Progress, &token, MAX_TOKEN + 2)).transpose()?;
+        self.submit_with_credential(Operation::BeginDataWorkerJoin, ControlCommand::BeginDataWorkerJoin {
+            operation_id,
+            worker: intent.worker(),
+            claim_id: intent.claim_id,
+            expected,
+        }, credential).await
     }
 
     #[doc(hidden)]
@@ -141,27 +120,16 @@ impl DataWorkerClient {
         operation_id: uuid::Uuid,
         proof: super::WorkerCloseAttestation,
     ) -> Result<ControlReply, ProtocolError> {
-        self.submit(
-            Operation::CloseDataWorker,
-            ControlCommand::CloseDataWorker {
-                operation_id,
-                proof: Box::new(proof),
-            },
-        )
-        .await
+        self.submit(Operation::CloseDataWorker, ControlCommand::CloseDataWorker {
+            operation_id,
+            proof: Box::new(proof),
+        }).await
     }
 
     #[doc(hidden)]
-    pub async fn replacement_permit(
-        &self,
-        projected_token: &str,
-    ) -> Result<super::EksReplacementPermit, ProtocolError> {
-        let credential =
-            self.shared
-                .encode_in(ByteClass::Progress, &projected_token, MAX_TOKEN + 2)?;
-        let reply = self
-            .call(Operation::ReadEksWorkerReplacement, None, Some(credential))
-            .await?;
+    pub async fn replacement_permit(&self, projected_token: &str) -> Result<super::EksReplacementPermit, ProtocolError> {
+        let credential = self.shared.encode_in(ByteClass::Progress, &projected_token, MAX_TOKEN + 2)?;
+        let reply = self.call(Operation::ReadEksWorkerReplacement, None, Some(credential)).await?;
         Ok((*reply.decode_section::<super::EksReplacementPermit>(0)?).clone())
     }
 
@@ -175,27 +143,14 @@ impl DataWorkerClient {
         key: &RestartMountKey,
         projected_token: &str,
     ) -> Result<ControlReply, ProtocolError> {
-        let mounted = super::worker_drain::EksMountedReplacement::from_native(
-            &self.group,
-            permit,
-            primary,
-            added,
-            key,
-        )?;
+        let mounted = super::worker_drain::EksMountedReplacement::from_native(&self.group, permit, primary, added, key)?;
         let command = ControlCommand::CompleteEksWorkerReplacement {
             operation_id,
             worker: permit.next.worker(),
             mounted: Box::new(mounted),
         };
-        let credential =
-            self.shared
-                .encode_in(ByteClass::Progress, &projected_token, MAX_TOKEN + 2)?;
-        self.submit_with_credential(
-            Operation::CompleteEksWorkerReplacement,
-            command,
-            Some(credential),
-        )
-        .await
+        let credential = self.shared.encode_in(ByteClass::Progress, &projected_token, MAX_TOKEN + 2)?;
+        self.submit_with_credential(Operation::CompleteEksWorkerReplacement, command, Some(credential)).await
     }
 
     async fn submit(
@@ -206,51 +161,32 @@ impl DataWorkerClient {
         self.submit_with_credential(operation, command, None).await
     }
 
-    async fn submit_with_credential(
-        &self,
-        operation: Operation,
-        command: ControlCommand,
+    async fn submit_with_credential(&self, operation: Operation, command: ControlCommand,
         credential: Option<crate::oltp::pool::ChargedBytes>,
     ) -> Result<ControlReply, ProtocolError> {
         let command = OwnedCommand::new_owned(command, &self.shared, ByteClass::Progress)?;
-        let payload = self
-            .shared
-            .encode_in(ByteClass::Progress, &command, PAYLOAD)?;
+        let payload = self.shared.encode_in(ByteClass::Progress, &command, PAYLOAD)?;
         let reply = self.call(operation, Some(payload), credential).await?;
         let applied = reply.decode_section::<Applied<ControlReply>>(0)?;
         Ok(applied.reply.clone())
     }
 
-    async fn call(
-        &self,
-        operation: Operation,
-        payload: Option<crate::oltp::pool::ChargedBytes>,
-        credential: Option<crate::oltp::pool::ChargedBytes>,
-    ) -> Result<crate::oltp_replication::multiplex::ReceivedReply, ProtocolError> {
+    async fn call(&self, operation: Operation, payload: Option<crate::oltp::pool::ChargedBytes>,
+        credential: Option<crate::oltp::pool::ChargedBytes>)
+        -> Result<crate::oltp_replication::multiplex::ReceivedReply, ProtocolError>
+    {
         let mut failure = unavailable();
         for (node, remote) in &self.routes {
-            let header = self.shared.encode_in(
-                ByteClass::Progress,
-                &Request {
-                    control_consensus: operation,
-                    to_node: *node,
-                    payload_bytes: payload.as_ref().map_or(0, |bytes| bytes.len() as u64),
-                    credential_bytes: credential.as_ref().map_or(0, |bytes| bytes.len() as u64),
-                },
-                HEADER,
-            )?;
-            let reply = match self
-                .client
-                .request(
-                    &self.group,
-                    remote.worker_id,
-                    Purpose::ControlDelegation,
-                    header,
-                    [payload.clone(), credential.clone(), None],
-                    PAYLOAD,
-                )
-                .await
-            {
+            let header = self.shared.encode_in(ByteClass::Progress, &Request {
+                control_consensus: operation,
+                to_node: *node,
+                payload_bytes: payload.as_ref().map_or(0, |bytes| bytes.len() as u64),
+                credential_bytes: credential.as_ref().map_or(0, |bytes| bytes.len() as u64),
+            }, HEADER)?;
+            let reply = match self.client.request(
+                &self.group, remote.worker_id, Purpose::ControlDelegation, header,
+                [payload.clone(), credential.clone(), None], PAYLOAD,
+            ).await {
                 Ok(reply) => reply,
                 Err(error) => {
                     failure = error;
@@ -266,12 +202,8 @@ impl DataWorkerClient {
                 return Err(invalid());
             }
             let frame = reply.decode_header::<Reply>()?;
-            if frame.node != *node
-                || frame.nonce != reply.nonce()
-                || frame.bytes
-                    != reply.sections[0]
-                        .as_ref()
-                        .map_or(0, |body| body.len() as u64)
+            if frame.node != *node || frame.nonce != reply.nonce()
+                || frame.bytes != reply.sections[0].as_ref().map_or(0, |body| body.len() as u64)
             {
                 return Err(invalid());
             }
@@ -314,11 +246,8 @@ impl ForwardedControl {
             + std::mem::size_of::<BTreeSet<Digest>>()
             + 2 * std::mem::size_of::<usize>()
             + read_batch::RESIDENT_BYTES;
-        let owner = Arc::new(
-            manager
-                .resources()
-                .reserve_scratch(ByteClass::Progress, resident_bytes)?,
-        );
+        let owner =
+            Arc::new(manager.resources().reserve_scratch(ByteClass::Progress, resident_bytes)?);
         let pins = Arc::new(pins);
         Ok(Arc::new(Self {
             manager,
@@ -400,14 +329,9 @@ impl ForwardedControl {
             if received.group() != group
                 || received.purpose() != Purpose::ControlDelegation
                 || received.remote_identity().worker_id != member.worker_id
-                || !self
-                    .directory
-                    .as_ref()
+                || !self.directory.as_ref()
                     .and_then(|directory| directory.current_operator(received.remote_identity()))
-                    .unwrap_or_else(|| {
-                        self.pins
-                            .contains(&received.remote_identity().certificate_sha256)
-                    })
+                    .unwrap_or_else(|| self.pins.contains(&received.remote_identity().certificate_sha256))
                 || received.sections[1].is_some()
                 || received.sections[2].is_some()
             {
@@ -455,19 +379,17 @@ impl Consensus<ControlCommand, ControlReply> for ForwardedControl {
     ) -> ConsensusFuture<'_, Applied<ControlReply>> {
         Box::pin(async move {
             command.ensure_charged()?;
-            let operation = if matches!(command.payload()?, ControlCommand::CompleteRestart { .. })
-            {
+            let operation = if matches!(command.payload()?, ControlCommand::CompleteRestart { .. }) {
                 Operation::CompleteRestart
             } else {
                 Operation::Propose
             };
             let local_id = self.local.state.resident().node_id();
-            if matches!(operation, Operation::Propose)
-                && self
-                    .manager
-                    .leader_candidates(self.local.state.store().identity().group_id)?
-                    .first()
-                    .is_some_and(|member| member.node_id == local_id)
+            if matches!(operation, Operation::Propose) && self
+                .manager
+                .leader_candidates(self.local.state.store().identity().group_id)?
+                .first()
+                .is_some_and(|member| member.node_id == local_id)
                 && self.local.raft.current_leader().await == Some(local_id)
             {
                 return self.local.propose(command).await;
@@ -481,13 +403,7 @@ impl Consensus<ControlCommand, ControlReply> for ForwardedControl {
                 .await?;
             let (applied, owner): (Applied<ControlReply>, _) =
                 self.forwarded(operation, Some(payload), None).await?;
-            Ok(
-                crate::oltp_replication::authority::consensus::owned_applied(
-                    applied.position,
-                    applied.reply,
-                    owner,
-                ),
-            )
+            Ok(crate::oltp_replication::authority::consensus::owned_applied(applied.position, applied.reply, owner))
         })
     }
     fn ensure_linearizable(&self) -> ConsensusFuture<'_, ReadBarrier> {
@@ -496,11 +412,7 @@ impl Consensus<ControlCommand, ControlReply> for ForwardedControl {
             perf_stage!("control.barrier.request").record(Duration::ZERO);
             if let Some(batch) = self.read_batch.join(self.manager.resources(), || {
                 let forwarding = self.clone();
-                async move {
-                    forwarding
-                        .read_barrier(nabedra_rt::time::now() + READ_TIMEOUT)
-                        .await
-                }
+                async move { forwarding.read_barrier(nabedra_rt::time::now() + READ_TIMEOUT).await }
             }) {
                 let (result, _owner) = nabedra_rt::time::timeout_at(deadline, batch)
                     .await
@@ -530,14 +442,11 @@ impl ForwardedControl {
                     return self.local.ensure_linearizable().await;
                 }
                 perf_stage!("control.barrier.forwarded").record(Duration::ZERO);
-                let (applied, _): (AppliedPosition, _) = self
-                    .forwarded(Operation::Barrier, None, Some(deadline))
-                    .await?;
+                let (applied, _): (AppliedPosition, _) =
+                    self.forwarded(Operation::Barrier, None, Some(deadline)).await?;
                 self.local
                     .raft
-                    .wait(Some(
-                        deadline.saturating_duration_since(nabedra_rt::time::now()),
-                    ))
+                    .wait(Some(deadline.saturating_duration_since(nabedra_rt::time::now())))
                     .applied_index_at_least(Some(applied.index), "forwarded Control ReadIndex")
                     .await
                     .map_err(|_| unavailable())?;
@@ -547,10 +456,8 @@ impl ForwardedControl {
                 _ if nabedra_rt::time::now() >= deadline => return Err(unavailable()),
                 Ok(Ok(barrier)) => return Ok(barrier),
                 Ok(Err(error)) if transient(&error) => {
-                    nabedra_rt::time::sleep_until(
-                        deadline.min(nabedra_rt::time::now() + Duration::from_millis(25)),
-                    )
-                    .await;
+                    nabedra_rt::time::sleep_until(deadline.min(nabedra_rt::time::now() + Duration::from_millis(25)))
+                        .await;
                 }
                 Ok(Err(error)) => return Err(error),
                 Err(_) => return Err(unavailable()),
@@ -609,9 +516,7 @@ impl HostedControlEndpoint {
     }
 
     async fn check_worker_capability(&self, command: &ControlCommand) -> Result<(), ProtocolError> {
-        let Some(manager) = &self.manager else {
-            return Ok(());
-        };
+        let Some(manager) = &self.manager else { return Ok(()) };
         let worker = match command {
             ControlCommand::Enroll { next, .. } => WorkerIdentity::from(next),
             ControlCommand::CompleteRestart { intent, .. } => WorkerIdentity::from(&intent.next),
@@ -619,10 +524,7 @@ impl HostedControlEndpoint {
             ControlCommand::CompleteEksWorkerReplacement { worker, .. } => *worker,
             _ => return Ok(()),
         };
-        self.reads
-            .control()
-            .check_replacement_enrollment_capability(manager, worker)
-            .await
+        self.reads.control().check_replacement_enrollment_capability(manager, worker).await
     }
 
     fn request(
@@ -638,11 +540,8 @@ impl HostedControlEndpoint {
         };
         let scoped_data_worker = matches!(
             request.control_consensus,
-            Operation::CompleteDataWorker
-                | Operation::BeginDataWorkerJoin
-                | Operation::CloseDataWorker
-                | Operation::ReadEksWorkerReplacement
-                | Operation::CompleteEksWorkerReplacement
+            Operation::CompleteDataWorker | Operation::BeginDataWorkerJoin | Operation::CloseDataWorker
+            | Operation::ReadEksWorkerReplacement | Operation::CompleteEksWorkerReplacement
         );
         let operator = self.reads.is_operator(session.remote());
         let authorized = if scoped_data_worker {
@@ -657,26 +556,17 @@ impl HostedControlEndpoint {
             || !authorized
             || request.to_node != self.local.state.resident().node_id()
             || match request.control_consensus {
-                Operation::Propose
-                | Operation::CompleteRestart
-                | Operation::CompleteDataWorker
-                | Operation::BeginDataWorkerJoin
-                | Operation::CloseDataWorker
-                | Operation::CompleteEksWorkerReplacement => {
+                Operation::Propose | Operation::CompleteRestart | Operation::CompleteDataWorker
+                | Operation::BeginDataWorkerJoin | Operation::CloseDataWorker | Operation::CompleteEksWorkerReplacement => {
                     request.payload_bytes == 0 || request.payload_bytes > PAYLOAD as u64
                 }
-                Operation::Barrier | Operation::ReadEksWorkerReplacement => {
-                    request.payload_bytes != 0
-                }
+                Operation::Barrier | Operation::ReadEksWorkerReplacement => request.payload_bytes != 0,
             }
             || match request.control_consensus {
-                Operation::ReadEksWorkerReplacement | Operation::CompleteEksWorkerReplacement => {
-                    !(34..=(MAX_TOKEN as u64 + 2)).contains(&request.credential_bytes)
-                }
-                Operation::BeginDataWorkerJoin => {
-                    request.credential_bytes != 0
-                        && !(34..=(MAX_TOKEN as u64 + 2)).contains(&request.credential_bytes)
-                }
+                Operation::ReadEksWorkerReplacement | Operation::CompleteEksWorkerReplacement =>
+                    !(34..=(MAX_TOKEN as u64 + 2)).contains(&request.credential_bytes),
+                Operation::BeginDataWorkerJoin => request.credential_bytes != 0
+                    && !(34..=(MAX_TOKEN as u64 + 2)).contains(&request.credential_bytes),
                 _ => request.credential_bytes != 0,
             }
         {
@@ -729,45 +619,28 @@ impl Endpoint for HostedControlEndpoint {
     ) -> EndpointFuture<'a, ChargedReply> {
         Box::pin(async move {
             let Some(request) = self.request(&session, bytes.as_slice())? else {
-                return self
-                    .reads
-                    .handle_with_leader(session, bytes, sections, Some(self.local.as_ref()))
-                    .await;
+                return self.reads.handle_with_leader(
+                    session, bytes, sections, Some(self.local.as_ref()),
+                ).await;
             };
             let result = async {
-                let token = sections
-                    .section(1)
-                    .map(|bytes| {
-                        let token: &str =
-                            serde_json::from_slice(bytes.as_slice()).map_err(|_| invalid())?;
-                        if !(32..=MAX_TOKEN).contains(&token.len())
-                            || !token.bytes().all(|byte| {
-                                byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')
-                            })
-                        {
-                            return Err(invalid());
-                        }
-                        Ok(super::machine::hash(token.as_bytes()))
-                    })
-                    .transpose()?;
+                let token = sections.section(1).map(|bytes| {
+                    let token: &str = serde_json::from_slice(bytes.as_slice()).map_err(|_| invalid())?;
+                    if !(32..=MAX_TOKEN).contains(&token.len())
+                        || !token.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+                    { return Err(invalid()); }
+                    Ok(super::machine::hash(token.as_bytes()))
+                }).transpose()?;
                 match request.control_consensus {
-                    Operation::ReadEksWorkerReplacement => {
-                        self.reads
-                            .read_eks_replacement(session.remote(), token.ok_or_else(invalid)?)
-                            .await
-                    }
+                    Operation::ReadEksWorkerReplacement => self.reads.read_eks_replacement(session.remote(), token.ok_or_else(invalid)?).await,
                     Operation::Barrier => {
                         perf_stage!("control.barrier.served").record(Duration::ZERO);
                         let barrier = self.local.ensure_linearizable().await?;
                         self.shared
                             .encode_in(ByteClass::Progress, &barrier.applied, PAYLOAD)
                     }
-                    Operation::Propose
-                    | Operation::CompleteRestart
-                    | Operation::CompleteDataWorker
-                    | Operation::BeginDataWorkerJoin
-                    | Operation::CloseDataWorker
-                    | Operation::CompleteEksWorkerReplacement => {
+                    Operation::Propose | Operation::CompleteRestart | Operation::CompleteDataWorker
+                    | Operation::BeginDataWorkerJoin | Operation::CloseDataWorker | Operation::CompleteEksWorkerReplacement => {
                         let input = sections.section(0).ok_or_else(invalid)?.clone();
                         let shared = self.shared.clone();
                         let command = self
@@ -782,55 +655,27 @@ impl Endpoint for HostedControlEndpoint {
                             })
                             .await?;
                         match (request.control_consensus, command.payload()?) {
-                            (
-                                Operation::CompleteDataWorker,
-                                ControlCommand::CompleteDataWorker { intent, .. },
-                            ) if intent.worker() == session.remote() => {}
-                            (
-                                Operation::BeginDataWorkerJoin,
-                                ControlCommand::BeginDataWorkerJoin { worker, .. },
-                            ) if *worker == session.remote() => {
-                                self.reads
-                                    .authorize_data_worker_join(*worker, token)
-                                    .await?;
-                            }
-                            (
-                                Operation::CloseDataWorker,
-                                ControlCommand::CloseDataWorker { proof, .. },
-                            ) if proof.worker == session.remote() => {}
-                            (
-                                Operation::CompleteEksWorkerReplacement,
-                                ControlCommand::CompleteEksWorkerReplacement { worker, .. },
-                            ) if *worker == session.remote() => {
-                                self.reads
-                                    .read_eks_replacement(*worker, token.ok_or_else(invalid)?)
-                                    .await?;
-                            }
-                            (
-                                Operation::CompleteDataWorker
-                                | Operation::BeginDataWorkerJoin
-                                | Operation::CloseDataWorker
-                                | Operation::CompleteEksWorkerReplacement,
-                                _,
-                            )
-                            | (
-                                _,
-                                ControlCommand::CompleteDataWorker { .. }
-                                | ControlCommand::BeginDataWorkerJoin { .. }
-                                | ControlCommand::CloseDataWorker { .. }
-                                | ControlCommand::CompleteEksWorkerReplacement { .. },
-                            ) => return Err(invalid()),
-                            (
-                                Operation::CompleteRestart,
-                                ControlCommand::CompleteRestart { intent, .. },
-                            ) if WorkerIdentity::from(&intent.next) == session.remote() => {}
+                            (Operation::CompleteDataWorker, ControlCommand::CompleteDataWorker { intent, .. })
+                                if intent.worker() == session.remote() => {}
+                            (Operation::BeginDataWorkerJoin, ControlCommand::BeginDataWorkerJoin { worker, .. })
+                                if *worker == session.remote() => {
+                                    self.reads.authorize_data_worker_join(*worker, token).await?;
+                                }
+                            (Operation::CloseDataWorker, ControlCommand::CloseDataWorker { proof, .. })
+                                if proof.worker == session.remote() => {}
+                            (Operation::CompleteEksWorkerReplacement, ControlCommand::CompleteEksWorkerReplacement { worker, .. })
+                                if *worker == session.remote() => {
+                                    self.reads.read_eks_replacement(*worker, token.ok_or_else(invalid)?).await?;
+                                }
+                            (Operation::CompleteDataWorker | Operation::BeginDataWorkerJoin | Operation::CloseDataWorker | Operation::CompleteEksWorkerReplacement, _)
+                            | (_, ControlCommand::CompleteDataWorker { .. } | ControlCommand::BeginDataWorkerJoin { .. } | ControlCommand::CloseDataWorker { .. } | ControlCommand::CompleteEksWorkerReplacement { .. }) =>
+                                return Err(invalid()),
+                            (Operation::CompleteRestart, ControlCommand::CompleteRestart { intent, .. })
+                                if WorkerIdentity::from(&intent.next) == session.remote() => {}
                             (Operation::Propose, ControlCommand::CompleteRestart { .. })
                             | (Operation::CompleteRestart, _) => return Err(invalid()),
-                            (
-                                _,
-                                ControlCommand::EnsureScopedQueue { .. }
-                                | ControlCommand::ScopedQueue { .. },
-                            ) => return Err(invalid()),
+                            (_, ControlCommand::EnsureScopedQueue { .. } | ControlCommand::ScopedQueue { .. }) =>
+                                return Err(invalid()),
                             (_, ControlCommand::SystemRecovery { .. }) => return Err(invalid()),
                             (
                                 Operation::Propose,
@@ -843,48 +688,22 @@ impl Endpoint for HostedControlEndpoint {
                                 return Err(invalid());
                             }
                             (Operation::Propose, ControlCommand::BeginReplicaMove { plan, .. })
-                                if plan.owner != session.remote() =>
-                            {
-                                return Err(invalid());
-                            }
-                            (
-                                Operation::Propose,
-                                ControlCommand::ArmReplicaMove { worker, .. }
-                                | ControlCommand::CancelReplicaMove { worker, .. },
-                            ) if *worker != session.remote() => return Err(invalid()),
-                            (
-                                Operation::Propose,
-                                ControlCommand::PublishReplicaMove { proof, .. },
-                            ) if proof.worker != session.remote() => return Err(invalid()),
-                            (
-                                Operation::Propose,
-                                ControlCommand::BeginWorkerDrain { worker, .. }
-                                | ControlCommand::BeginWorkerDrainRemoval { worker, .. }
-                                | ControlCommand::EksWorkerReplacement { worker, .. },
-                            ) if *worker != session.remote() => return Err(invalid()),
+                                if plan.owner != session.remote() => return Err(invalid()),
+                            (Operation::Propose, ControlCommand::ArmReplicaMove { worker, .. }
+                                    | ControlCommand::CancelReplicaMove { worker, .. })
+                                if *worker != session.remote() => return Err(invalid()),
+                            (Operation::Propose, ControlCommand::PublishReplicaMove { proof, .. })
+                                if proof.worker != session.remote() => return Err(invalid()),
+                            (Operation::Propose, ControlCommand::BeginWorkerDrain { worker, .. }
+                                    | ControlCommand::BeginWorkerDrainRemoval { worker, .. }
+                                    | ControlCommand::EksWorkerReplacement { worker, .. })
+                                if *worker != session.remote() => return Err(invalid()),
                             (Operation::Propose, ControlCommand::PoolDrain { worker, .. })
-                                if *worker != session.remote() =>
-                            {
-                                return Err(invalid());
-                            }
-                            (
-                                Operation::Propose,
-                                ControlCommand::ReplicaRetired {
-                                    proof,
-                                    remote: None,
-                                    ..
-                                },
-                            ) if proof.worker != session.remote() => return Err(invalid()),
-                            (
-                                Operation::Propose,
-                                ControlCommand::ReplicaRetired {
-                                    authorization,
-                                    remote: Some(_),
-                                    ..
-                                },
-                            ) if authorization.subject != session.remote().certificate_sha256 => {
-                                return Err(invalid());
-                            }
+                                if *worker != session.remote() => return Err(invalid()),
+                            (Operation::Propose, ControlCommand::ReplicaRetired { proof, remote: None, .. })
+                                if proof.worker != session.remote() => return Err(invalid()),
+                            (Operation::Propose, ControlCommand::ReplicaRetired { authorization, remote: Some(_), .. })
+                                if authorization.subject != session.remote().certificate_sha256 => return Err(invalid()),
                             _ => {}
                         }
                         self.check_worker_capability(command.payload()?).await?;

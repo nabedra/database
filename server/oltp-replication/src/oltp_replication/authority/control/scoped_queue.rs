@@ -3,9 +3,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 #[doc(hidden)]
-pub use nabedra_oltp_types::authority::{
-    ScopedQueueInventory, ScopedQueuePlacement, ScopedQueueTransferReport, ScopedQueueTransition,
-};
+pub use nabedra_oltp_types::authority::{ScopedQueueInventory, ScopedQueuePlacement, ScopedQueueTransferReport, ScopedQueueTransition};
 
 pub(super) fn permits_new_run(
     prior_run: Uuid,

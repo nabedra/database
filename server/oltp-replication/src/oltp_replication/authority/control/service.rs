@@ -158,7 +158,10 @@ pub struct RemovalCopyVerifier {
 }
 impl RemovalCopyVerifier {
     #[doc(hidden)]
-    pub fn observe_local(&mut self, replica: &impl QueueCopySource) -> Result<(), ProtocolError> {
+    pub fn observe_local(
+        &mut self,
+        replica: &impl QueueCopySource,
+    ) -> Result<(), ProtocolError> {
         if replica
             .removal_statement(self.statement.ticket)
             .map_err(nabedra_protocol::QueueError::protocol)?
@@ -171,7 +174,10 @@ impl RemovalCopyVerifier {
             .map_err(|_| unauthorized())
     }
     #[doc(hidden)]
-    pub fn observe(&mut self, observation: RemovalObservation) -> Result<(), ProtocolError> {
+    pub fn observe(
+        &mut self,
+        observation: RemovalObservation,
+    ) -> Result<(), ProtocolError> {
         let (worker, statement, nonce) = observation.into_parts();
         if nonce.is_nil() || statement != self.statement {
             return Err(unauthorized());
@@ -179,7 +185,10 @@ impl RemovalCopyVerifier {
         self.ready.push(worker).map_err(|_| unauthorized())
     }
     #[doc(hidden)]
-    pub fn finish(self, source: &impl QueueCopySource) -> Result<VerifiedQueueCopy, ProtocolError> {
+    pub fn finish(
+        self,
+        source: &impl QueueCopySource,
+    ) -> Result<VerifiedQueueCopy, ProtocolError> {
         let (root, count) = source
             .removal_ready_root(self.statement.ticket)
             .map_err(nabedra_protocol::QueueError::protocol)?;
@@ -974,7 +983,10 @@ impl ControlHandle {
         machine::decode(raw.as_ref())
     }
     #[doc(hidden)]
-    pub async fn worker_replaced(&self, worker: WorkerIdentity) -> Result<bool, ProtocolError> {
+    pub async fn worker_replaced(
+        &self,
+        worker: WorkerIdentity,
+    ) -> Result<bool, ProtocolError> {
         let raw = self
             .read(move |view| {
                 if view
@@ -1038,7 +1050,10 @@ impl ControlHandle {
         .await
     }
     #[doc(hidden)]
-    pub async fn worker(&self, worker_id: Uuid) -> Result<Option<WorkerEnrollment>, ProtocolError> {
+    pub async fn worker(
+        &self,
+        worker_id: Uuid,
+    ) -> Result<Option<WorkerEnrollment>, ProtocolError> {
         let raw = self
             .read(move |view| {
                 let record: Option<WorkerRecord> = load(view, &machine::key(WORKERS, worker_id))?;

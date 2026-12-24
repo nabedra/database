@@ -1,3 +1,4 @@
+use nabedra_resources::config::WorkerResources;
 use super::*;
 use crate::{
     oltp::{
@@ -11,7 +12,6 @@ use crate::{
     },
     protocol::Key,
 };
-use nabedra_resources::config::WorkerResources;
 use openraft::type_config::TypeConfigExt;
 use openraft::vote::RaftLeaderId;
 use std::time::Duration;
@@ -84,8 +84,7 @@ struct Fixture {
 }
 impl Fixture {
     async fn new() -> Self {
-        let dir =
-            Dir(std::env::temp_dir().join(format!("typed-log-{}", nabedra_rt::ids::uuid_v4())));
+        let dir = Dir(std::env::temp_dir().join(format!("typed-log-{}", nabedra_rt::ids::uuid_v4())));
         let shared = WorkerSharedResources::new(
             2,
             WorkerResources {
@@ -306,9 +305,7 @@ async fn o06_o11_journal_sync_precedes_typed_append_ack() {
             atomic::{AtomicBool, Ordering},
         };
 
-        let dir = Dir(
-            std::env::temp_dir().join(format!("typed-log-gate-{}", nabedra_rt::ids::uuid_v4()))
-        );
+        let dir = Dir(std::env::temp_dir().join(format!("typed-log-gate-{}", nabedra_rt::ids::uuid_v4())));
         let path = dir.0.join("pool");
         std::fs::create_dir_all(&path).unwrap();
         let gated = GatedSync::new();
@@ -662,9 +659,8 @@ async fn f03_cancelled_append_keeps_callback_order_and_drain_until_native_settle
         }));
         let (sent, mut done) = TestConfig::oneshot();
         let mut writer = f.log.clone();
-        let first = nabedra_rt::task::spawn(async move {
-            writer.append([blank(0)], IOFlushed::signal(sent)).await
-        });
+        let first =
+            nabedra_rt::task::spawn(async move { writer.append([blank(0)], IOFlushed::signal(sent)).await });
         while observed.try_recv().is_err() {
             tokio::task::yield_now().await;
         }
@@ -907,9 +903,7 @@ struct GatedLog {
 }
 impl GatedLog {
     fn new() -> Self {
-        let dir =
-            Dir(std::env::temp_dir()
-                .join(format!("typed-log-perf2d-{}", nabedra_rt::ids::uuid_v4())));
+        let dir = Dir(std::env::temp_dir().join(format!("typed-log-perf2d-{}", nabedra_rt::ids::uuid_v4())));
         let path = dir.0.join("pool");
         std::fs::create_dir_all(&path).unwrap();
         let gated = GatedSync::new();
@@ -1218,9 +1212,7 @@ async fn o11_c07_perf2d_commit_marker_is_written_off_the_commit_path() {
         let f = Fixture::new().await;
         let mut log = f.log.clone();
         let (sent, acked) = TestConfig::oneshot();
-        log.append([blank(0)], IOFlushed::signal(sent))
-            .await
-            .unwrap();
+        log.append([blank(0)], IOFlushed::signal(sent)).await.unwrap();
         acked.await.unwrap().unwrap();
         let control = f
             .log

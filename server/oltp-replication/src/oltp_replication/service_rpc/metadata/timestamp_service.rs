@@ -344,11 +344,7 @@ impl TimestampEndpoint {
         self.backup.set(reader).map_err(|_| invalid())
     }
     #[doc(hidden)]
-    pub fn parse(
-        &self,
-        session: &AuthenticatedSession,
-        bytes: &[u8],
-    ) -> Result<Header, ProtocolError> {
+    pub fn parse(&self, session: &AuthenticatedSession, bytes: &[u8]) -> Result<Header, ProtocolError> {
         let head = parse(session, self.handle.identity(), self.node, bytes)?;
         let permitted = match head.method {
             Method::TimestampCall {
@@ -414,55 +410,28 @@ impl TimestampEndpoint {
                 head.action,
                 ServiceAction::Owner | ServiceAction::ScopedQueueExecute(_)
             ),
-            Method::TimestampCall {
-                operation: 27,
-                mutation: true,
-            } => {
+            Method::TimestampCall { operation: 27, mutation: true } => {
                 matches!(head.action, ServiceAction::ScopedQueueReserve { .. })
             }
-            Method::TimestampCall {
-                operation: 28,
-                mutation: false,
-            } => {
+            Method::TimestampCall { operation: 28, mutation: false } => {
                 matches!(head.action, ServiceAction::StatusProof { .. })
             }
-            Method::TimestampCall {
-                operation: 29,
-                mutation: true,
-            } => {
+            Method::TimestampCall { operation: 29, mutation: true } => {
                 matches!(head.action, ServiceAction::ParticipantProof { .. })
             }
-            Method::TimestampCall {
-                operation: 30,
-                mutation: false,
-            } => {
+            Method::TimestampCall { operation: 30, mutation: false } => {
                 matches!(head.action, ServiceAction::ScopedQueueFenceReceipt { .. })
             }
-            Method::TimestampCall {
-                operation: 31,
-                mutation: false,
-            } => {
+            Method::TimestampCall { operation: 31, mutation: false } => {
                 matches!(head.action, ServiceAction::ScopedQueueRead { .. })
             }
-            Method::TimestampCall {
-                operation: 32 | 35,
-                mutation: true,
-            } => {
+            Method::TimestampCall { operation: 32 | 35, mutation: true } => {
                 matches!(head.action, ServiceAction::ScopedQueueExecute(_))
             }
-            Method::TimestampCall {
-                operation: 33,
-                mutation: false,
-            } => {
-                matches!(
-                    head.action,
-                    ServiceAction::Owner | ServiceAction::ScopedQueueExecute(_)
-                )
+            Method::TimestampCall { operation: 33, mutation: false } => {
+                matches!(head.action, ServiceAction::Owner | ServiceAction::ScopedQueueExecute(_))
             }
-            Method::TimestampCall {
-                operation: 36,
-                mutation: false,
-            } => {
+            Method::TimestampCall { operation: 36, mutation: false } => {
                 matches!(head.action, ServiceAction::StatusProof { source_group }
                     if self.status.groups().iter().any(|status| status.group_id == source_group))
             }
@@ -483,10 +452,7 @@ impl TimestampEndpoint {
         }
         Ok(head)
     }
-    async fn status_client(
-        &self,
-        status: &GroupIdentity,
-    ) -> Result<Arc<StatusClient>, ProtocolError> {
+    async fn status_client(&self, status: &GroupIdentity) -> Result<Arc<StatusClient>, ProtocolError> {
         if !self.status.contains(status)
             || registered_target(&self.control, status.group_id).await? != *status
         {
@@ -553,9 +519,7 @@ impl TimestampEndpoint {
         &self,
         statement: &ScopedTerminalStatement,
     ) -> Result<ScopedQueuePlacement, ProtocolError> {
-        let placement = self
-            .control
-            .scoped_queue_by_id(statement.epoch.queue_group_id)
+        let placement = self.control.scoped_queue_by_id(statement.epoch.queue_group_id)
             .await?
             .ok_or_else(unavailable)?;
         statement.for_placement(&placement)?;
@@ -567,10 +531,7 @@ impl TimestampEndpoint {
         group_id: Uuid,
         transition_id: Uuid,
     ) -> Result<ScopedQueueTransition, ProtocolError> {
-        let transfer = self
-            .control
-            .scoped_queue_transition_for_replica(group_id, self.handle.identity().group_id)
-            .await?
+        let transfer = self.control.scoped_queue_transition_for_replica(group_id, self.handle.identity().group_id).await?
             .filter(|transfer| transfer.id == transition_id)
             .ok_or_else(unavailable)?;
         if transfer.basis()?.is_none() {
@@ -683,9 +644,7 @@ impl TimestampEndpoint {
             }
             Request::Cancel { rejection } => {
                 rejection.validate()?;
-                let group = self
-                    .status
-                    .request(rejection.rejection().reservation.request_id);
+                let group = self.status.request(rejection.rejection().reservation.request_id);
                 if rejection.status_group() != group {
                     return Err(invalid());
                 }
@@ -866,27 +825,19 @@ impl TimestampEndpoint {
                 origin,
             } => {
                 let epoch = self.snapshot_epoch(session, head, view, &identity).await?;
-                if reservation.scoped
-                    != Some(ScopedAdmission {
-                        protocol_version: ScopedAdmission::VERSION,
-                        queue_group_id: epoch.queue_group_id,
-                        queue_generation: epoch.queue_generation,
-                        status_group_id: self.status.request(identity.request_id).group_id,
-                    })
-                {
+                if reservation.scoped != Some(ScopedAdmission {
+                    protocol_version: ScopedAdmission::VERSION,
+                    queue_group_id: epoch.queue_group_id,
+                    queue_generation: epoch.queue_generation,
+                    status_group_id: self.status.request(identity.request_id).group_id,
+                }) {
                     return Err(invalid());
                 }
                 self.reservation(reservation).await?;
                 encode(
                     shared,
                     self.handle
-                        .begin_scoped_snapshot_with_origin(
-                            view,
-                            identity,
-                            reservation,
-                            epoch,
-                            origin,
-                        )
+                        .begin_scoped_snapshot_with_origin(view, identity, reservation, epoch, origin)
                         .await?,
                 )
                 .await
@@ -956,18 +907,12 @@ impl TimestampEndpoint {
             Request::VerifyTimestampPointPin(binding) => {
                 self.verify_point_pin(session, head, *binding).await
             }
-            Request::CommitTimestampPoint { .. } | Request::AbortTimestampPoint { .. } => {
-                Err(invalid())
-            }
+            Request::CommitTimestampPoint { .. } | Request::AbortTimestampPoint { .. } => Err(invalid()),
             Request::ObserveTimestampPoint { locator } => {
                 self.observe_point(session, head, locator).await
             }
-            Request::AbandonTimestampPoint {
-                locator,
-                transition_id,
-            } => {
-                self.abandon_point(session, head, &locator, transition_id)
-                    .await
+            Request::AbandonTimestampPoint { locator, transition_id } => {
+                self.abandon_point(session, head, &locator, transition_id).await
             }
             Request::Allocate { permit } => {
                 let statement = permit.statement();
@@ -1016,8 +961,7 @@ impl TimestampEndpoint {
             Request::Allocation { permit } => {
                 let statement = permit.statement();
                 let group = self.status.manifest(statement.txn, statement.manifest)?;
-                if matches!(head.action, ServiceAction::StatusProof { source_group } if source_group != group.group_id)
-                {
+                if matches!(head.action, ServiceAction::StatusProof { source_group } if source_group != group.group_id) {
                     return Err(invalid());
                 }
                 encode(shared, self.handle.confirmed_allocation(permit).await?).await
@@ -1030,20 +974,11 @@ impl TimestampEndpoint {
                 if placement.owner != session.remote() {
                     return Err(invalid());
                 }
-                if let Some(release) = self
-                    .handle
-                    .confirmed_scoped_release(statement.clone())
-                    .await?
-                {
+                if let Some(release) = self.handle.confirmed_scoped_release(statement.clone()).await? {
                     return encode(shared, release).await;
                 }
-                let proof = self
-                    .handle
-                    .witness_scoped_terminal(&placement, statement.clone())
-                    .await?;
-                let status = self
-                    .status_client(self.status.request(statement.request.request_id))
-                    .await?;
+                let proof = self.handle.witness_scoped_terminal(&placement, statement.clone()).await?;
+                let status = self.status_client(self.status.request(statement.request.request_id)).await?;
                 let marker = status.record_scoped_retirement(statement.clone()).await?;
                 if marker.proof != proof || self.scoped_placement(&statement).await? != placement {
                     return Err(unavailable());
@@ -1058,81 +993,43 @@ impl TimestampEndpoint {
                 if !placement.has_holder(session.remote()) {
                     return Err(invalid());
                 }
-                encode(
-                    shared,
-                    self.handle.confirmed_scoped_release(statement).await?,
-                )
-                .await
+                encode(shared, self.handle.confirmed_scoped_release(statement).await?).await
             }
             Request::ScopedCopyProof { statement } => {
                 let status = self.status.request(statement.request.request_id);
-                if head.action
-                    != (ServiceAction::StatusProof {
-                        source_group: status.group_id,
-                    })
-                {
+                if head.action != (ServiceAction::StatusProof { source_group: status.group_id }) {
                     return Err(invalid());
                 }
                 self.scoped_placement(&statement).await?;
-                let proof = self
-                    .handle
-                    .scoped_copy_proof(statement)
-                    .await?
-                    .ok_or_else(unavailable)?;
+                let proof = self.handle.scoped_copy_proof(statement).await?.ok_or_else(unavailable)?;
                 encode(shared, proof).await
             }
-            Request::FenceScopedQueue {
-                group_id,
-                transition_id,
-            } => {
-                if head.action
-                    != (ServiceAction::ParticipantProof {
-                        source_group: group_id,
-                    })
-                {
+            Request::FenceScopedQueue { group_id, transition_id } => {
+                if head.action != (ServiceAction::ParticipantProof { source_group: group_id }) {
                     return Err(invalid());
                 }
-                let transfer = self
-                    .pending_scoped_transfer(group_id, transition_id)
-                    .await?;
+                let transfer = self.pending_scoped_transfer(group_id, transition_id).await?;
                 if transfer.next.owner != session.remote()
                     || !has_installed_scoped_quorum(&transfer)
                 {
                     return Err(invalid());
                 }
-                encode(
-                    shared,
-                    self.handle
-                        .fence_scoped_queue(
-                            transition_id,
-                            ScopedTimestampEpoch::from_placement(&transfer.previous)?,
-                            ScopedTimestampEpoch::from_placement(&transfer.next)?,
-                        )
-                        .await?,
-                )
-                .await
+                encode(shared, self.handle.fence_scoped_queue(
+                    transition_id,
+                    ScopedTimestampEpoch::from_placement(&transfer.previous)?,
+                    ScopedTimestampEpoch::from_placement(&transfer.next)?,
+                ).await?).await
             }
-            Request::ScopedQueueFenceReceipt {
-                transition_id,
-                previous,
-                next,
-            } => {
+            Request::ScopedQueueFenceReceipt { transition_id, previous, next } => {
                 if next.queue_group_id != previous.queue_group_id
-                    || head.action
-                        != (ServiceAction::ScopedQueueFenceReceipt {
-                            queue_group_id: next.queue_group_id,
-                            transfer_id: transition_id,
-                        })
+                    || head.action != (ServiceAction::ScopedQueueFenceReceipt {
+                        queue_group_id: next.queue_group_id,
+                        transfer_id: transition_id,
+                    })
                 {
                     return Err(invalid());
                 }
-                encode(
-                    shared,
-                    self.handle
-                        .scoped_queue_fence_receipt(transition_id, previous, next)
-                        .await?,
-                )
-                .await
+                encode(shared, self.handle.scoped_queue_fence_receipt(transition_id, previous, next).await?).await
             }
             Request::Release { statement } => {
                 let release = self.handle.release(statement).await?;
@@ -1260,13 +1157,7 @@ impl TimestampEndpoint {
                 )
                 .await
             }
-            Request::IndexMetadataPin {
-                authority,
-                owner,
-                txn,
-                reservation,
-                request,
-            } => {
+            Request::IndexMetadataPin { authority, owner, txn, reservation, request } => {
                 let catalog = registered_target(&self.control, owner.catalog_group_id).await?;
                 if catalog.kind != GroupKind::Catalog
                     || catalog.cluster_id != self.handle.identity().cluster_id
@@ -1274,11 +1165,8 @@ impl TimestampEndpoint {
                 {
                     return Err(invalid());
                 }
-                let terminal = self
-                    .status_client(self.status.request(txn.request_id))
-                    .await?
-                    .lookup_identity(txn.request_id, Some(request.digest))
-                    .await?;
+                let terminal = self.status_client(self.status.request(txn.request_id)).await?
+                    .lookup_identity(txn.request_id, Some(request.digest)).await?;
                 if !matches!(terminal, Some(IdentityLookup::Terminal(TerminalIdentity::Committed {
                     reservation: actual, decision, ..
                 })) if actual == reservation && decision.txn == txn && decision.request == request
@@ -1286,13 +1174,7 @@ impl TimestampEndpoint {
                 {
                     return Err(invalid());
                 }
-                encode(
-                    shared,
-                    self.handle
-                        .index_metadata_pin(authority, owner, txn, reservation, request)
-                        .await?,
-                )
-                .await
+                encode(shared, self.handle.index_metadata_pin(authority, owner, txn, reservation, request).await?).await
             }
             Request::ImportMetadata {
                 authority,
@@ -1360,20 +1242,11 @@ impl Endpoint for TimestampEndpoint {
     ) -> EndpointFuture<'a, ReceivePlan> {
         Box::pin(async move {
             let head = self.parse(session, bytes)?;
-            if let Method::TimestampPointDecisionRead {
-                route,
-                source_digest,
-                ..
-            } = head.method
-            {
+            if let Method::TimestampPointDecisionRead { route, source_digest, .. } = head.method {
                 nabedra_rt::time::timeout(
                     SERVICE_CONVERGENCE,
                     self.control.verify_timestamp_point_decision_route(
-                        session,
-                        self.node,
-                        route,
-                        head.action,
-                        source_digest,
+                        session, self.node, route, head.action, source_digest,
                     ),
                 )
                 .await
@@ -1401,21 +1274,10 @@ impl Endpoint for TimestampEndpoint {
         Box::pin(async move {
             let _timer = nabedra_resources::perf_stage!("ts.serve.total").timer();
             let head = self.parse(&session, bytes.as_slice())?;
-            if let Method::TimestampPointDecisionRead {
-                route,
-                source_digest,
-                locator_digest,
-            } = head.method
-            {
-                let result = self
-                    .read_point_decision(
-                        sections,
-                        head.action,
-                        route,
-                        source_digest,
-                        locator_digest,
-                    )
-                    .await;
+            if let Method::TimestampPointDecisionRead { route, source_digest, locator_digest } = head.method {
+                let result = self.read_point_decision(
+                    sections, head.action, route, source_digest, locator_digest,
+                ).await;
                 return reply(self.handle.resources(), &session, self.node, result).await;
             }
             if head.method.is_allocate_direct()
@@ -1484,24 +1346,14 @@ fn scoped_retirement_holder(statement: &ScopedTerminalStatement) -> ServiceActio
 }
 
 fn has_installed_scoped_quorum(transfer: &ScopedQueueTransition) -> bool {
-    let Some(index) = transfer
-        .next
-        .members
-        .iter()
-        .position(|member| *member == transfer.next.owner)
+    let Some(index) = transfer.next.members.iter().position(|member| *member == transfer.next.owner)
     else {
         return false;
     };
     transfer.installed[index].is_some_and(|owner_report| {
-        transfer
-            .installed
-            .iter()
-            .zip(transfer.next.members)
-            .filter(|(report, worker)| {
-                transfer.next.has_holder(*worker) && **report == Some(owner_report)
-            })
-            .count()
-            >= 2
+        transfer.installed.iter().zip(transfer.next.members).filter(|(report, worker)| {
+            transfer.next.has_holder(*worker) && **report == Some(owner_report)
+        }).count() >= 2
     })
 }
 
@@ -1511,17 +1363,9 @@ fn verify_scoped_fence_reply(
 ) -> Result<(), ProtocolError> {
     let epoch = ScopedTimestampEpoch::from_placement(&transfer.next)?;
     match reply {
-        TimestampReply::ScopedQueueFenced {
-            transition_id,
-            epoch: stored,
-            applied_at,
-        } if *transition_id == transfer.id
-            && *stored == epoch
-            && applied_at.term != 0
-            && applied_at.index != 0 =>
-        {
-            Ok(())
-        }
+        TimestampReply::ScopedQueueFenced { transition_id, epoch: stored, applied_at }
+            if *transition_id == transfer.id && *stored == epoch
+                && applied_at.term != 0 && applied_at.index != 0 => Ok(()),
         _ => Err(unavailable()),
     }
 }
@@ -1616,23 +1460,14 @@ impl TimestampClient {
                 | Request::ScopedReadPin { .. }
                 | Request::ScopedCopyProof { .. }
                 | Request::VerifyTimestampPointPin(_)
-                | Request::CommitTimestampPoint {
-                    reconcile: true,
-                    ..
-                }
-                | Request::AbortTimestampPoint {
-                    reconcile: true,
-                    ..
-                }
+                | Request::CommitTimestampPoint { reconcile: true, .. }
+                | Request::AbortTimestampPoint { reconcile: true, .. }
                 | Request::Fence { .. }
                 | Request::Ready { .. }
         ) {
             let method = request.method();
             let payload = encode(&self.client.shared, request).await?;
-            return self
-                .client
-                .repeat_as(self.client.action, method, Some(payload))
-                .await;
+            return self.client.repeat_as(self.client.action, method, Some(payload)).await;
         }
         // Snapshot transitions reuse the reservation nonce and exact context.
         // Allocate returns the existing stamp for the same transaction permit.
@@ -1672,7 +1507,9 @@ impl TimestampClient {
     /// `AllocateDirect` routing counters (PERF2a, tests).
     #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)]
-    pub fn direct_routing_stats(&self) -> crate::oltp_replication::service_rpc::DirectRoutingStats {
+    pub fn direct_routing_stats(
+        &self,
+    ) -> crate::oltp_replication::service_rpc::DirectRoutingStats {
         self.client.direct_routing_stats()
     }
     async fn value<T: serde::de::DeserializeOwned + Send + 'static>(
@@ -1931,7 +1768,10 @@ impl TimestampClient {
     /// after a lost reply is safe: unused reserved values are skipped, and the
     /// repeat returns values above every completed allocation.
     #[doc(hidden)]
-    pub async fn allocate_direct(&self, count: u64) -> Result<DirectTimestampRange, ProtocolError> {
+    pub async fn allocate_direct(
+        &self,
+        count: u64,
+    ) -> Result<DirectTimestampRange, ProtocolError> {
         if count == 0 || count > MAX_DIRECT_COUNT {
             return Err(invalid());
         }
@@ -1967,9 +1807,7 @@ impl TimestampClient {
             )
         })?;
         let action = scoped_retirement_owner(&statement);
-        let request = Request::ReleaseScoped {
-            statement: statement.clone(),
-        };
+        let request = Request::ReleaseScoped { statement: statement.clone() };
         let method = request.method();
         let payload = encode(&self.client.shared, request).await?;
         // Timestamp returns the existing release for this terminal statement.
@@ -1979,9 +1817,7 @@ impl TimestampClient {
             .decoded(&self.client.shared)
             .await
             .map_err(mutation_uncertain)?;
-        context
-            .timestamp(27, &release)
-            .map_err(mutation_uncertain)?;
+        context.timestamp(27, &release).map_err(mutation_uncertain)?;
         release.validate(&statement).map_err(mutation_uncertain)?;
         Ok(release)
     }
@@ -1993,15 +1829,12 @@ impl TimestampClient {
     ) -> Result<Option<ScopedPinRelease>, ProtocolError> {
         statement.validate()?;
         let action = scoped_retirement_holder(&statement);
-        let request = Request::ConfirmedScopedRelease {
-            statement: statement.clone(),
-        };
+        let request = Request::ConfirmedScopedRelease { statement: statement.clone() };
         let method = request.method();
         let payload = encode(&self.client.shared, request).await?;
         let response = self.client.call_as(action, method, Some(payload)).await?;
         let context = response.metadata_context()?;
-        let (release, _): (Option<ScopedPinRelease>, _) =
-            response.decoded(&self.client.shared).await?;
+        let (release, _): (Option<ScopedPinRelease>, _) = response.decoded(&self.client.shared).await?;
         context.timestamp(31, &release)?;
         if let Some(release) = &release {
             release.validate(&statement)?;
@@ -2013,11 +1846,7 @@ impl TimestampClient {
         &self,
         statement: ScopedTerminalStatement,
     ) -> Result<ScopedCopyProof, ProtocolError> {
-        let response = self
-            .response(Request::ScopedCopyProof {
-                statement: statement.clone(),
-            })
-            .await?;
+        let response = self.response(Request::ScopedCopyProof { statement: statement.clone() }).await?;
         let context = response.metadata_context()?;
         let (proof, _): (ScopedCopyProof, _) = response.decoded(&self.client.shared).await?;
         context.timestamp(28, &proof)?;
@@ -2034,18 +1863,13 @@ impl TimestampClient {
         transfer: &ScopedQueueTransition,
     ) -> Result<(), ProtocolError> {
         let group_id = transfer.next.group.group_id;
-        let request = Request::FenceScopedQueue {
-            group_id,
-            transition_id: transfer.id,
-        };
+        let request = Request::FenceScopedQueue { group_id, transition_id: transfer.id };
         let method = request.method();
         let payload = encode(&self.client.shared, request).await?;
         let response = self
             .client
             .repeat_as(
-                ServiceAction::ParticipantProof {
-                    source_group: group_id,
-                },
+                ServiceAction::ParticipantProof { source_group: group_id },
                 method,
                 Some(payload),
             )
@@ -2055,9 +1879,7 @@ impl TimestampClient {
             .decoded(&self.client.shared)
             .await
             .map_err(mutation_uncertain)?;
-        context
-            .timestamp(29, &applied)
-            .map_err(mutation_uncertain)?;
+        context.timestamp(29, &applied).map_err(mutation_uncertain)?;
         verify_scoped_fence_reply(transfer, &applied.reply).map_err(mutation_uncertain)
     }
 
@@ -2073,17 +1895,10 @@ impl TimestampClient {
         };
         let method = request.method();
         let payload = encode(&self.client.shared, request).await?;
-        let response = self
-            .client
-            .call_as(
-                ServiceAction::ScopedQueueFenceReceipt {
-                    queue_group_id: group_id,
-                    transfer_id: transfer.id,
-                },
-                method,
-                Some(payload),
-            )
-            .await?;
+        let response = self.client.call_as(
+            ServiceAction::ScopedQueueFenceReceipt { queue_group_id: group_id, transfer_id: transfer.id },
+            method, Some(payload),
+        ).await?;
         let context = response.metadata_context()?;
         let (proof, _): (Option<TimestampReply>, _) = response.decoded(&self.client.shared).await?;
         context.timestamp(30, &proof)?;
@@ -2159,13 +1974,7 @@ impl TimestampClient {
             .decoded(&self.client.shared)
             .await
             .map_err(mutation_uncertain)?;
-        Ok(
-            crate::oltp_replication::authority::consensus::owned_applied(
-                applied.position,
-                applied.reply,
-                owner,
-            ),
-        )
+        Ok(crate::oltp_replication::authority::consensus::owned_applied(applied.position, applied.reply, owner))
     }
     #[doc(hidden)]
     pub async fn fence_ready(
@@ -2435,18 +2244,14 @@ impl TimestampService for TimestampClient {
         locator: &'a TimestampDecisionLocator,
         reconcile: bool,
     ) -> ConsensusFuture<'a, (PointDecision, Arc<ScratchLease>)> {
-        Box::pin(TimestampClient::commit_timestamp_point(
-            self, locator, reconcile,
-        ))
+        Box::pin(TimestampClient::commit_timestamp_point(self, locator, reconcile))
     }
     fn abort_timestamp_point<'a>(
         &'a self,
         locator: &'a TimestampDecisionLocator,
         reconcile: bool,
     ) -> ConsensusFuture<'a, (PointDecision, Arc<ScratchLease>)> {
-        Box::pin(TimestampClient::abort_timestamp_point(
-            self, locator, reconcile,
-        ))
+        Box::pin(TimestampClient::abort_timestamp_point(self, locator, reconcile))
     }
     fn observe_timestamp_point<'a>(
         &'a self,
@@ -2459,11 +2264,7 @@ impl TimestampService for TimestampClient {
         locator: &'a TimestampDecisionLocator,
         transition_id: Uuid,
     ) -> ConsensusFuture<'a, (PointDecision, Arc<ScratchLease>)> {
-        Box::pin(TimestampClient::abandon_timestamp_point(
-            self,
-            locator,
-            transition_id,
-        ))
+        Box::pin(TimestampClient::abandon_timestamp_point(self, locator, transition_id))
     }
     fn identity(&self) -> &GroupIdentity {
         TimestampClient::identity(self)
@@ -2536,14 +2337,7 @@ impl TimestampService for TimestampClient {
         request: RequestBinding,
     ) -> ConsensusFuture<'a, IndexMetadataPin> {
         Box::pin(async move {
-            self.value(Request::IndexMetadataPin {
-                authority,
-                owner,
-                txn,
-                reservation,
-                request,
-            })
-            .await
+            self.value(Request::IndexMetadataPin { authority, owner, txn, reservation, request }).await
         })
     }
     fn release_index_metadata<'a>(

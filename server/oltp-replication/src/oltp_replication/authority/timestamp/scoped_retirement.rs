@@ -1,11 +1,13 @@
 //! The live scoped retirement record contains only identity and proof metadata.
 
 use super::{handle::rejected, *};
-use crate::oltp_replication::{
-    authority::{consensus::Applied, control::ScopedQueuePlacement},
-    multiplex::{Purpose, ReceivedReply},
-    owned::serialized_digest,
-    proof::hash,
+use crate::{
+    oltp_replication::{
+        authority::{consensus::Applied, control::ScopedQueuePlacement},
+        multiplex::{Purpose, ReceivedReply},
+        owned::serialized_digest,
+        proof::hash,
+    },
 };
 use uuid::Uuid;
 

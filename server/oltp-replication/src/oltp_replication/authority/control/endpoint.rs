@@ -17,21 +17,21 @@ use crate::{
         },
         multiplex::*,
         peer_directory::MAX_VIEW_REVOCATIONS,
-        queue_access::AuthorityReader,
         service_rpc::{ParticipantClient, StatusClient, TimestampClient},
+        queue_access::AuthorityReader,
         types::*,
     },
     protocol::{ErrorCode, Outcome, ProtocolError},
 };
-use futures_util::{StreamExt, stream::FuturesUnordered};
 use nabedra_oltp_types::queue::{QueueAuthority, QueueScope};
-use nabedra_rt::time;
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde::{Deserialize, Serialize};
 use std::{
     mem::size_of,
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
+use nabedra_rt::time;
 use uuid::Uuid;
 
 const HEADER_LIMIT: usize = 4096;
@@ -900,7 +900,9 @@ impl ControlClient {
         self.client.applied_revision()
     }
     #[doc(hidden)]
-    pub async fn scoped_queue_capability(&self) -> Result<ScopedQueueCapability, ProtocolError> {
+    pub async fn scoped_queue_capability(
+        &self,
+    ) -> Result<ScopedQueueCapability, ProtocolError> {
         let reply = self.read(&ReadRequest::ScopedQueueCapability).await?;
         let capability = *reply.decode_section::<ScopedQueueCapability>(0)?;
         if capability.version != SCOPED_QUEUE_VERSION
@@ -1003,7 +1005,10 @@ impl ControlClient {
     }
 
     #[doc(hidden)]
-    pub async fn advertise_scoped_queue(&self, operation_id: Uuid) -> Result<(), ProtocolError> {
+    pub async fn advertise_scoped_queue(
+        &self,
+        operation_id: Uuid,
+    ) -> Result<(), ProtocolError> {
         self.update_scoped_queue(
             operation_id,
             ScopedQueueOperation::Advertise {
@@ -1821,8 +1826,10 @@ impl ControlClient {
             header.as_slice(),
         )
         .timer();
-        let rpc =
-            nabedra_resources::stage_timing::json_variant("control.quorum_rpc.", header.as_slice());
+        let rpc = nabedra_resources::stage_timing::json_variant(
+            "control.quorum_rpc.",
+            header.as_slice(),
+        );
         let decode = &decode;
         let mut requests = FuturesUnordered::new();
         for voter in voters {
@@ -2152,10 +2159,7 @@ impl ReplicaRouteCache {
             return;
         };
         let routes = cache.entries.iter().flatten();
-        let bytes = routes
-            .clone()
-            .map(|route| route._owner.bytes() as u64)
-            .sum();
+        let bytes = routes.clone().map(|route| route._owner.bytes() as u64).sum();
         for (ledger, outstanding) in [
             (Ledger::RouteCaches, 1),
             (Ledger::RouteCacheEntries, routes.count() as u64),

@@ -168,10 +168,8 @@ where
             let minimum = *reply.log_id();
             #[cfg(any(test, feature = "test-hooks"))]
             crate::oltp::test_hooks::pause(
-                "replacement_learner_appended",
-                self.state.store().identity().group_id,
-            )
-            .await;
+                "replacement_learner_appended", self.state.store().identity().group_id,
+            ).await;
             self.raft
                 .wait(Some(Duration::from_secs(25)))
                 .replication(target.node_id, Some(minimum.index), u64::MAX)
@@ -469,14 +467,12 @@ pub(crate) async fn settle_damage(
         match step {
             Ok(Some(outcome)) => return outcome,
             Ok(None) => {}
-            Err(error) => {
-                tracing::warn!(target: "nabedra_database_server::oltp_replication::manager::lifecycle",
-                    group = %report.group.group_id,
-                    node = report.replica.node_id,
-                    %error,
-                    "group damage report not settled yet; retrying"
-                )
-            }
+            Err(error) => tracing::warn!(target: "nabedra_database_server::oltp_replication::manager::lifecycle",
+                group = %report.group.group_id,
+                node = report.replica.node_id,
+                %error,
+                "group damage report not settled yet; retrying"
+            ),
         }
         nabedra_rt::time::sleep(delay).await;
         delay = (delay * 2).min(Duration::from_secs(30));

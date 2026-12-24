@@ -2,14 +2,15 @@
 //! cannot reconstruct application work: there is no operation, body, queue
 //! position or authorization text. A new run never relabels an old reservation.
 use super::*;
+use transaction::timestamp_point::{
+    LocatedTimestampManifest, TimestampPointManifest, home_key, projection,
+};
 use crate::oltp::mvcc::store::timestamp_resolution::TimestampPointResolution;
 use crate::oltp_replication::authority::timestamp::{
     ScopedAdmissionClosure, ScopedAdmissionFailure, ScopedCopyProof, ScopedRetirementMarker,
 };
-use transaction::timestamp_point::{
-    LocatedTimestampManifest, TimestampPointManifest, home_key, projection,
-};
 mod scoped_retirement;
+pub(crate) use scoped_retirement::ScopedTerminalReceipt;
 use crate::{
     oltp::pool::{
         ApplyMeta, ByteClass, ChargedBytes, GroupRead, GroupStore, GroupTransaction, ScratchLease,
@@ -24,7 +25,6 @@ use crate::{
         types::*,
     },
 };
-pub(crate) use scoped_retirement::ScopedTerminalReceipt;
 use serde::de::DeserializeOwned;
 use std::{fmt, sync::Arc};
 use uuid::Uuid;
@@ -38,9 +38,7 @@ const BUDGET: TransactionBudget = TransactionBudget {
     output_bytes: 128 << 10,
 };
 
-pub use nabedra_oltp_types::authority::{
-    IdentityReservation, RequestKind, ScopedAdmission, TerminalIdentity,
-};
+pub use nabedra_oltp_types::authority::{IdentityReservation, RequestKind, ScopedAdmission, TerminalIdentity};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -64,7 +62,7 @@ impl IdentityLookup {
         }
     }
 }
-pub use nabedra_oltp_types::authority::RestoredHistoryOrigin;
+pub use nabedra_oltp_types::authority::{RestoredHistoryOrigin};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -89,7 +87,7 @@ pub(crate) struct RetirementCertificate {
     recorded_at: AppliedPosition,
 }
 
-pub use nabedra_oltp_types::authority::RejectedIdentity;
+pub use nabedra_oltp_types::authority::{RejectedIdentity};
 
 pub(crate) fn scoped_route_moved_failure() -> Result<MutationOutcome, ProtocolError> {
     MutationOutcome::failure(ProtocolError::new(
@@ -414,15 +412,9 @@ pub enum StatusReply {
     Manifest(super::ManifestDraft),
     ManifestSealed(ManifestRef),
     TimestampPointProjected(Box<projection::TimestampPointProjection>),
-    Prepared {
-        count: u64,
-        complete: bool,
-    },
+    Prepared { count: u64, complete: bool },
     Decided(DecisionStatement),
-    Resolved {
-        count: u64,
-        complete: bool,
-    },
+    Resolved { count: u64, complete: bool },
     Retired(RetirementCertificate),
     ScopedRetired(ScopedRetirementMarker),
 }
@@ -573,9 +565,7 @@ fn apply(
         StatusCommand::DecideCommit { permit, .. } => Some(permit.statement().txn.request_id),
         StatusCommand::RecordResolved { evidence, .. } => Some(evidence.txn.request_id),
         StatusCommand::TerminalFailure { request, .. } => Some(request.request_id),
-        StatusCommand::RecordScopedRetirement { proof } => {
-            Some(proof.statement().request.request_id)
-        }
+        StatusCommand::RecordScopedRetirement { proof } => Some(proof.statement().request.request_id),
         _ => None,
     };
     if let Some(request_id) = identity_request {
@@ -618,10 +608,7 @@ fn apply(
             }
             transaction::timestamp_point::install(tx, scope, *authority, epoch, point)
         }
-        StatusCommand::ProjectTimestampPoint {
-            authority,
-            completion,
-        } => {
+        StatusCommand::ProjectTimestampPoint { authority, completion } => {
             let binding = &completion.decision().locator().binding;
             if current != Some(*authority)
                 || (epoch.is_none()
@@ -715,10 +702,7 @@ fn apply(
                 if let Some(home) = &home {
                     projection::verify_in_apply(tx, scope, &record, home, current, Some(position))?;
                 }
-                return commit(
-                    tx,
-                    StatusReply::Identity(classify_home(current, record, home.is_some())),
-                );
+                return commit(tx, StatusReply::Identity(classify_home(current, record, home.is_some())));
             }
             let reservation = IdentityReservation {
                 request_id: *request_id,
@@ -948,17 +932,13 @@ fn apply(
                     && *terminal_version <= statement.terminal_version
                     && *response_hash == statement.response_hash => {}
                 (
-                    Some(TerminalIdentity::Committed {
-                        decision, outcome, ..
-                    }),
+                    Some(TerminalIdentity::Committed { decision, outcome, .. }),
                     RequestKind::Mutation,
                 ) if decision.request == statement.request
                     && outcome.response_hash(statement.request.request_id)?
                         == statement.response_hash => {}
                 (
-                    Some(TerminalIdentity::Failed {
-                        request, outcome, ..
-                    }),
+                    Some(TerminalIdentity::Failed { request, outcome, .. }),
                     RequestKind::Mutation,
                 ) if *request == statement.request
                     && outcome.response_hash(statement.request.request_id)?
@@ -1004,17 +984,11 @@ fn record_rejection(
         if !existing.same_disposition(&candidate) {
             return reject(tx, StatusFault::TerminalConflict);
         }
-        return commit(
-            tx,
-            StatusReply::Identity(IdentityLookup::Rejected(existing)),
-        );
+        return commit(tx, StatusReply::Identity(IdentityLookup::Rejected(existing)));
     }
     record.rejection = Some(candidate.clone());
     put(tx, &identity_key, &record)?;
-    commit(
-        tx,
-        StatusReply::Identity(IdentityLookup::Rejected(candidate)),
-    )
+    commit(tx, StatusReply::Identity(IdentityLookup::Rejected(candidate)))
 }
 
 fn verify_lookup_record(
@@ -1023,10 +997,7 @@ fn verify_lookup_record(
     verify_decision: impl FnOnce(&DecisionStatement, &MutationOutcome) -> Result<(), ProtocolError>,
 ) -> Result<(), ProtocolError> {
     let reservation = record.reservation;
-    if reservation
-        .scoped
-        .is_some_and(|binding| !binding.valid_for(scope.group_id))
-    {
+    if reservation.scoped.is_some_and(|binding| !binding.valid_for(scope.group_id)) {
         return Err(unknown());
     }
     let Some(terminal) = &record.terminal else {
@@ -1396,9 +1367,7 @@ impl StatusHandle {
         next: ScopedStatusEpoch,
     ) -> Result<Option<StatusReply>, ProtocolError> {
         let digest = serialized_digest(&StatusCommand::FenceScopedQueue {
-            transition_id,
-            previous,
-            next,
+            transition_id, previous, next,
         })?;
         let barrier = self.consensus.ensure_linearizable().await?;
         let value = self.machine.store().read_metadata(BUDGET, move |view| {
@@ -1474,14 +1443,7 @@ impl StatusHandle {
                         transaction::verify_terminal_in_read(view, decision, outcome)
                     })?;
                     if let Some(home) = &home {
-                        projection::verify_in_read(
-                            view,
-                            &scope,
-                            record,
-                            home,
-                            authority,
-                            Some(barrier.applied),
-                        )?;
+                        projection::verify_in_read(view, &scope, record, home, authority, Some(barrier.applied))?;
                     }
                     if digest.is_some_and(|digest| record.reservation.digest != digest) {
                         return Err(if record.reservation.scoped.is_some() {
@@ -1621,18 +1583,12 @@ impl RetirementCertificate {
         let Some(term_advance) = after.owner_term.checked_sub(before.owner_term) else {
             return false;
         };
-        let Some(revision_advance) = after
-            .membership_revision
-            .checked_sub(before.membership_revision)
-        else {
+        let Some(revision_advance) = after.membership_revision.checked_sub(before.membership_revision) else {
             return false;
         };
-        current
-            .terminal_version
-            .checked_sub(original.terminal_version)
-            .is_some_and(|advance| {
-                advance != 0 && advance <= term_advance.saturating_add(revision_advance)
-            })
+        current.terminal_version.checked_sub(original.terminal_version).is_some_and(|advance| {
+            advance != 0 && advance <= term_advance.saturating_add(revision_advance)
+        })
     }
 }
 
@@ -1691,18 +1647,9 @@ impl VerifiedTerminalRetirement {
         let digest = statement_digest(&statement).unwrap();
         let mut verifier = TerminalVerifier::begin(statement, ready).unwrap();
         for worker in workers {
-            verifier
-                .accept(
-                    *worker,
-                    &AuthenticatedAck::from_transport(*worker, digest, nabedra_rt::ids::uuid_v4()),
-                )
-                .unwrap();
+            verifier.accept(*worker, &AuthenticatedAck::from_transport(*worker, digest, nabedra_rt::ids::uuid_v4())).unwrap();
         }
-        let position = AppliedPosition {
-            term: 1,
-            node_id: 1,
-            index: 2,
-        };
+        let position = AppliedPosition { term: 1, node_id: 1, index: 2 };
         let certificate = RetirementCertificate {
             proof: verifier.finish(ready).unwrap().into_sealed(),
             timestamp_position: position,
@@ -1726,12 +1673,8 @@ mod tests;
 
 #[doc(hidden)]
 pub mod transaction;
+pub(crate) use transaction::{ArchiveCursor, ArchivedIdentity, ArchivedIdentityDisposition, CommittedArchivePage, IdentityArchiveCursor, IdentityArchivePage, StatusArchiveCutStatement, VerifiedStatusArchiveCut};
 pub(crate) use transaction::ArchivedDecision;
+pub(crate) use transaction::{ManifestDraft, ManifestInventoryPage};
 #[doc(hidden)]
 pub use transaction::TransactionInspection;
-pub(crate) use transaction::{
-    ArchiveCursor, ArchivedIdentity, ArchivedIdentityDisposition, CommittedArchivePage,
-    IdentityArchiveCursor, IdentityArchivePage, StatusArchiveCutStatement,
-    VerifiedStatusArchiveCut,
-};
-pub(crate) use transaction::{ManifestDraft, ManifestInventoryPage};

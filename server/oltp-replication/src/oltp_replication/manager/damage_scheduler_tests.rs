@@ -14,6 +14,7 @@
 //! the release. The damage is a `FaultFs` fault model, not a power cut.
 #[path = "../../../../tests/support/tls.rs"]
 mod tls;
+use nabedra_resources::config::WorkerResources;
 use super::*;
 use crate::{
     oltp::{
@@ -34,10 +35,9 @@ use crate::{
     },
 };
 use nabedra_kv::fs::{FaultFs, Fs};
-use nabedra_resources::config::WorkerResources;
-use nabedra_rt::time::timeout;
 use openraft::RaftLogReader;
 use std::{collections::BTreeSet, path::PathBuf, time::Duration};
+use nabedra_rt::time::timeout;
 use tokio::{net::TcpListener, sync::watch};
 use uuid::Uuid;
 
@@ -184,8 +184,7 @@ impl Cluster {
     /// Starts every worker, Control and g, registers g in Control and makes
     /// `writes` acknowledged writes to g. Workers in `silent` offer no pool.
     async fn new(writes: u64, silent: &[usize]) -> Self {
-        let dir =
-            Temporary(std::env::temp_dir().join(format!("ns14b-{}", nabedra_rt::ids::uuid_v4())));
+        let dir = Temporary(std::env::temp_dir().join(format!("ns14b-{}", nabedra_rt::ids::uuid_v4())));
         std::fs::create_dir(&dir.0).unwrap();
         let tls = tls::certificates(&dir.0, WORKERS as u64);
         let cluster = nabedra_rt::ids::uuid_v4();

@@ -315,8 +315,8 @@ impl Drop for PendingGuard {
             .count
             .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         #[cfg(feature = "sim")]
-        nabedra_oltp_types::sim_probe::emit(|| {
-            nabedra_oltp_types::sim_probe::Probe::GuardReleased { guard: self.1 }
+        nabedra_oltp_types::sim_probe::emit(|| nabedra_oltp_types::sim_probe::Probe::GuardReleased {
+            guard: self.1,
         });
         self.0.changed.notify_waiters();
     }
@@ -728,10 +728,7 @@ impl<C: TypedConfig> TypedLogStore<C> {
                     let mut ids: Vec<LogId> = Vec::new();
                     let after = start.checked_sub(1).map(|index| index_key(ID, index));
                     read.scan_page(&[ID], after.as_ref().map(|key| &key[..]), 64, |_, value| {
-                        ids.push(
-                            serde_json::from_slice(value)
-                                .map_err(|_| protocol("corrupt Raft entry ID"))?,
-                        );
+                        ids.push(serde_json::from_slice(value).map_err(|_| protocol("corrupt Raft entry ID"))?);
                         Ok(())
                     })?;
                     read.encode(&ids)
@@ -957,27 +954,19 @@ impl<C: TypedConfig> RaftLogStorage<C> for TypedLogStore<C> {
                 let guard = pending.1;
                 spawn_pending(pending, async move {
                     #[cfg(feature = "sim")]
-                    nabedra_oltp_types::sim_probe::emit(|| {
-                        nabedra_oltp_types::sim_probe::Probe::WorkStarted { guard }
-                    });
+                    nabedra_oltp_types::sim_probe::emit(|| nabedra_oltp_types::sim_probe::Probe::WorkStarted { guard });
                     while let Some(id) = overlay.next_marker() {
                         match save_commit_marker(&store, &retry, Some(id), true).await {
-                            Ok(()) => {
-                                tracing::debug!(target: "nabedra_database_server::oltp_replication::typed_log", group=%store.identity().group_id,
-                                index=id.index, "typed Raft durable commit saved")
-                            }
-                            Err(error) => {
-                                tracing::warn!(target: "nabedra_database_server::oltp_replication::typed_log", group=%store.identity().group_id,
-                                code=?error.code, index=id.index, "Raft commit marker not saved")
-                            }
+                            Ok(()) => tracing::debug!(target: "nabedra_database_server::oltp_replication::typed_log", group=%store.identity().group_id,
+                                index=id.index, "typed Raft durable commit saved"),
+                            Err(error) => tracing::warn!(target: "nabedra_database_server::oltp_replication::typed_log", group=%store.identity().group_id,
+                                code=?error.code, index=id.index, "Raft commit marker not saved"),
                         }
                     }
                     #[cfg(feature = "sim")]
-                    nabedra_oltp_types::sim_probe::emit(|| {
-                        nabedra_oltp_types::sim_probe::Probe::WorkDone {
-                            guard,
-                            abandoned: false,
-                        }
+                    nabedra_oltp_types::sim_probe::emit(|| nabedra_oltp_types::sim_probe::Probe::WorkDone {
+                        guard,
+                        abandoned: false,
                     });
                 });
             }
@@ -1133,9 +1122,7 @@ impl<C: TypedConfig> RaftLogStorage<C> for TypedLogStore<C> {
                 return;
             }
             #[cfg(feature = "sim")]
-            nabedra_oltp_types::sim_probe::emit(|| {
-                nabedra_oltp_types::sim_probe::Probe::WorkStarted { guard }
-            });
+            nabedra_oltp_types::sim_probe::emit(|| nabedra_oltp_types::sim_probe::Probe::WorkStarted { guard });
             by_kind(
                 &kind,
                 [
@@ -1300,29 +1287,21 @@ impl<C: TypedConfig> RaftLogStorage<C> for TypedLogStore<C> {
             }
             #[cfg(feature = "sim")]
             if result.is_ok() {
-                nabedra_oltp_types::sim_probe::emit(|| {
-                    nabedra_oltp_types::sim_probe::Probe::Appended {
-                        group: store.identity().group_id,
-                        kind: kind.clone(),
-                        replica,
-                        entries: jobs
-                            .iter()
-                            .flat_map(|job| job.batch.iter())
-                            .map(|entry| nabedra_oltp_types::sim_probe::LogEntry {
-                                at: super::hosted::position(entry.log_id),
-                                voters: match entry.payload() {
-                                    Payload::Membership(membership) => Some(
-                                        membership
-                                            .get_joint_config()
-                                            .iter()
-                                            .map(|config| config.iter().copied().collect())
-                                            .collect(),
-                                    ),
-                                    _ => None,
-                                },
-                            })
-                            .collect(),
-                    }
+                nabedra_oltp_types::sim_probe::emit(|| nabedra_oltp_types::sim_probe::Probe::Appended {
+                    group: store.identity().group_id,
+                    kind: kind.clone(),
+                    replica,
+                    entries: jobs
+                        .iter()
+                        .flat_map(|job| job.batch.iter())
+                        .map(|entry| nabedra_oltp_types::sim_probe::LogEntry {
+                            at: super::hosted::position(entry.log_id),
+                            voters: match entry.payload() {
+                                Payload::Membership(membership) => Some(membership.get_joint_config().iter().map(|config| config.iter().copied().collect()).collect()),
+                                _ => None,
+                            },
+                        })
+                        .collect(),
                 });
             }
             // Durable and visible in the store, or failed: leave the overlay
@@ -1351,11 +1330,9 @@ impl<C: TypedConfig> RaftLogStorage<C> for TypedLogStore<C> {
                 tracing::warn!(target: "nabedra_database_server::oltp_replication::typed_log", group=%store.identity().group_id,code=?error.code,"deferred Raft commit marker not saved");
             }
             #[cfg(feature = "sim")]
-            nabedra_oltp_types::sim_probe::emit(|| {
-                nabedra_oltp_types::sim_probe::Probe::WorkDone {
-                    guard,
-                    abandoned: false,
-                }
+            nabedra_oltp_types::sim_probe::emit(|| nabedra_oltp_types::sim_probe::Probe::WorkDone {
+                guard,
+                abandoned: false,
             });
         });
         Ok(())

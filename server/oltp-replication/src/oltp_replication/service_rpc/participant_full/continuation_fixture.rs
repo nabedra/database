@@ -1,6 +1,6 @@
 use super::*;
-use crate::oltp::test_hooks::continuation;
 use crate::oltp_replication::service_rpc::QueueReadSource;
+use crate::oltp::test_hooks::continuation;
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use std::{future::Future, path::PathBuf};
@@ -135,9 +135,7 @@ impl HeldContinuation {
             .node_id;
         let replica = read_attempt::read_replica(&client.shared)?;
         let owner = replica.local_identity()?;
-        let worker = replica
-            .read_member(scope.authority, target)?
-            .ok_or_else(unavailable)?;
+        let worker = replica.read_member(scope.authority, target)?.ok_or_else(unavailable)?;
         let wrong_scope = ReadScope {
             read_ts: ReadTs::new(scope.read_ts.get().checked_add(1).unwrap()).unwrap(),
             ..scope
