@@ -41,7 +41,7 @@ impl<B: ObjectStore> Storage<B> {
         };
         let mut levels = Vec::new();
         if shards.is_empty() {
-            let root = io.write_page(Page::Leaf(Vec::new()), None).await?;
+            let root = io.write_page(Page::Leaf(Vec::new())).await?;
             return Ok(io.head(root));
         }
         while !replacement.shards.is_empty() {
@@ -50,7 +50,7 @@ impl<B: ObjectStore> Storage<B> {
             for _ in 0..count {
                 leaves.push(replacement.next(&io).await?);
             }
-            let child = io.write_page(Page::Leaf(leaves), None).await?;
+            let child = io.write_page(Page::Leaf(leaves)).await?;
             io.push_full_levels(&mut levels, 0, child).await?;
         }
         // Flush the partial right edge in ascending height order.
@@ -61,7 +61,7 @@ impl<B: ObjectStore> Storage<B> {
                 if children.len() == 1 && levels[level + 1..].iter().all(Vec::is_empty) {
                     return Ok(io.head(children.pop().ok_or(INVALID)?));
                 }
-                let child = io.write_page(Page::Internal(children), None).await?;
+                let child = io.write_page(Page::Internal(children)).await?;
                 io.push_full_levels(&mut levels, level + 1, child).await?;
             }
             level += 1;
@@ -153,7 +153,7 @@ impl<B: ObjectStore> RangeIndex<'_, B> {
         rewrite.replacement.upper = upper;
         let (mut children, collapsed) = rewrite.pages().await?;
         while children.len() > 1 {
-            children = self.io.write_branches(children, None).await?;
+            children = self.io.write_branches(children).await?;
         }
         let mut root = children.pop().ok_or(INVALID)?;
         // Deletions can leave a root with one child. Drop redundant root levels.
@@ -241,20 +241,14 @@ impl<B: ObjectStore> IndexStore<'_, B> {
         }
     }
 
-    async fn write_page(
-        &self,
-        page: Page,
-        previous: Option<ObjectHash>,
-    ) -> Result<Child, StorageError> {
+    async fn write_page(&self, page: Page) -> Result<Child, StorageError> {
         let totals = page.summarize(self, true).await?;
         let lower = page.lower().clone();
         let bytes = page.encode()?;
         let hash = ObjectHash::digest(&bytes);
-        if Some(hash) != previous {
-            let key = ObjectKey::range_index_page(self.table_id, hash.as_bytes());
-            self.put_hashed(&key, hash, bytes, MAX_RANGE_INDEX_PAGE_BYTES)
-                .await?;
-        }
+        let key = ObjectKey::range_index_page(self.table_id, hash.as_bytes());
+        self.put_hashed(&key, hash, bytes, MAX_RANGE_INDEX_PAGE_BYTES)
+            .await?;
         Ok(Child {
             lower,
             hash,
@@ -278,16 +272,12 @@ impl<B: ObjectStore> IndexStore<'_, B> {
                 return Ok(());
             }
             let page = Page::Internal(std::mem::take(level));
-            child = self.write_page(page, None).await?;
+            child = self.write_page(page).await?;
             index += 1;
         }
     }
 
-    async fn write_branches(
-        &self,
-        children: Vec<Child>,
-        previous: Option<ObjectHash>,
-    ) -> Result<Vec<Child>, StorageError> {
+    async fn write_branches(&self, children: Vec<Child>) -> Result<Vec<Child>, StorageError> {
         if children.is_empty() {
             return Ok(Vec::new());
         }
@@ -296,7 +286,7 @@ impl<B: ObjectStore> IndexStore<'_, B> {
         let mut result = Vec::with_capacity(input.len().div_ceil(width));
         while input.len() > 0 {
             let page = Page::Internal(input.by_ref().take(width).collect());
-            result.push(self.write_page(page, previous).await?);
+            result.push(self.write_page(page).await?);
         }
         Ok(result)
     }
@@ -475,7 +465,7 @@ impl<B: ObjectStore> Rewrite<'_, '_, B> {
                 let Page::Leaf(entries) = page.as_ref() else {
                     return Err(INVALID);
                 };
-                let output = self.leaves(entries, node.child.hash).await?;
+                let output = self.leaves(entries).await?;
                 drop(page);
                 return self
                     .ascend(&root, node, parent, Edge::Lower, Keep::Both, output)
@@ -545,7 +535,7 @@ impl<B: ObjectStore> Rewrite<'_, '_, B> {
             let page = self.load(&node).await?;
             match page.as_ref() {
                 Page::Leaf(entries) => {
-                    let output = self.leaves(entries, node.child.hash).await?;
+                    let output = self.leaves(entries).await?;
                     drop(page);
                     return self
                         .ascend(&top, node, parent, edge, keep, output)
@@ -630,12 +620,7 @@ impl<B: ObjectStore> Rewrite<'_, '_, B> {
         if node.child.hash == self.root.child.hash && children.len() == 1 {
             return Ok((children, true));
         }
-        Ok((
-            self.io
-                .write_branches(children, Some(node.child.hash))
-                .await?,
-            false,
-        ))
+        Ok((self.io.write_branches(children).await?, false))
     }
 
     async fn covers(&self, lower: &Bound, upper: &Bound) -> Result<bool, StorageError> {
@@ -658,11 +643,7 @@ impl<B: ObjectStore> Rewrite<'_, '_, B> {
         Ok(true)
     }
 
-    async fn leaves(
-        &mut self,
-        entries: &[Leaf],
-        previous: ObjectHash,
-    ) -> Result<Vec<Child>, StorageError> {
+    async fn leaves(&mut self, entries: &[Leaf]) -> Result<Vec<Child>, StorageError> {
         let mut first = None;
         let mut end = 0;
         for (index, entry) in entries.iter().enumerate() {
@@ -704,11 +685,7 @@ impl<B: ObjectStore> Rewrite<'_, '_, B> {
                 };
                 leaves.push(entry);
             }
-            children.push(
-                self.io
-                    .write_page(Page::Leaf(leaves), Some(previous))
-                    .await?,
-            );
+            children.push(self.io.write_page(Page::Leaf(leaves)).await?);
             remaining -= count;
         }
         Ok(children)

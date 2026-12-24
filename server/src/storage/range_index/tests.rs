@@ -652,7 +652,7 @@ async fn malformed_page_content_and_head_descriptors_fail_closed() {
             .is_err()
     );
     let json = serde_json::to_value(&head).unwrap();
-    assert_eq!(json["layout"], "range_index_v2");
+    assert_eq!(json["layout"], "range_index_v3");
     let mut wrong = json.clone();
     wrong["root"] = serde_json::Value::String(head.root.to_string().to_uppercase());
     assert!(serde_json::from_value::<RangeIndexHead>(wrong).is_err());
@@ -1157,7 +1157,8 @@ async fn create_reconciles_matching_bytes_and_rejects_conflicting_bytes() {
         .build_range_index(TABLE, KeyType::Int64, &[])
         .await
         .unwrap();
-    assert_eq!(head, again);
+    // Both have a page of their own, which nobody can remove because of the other.
+    assert_ne!(head, again);
     let pinned = open(&st, &head).await;
     assert_eq!(pinned.route(&Key::Int64(0)).await.unwrap(), None);
     let count = MAX_ENTRIES + 1;
@@ -1181,8 +1182,6 @@ async fn create_reconciles_matching_bytes_and_rejects_conflicting_bytes() {
             .contents
             .insert(key, b"different named bytes".to_vec());
     }
-    assert_eq!(
-        st.build_range_index(TABLE, KeyType::Int64, &[]).await,
-        Err(INVALID)
-    );
+    let opened = st.open_range_index(TABLE, &head, KeyType::Int64).await;
+    assert_eq!(opened.err(), Some(INVALID));
 }

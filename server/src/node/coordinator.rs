@@ -5,7 +5,7 @@ use super::{
     http::{self, Result, cpu, invalid, unavailable},
     job::{self, FileInput, JobEnvelope, JobResult, RowMutation, Task},
     payload_owner::{Command, OwnerError, PayloadLease, Reply},
-    runtime::Worker,
+    runtime::{LONGEST_WORK, Worker},
 };
 use crate::{
     api::response::{self, EncodedResponse},
@@ -300,7 +300,9 @@ impl Peers<'_> {
             Ok((context, framed))
         })
         .await?;
-        let deadline = nabedra_rt::time::now() + Duration::from_secs(30);
+        // The answer begins when the part is done, however long that takes. The connection fails when
+        // the other machine does, and `falls_silent` ends the wait for one that nobody hears.
+        let deadline = nabedra_rt::time::now() + LONGEST_WORK;
         let request = self.worker.signer.request(
             &endpoint,
             &context,
@@ -441,7 +443,7 @@ impl Peers<'_> {
         job: JobEnvelope,
         source: &super::payload_owner::ForkSource,
     ) -> Result<(job::ResultEnvelope, PayloadLease)> {
-        let deadline = nabedra_rt::time::now() + Duration::from_secs(60);
+        let deadline = nabedra_rt::time::now() + LONGEST_WORK;
         self.current().await.inspect_err(|error| {
             job.count_failure("coordinator_authority", error.code);
         })?;
@@ -511,13 +513,9 @@ impl Peers<'_> {
             .await
         };
         let here = matches!(self.origin, Origin::Here(_));
-        let result = if here {
-            tokio::select! {
-                result = part => result,
-                () = self.falls_silent(member.node_id) => Err(unavailable()),
-            }
-        } else {
-            part.await
+        let result = tokio::select! {
+            result = part => result,
+            () = self.falls_silent(member.node_id) => Err(unavailable()),
         };
         if count && let Err(error) = &result {
             super::count_failure(request_id, Some(job_id), "coordinator_dispatch", error.code);
@@ -572,6 +570,15 @@ fn not_found() -> ProtocolError {
 
 fn identity_conflict() -> ProtocolError {
     http::operation_error(ErrorCode::Conflict, "request identity has a different body")
+}
+
+/// The answer of a change whose machine stopped before anything of it was there. Doing it again can't do it
+/// twice, so the ORMs do that by themselves.
+pub(super) fn interrupted() -> ProtocolError {
+    http::operation_error(
+        ErrorCode::Interrupted,
+        "the machine that did this stopped before it was done. Nothing was changed, so do it again",
+    )
 }
 
 fn unknown() -> ProtocolError {
@@ -960,10 +967,7 @@ async fn mutate(
         }
         return Ok(response::encode_error(
             Some(request.request_id),
-            http::operation_error(
-                ErrorCode::NotFound,
-                "mutation was fenced before publication",
-            ),
+            interrupted(),
         ));
     }
     if bound.is_some_and(|schema| binding.admitted_schema() != Some(schema)) {

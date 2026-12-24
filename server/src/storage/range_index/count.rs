@@ -220,7 +220,7 @@ impl<B: ObjectStore> IndexStore<'_, B> {
         bytes.extend_from_slice(data);
         let hash = ObjectHash::digest(&bytes);
         if stage {
-            let key = ObjectKey::range_index_page(self.table_id, hash.as_bytes());
+            let key = ObjectKey::range_index_count(self.table_id, hash.as_bytes());
             self.put_hashed(&key, hash, bytes, MAX_BYTES).await?;
         }
         Ok(hash)
@@ -294,7 +294,7 @@ impl DigitReader {
             if self.path.iter().any(|frame| frame.hash == hash) {
                 return Err(INVALID);
             }
-            let key = ObjectKey::range_index_page(io.table_id, hash.as_bytes());
+            let key = ObjectKey::range_index_count(io.table_id, hash.as_bytes());
             let mut bytes = io.read_hashed(&key, hash, MAX_BYTES).await?;
             let (kind, body) = bytes
                 .strip_prefix(MAGIC)

@@ -1,0 +1,21 @@
+id = "olap-long-work"
+module = "olap"
+kinds = ["R"]
+guarantees = ["OLAP-G11"]
+scenarios = ["R05", "U01"]
+tiers = ["T1"]
+# The hooks let a small table go to every machine. OLAP_LONG_WORK can make it smaller, for a laptop:
+# --rows 100000 --pairs 100000 --clashes 6 --killed 1
+command = ["bash", "-euc", '''
+target=${CARGO_TARGET_DIR:-server/target}
+cargo build --locked --release --manifest-path server/Cargo.toml --features test-hooks --bin nabedra-db
+(cd orm/typescript && npm ci && npm run build)
+python3 -m venv "$target/olap-long-work" && "$target/olap-long-work/bin/pip" install --quiet duckdb==2.0.1
+"$target/olap-long-work/bin/python" -u scripts/testing/olap_long_work.py --binary "$target/release/nabedra-db" \
+  --typescript orm/typescript/dist ${OLAP_LONG_WORK:-}
+''']
+cwd = "."
+timeout_s = 7200
+needs = ["docker", "node"]
+result_parser = "exit-code"
+env = { CARGO_PROFILE_RELEASE_LTO = "off", CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "16" }
