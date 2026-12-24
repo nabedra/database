@@ -609,9 +609,10 @@ pub(super) fn interpolate(low: &ArrayRef, high: &ArrayRef, parts: &[f64]) -> Res
                     return a;
                 }
                 let step = b - a;
-                if step.is_finite() {
+                if step.is_finite() || a.is_infinite() || b.is_infinite() {
                     a + step * part
                 } else {
+                    // Two finite numbers whose distance is beyond the largest float.
                     a * (1.0 - part) + b * part
                 }
             })

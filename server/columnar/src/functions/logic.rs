@@ -10,7 +10,7 @@ use arrow_buffer::{BooleanBuffer, NullBuffer};
 use arrow_schema::DataType;
 
 use super::bound::{Args, Bound, Function};
-use super::compare::{Test, comparison};
+use super::compare::{Test, meet};
 use super::kernel::{Side, Value, bools, primitive};
 use crate::Result;
 
@@ -119,14 +119,13 @@ fn null_if(mut args: Args) -> Result<Bound> {
     args.count(2, 2)?;
     let first = args.item(0).clone();
     let result = first.data_type().clone();
-    let common = args.unify(&[0, 1])?;
+    let equal = meet(&mut args, &[0, 1])?.comparison(0, 1, Test::Eq);
     let mut place = 0;
-    if common != result && result != DataType::Null {
+    if *args.data_type(0) != result && result != DataType::Null {
         args.push(first);
         place = 2;
     }
     let result = args.data_type(place).clone();
-    let equal = comparison(&common, Test::Eq);
     args.seeing(result, true, move |values, rows| {
         let equal = is_true(&Value::Many(equal(values, rows)?), rows);
         blank(&values[place].clone().into_array(rows)?, &equal)

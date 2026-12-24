@@ -222,6 +222,13 @@ that doesn't give one. An OLTP table takes `str`, `int`, `float` and `bool`.
 A value must have the type of its column. A `float` isn't accepted for a
 `Decimal`, and a `datetime` needs `tzinfo`. The error names the column and the row.
 
+A value in a query takes the type and the size of the column next to it:
+
+- With a `column(bits=32)` float, `0.1` is a number of 32 bits too, so `where(Order.weight == 0.1)` finds the rows
+  that were written as `0.1`. For the 64-bit `0.1` of PySpark, write `Order.weight.to_float() == 0.1`.
+- With an int of 8, 16 or 32 bits, a result that doesn't fit in them is an error and never another number. When
+  `Order.small * 100` has to be larger, write `Order.small.to_int() * 100`.
+
 To compare a table with itself, `Other = Order.alias()` gives a second name:
 `db.table(Order).join(db.table(Other), on=...)`.
 
@@ -364,7 +371,7 @@ Most are methods of a column. The names of PySpark and pandas give the name here
 | Empty values | `fill_null(0)`, `null_if(0)`, `optional()` |
 | Text | `lower` `upper` `title` `trim` `trim_start` `trim_end` `length` `slice` `replace` `split` `contains` `starts_with` `ends_with` `find` `matches` `extract` `replace_matches` `pad_start` `pad_end` `repeat` `reverse` `sha256` |
 | Dates | `trunc("month")` `trunc_time("hour")` `year` `quarter` `month` `week` `day` `weekday` `day_of_year` `hour` `minute` `second` `last_day` `add_days` `add_months` `add_seconds` `days_until` `months_until` `seconds_until` `in_zone` `format`, and `+ timedelta(days=7)` |
-| Other types | `to_text` `to_int` `to_float` `to_decimal(12, 2)` `to_bool` `to_date` `to_timestamp`. `errors="null"` gives an empty value for one that can't be converted |
+| Other types | `to_text` `to_int` `to_float` `to_decimal(12, 2)` `to_bool` `to_date` `to_timestamp`. `errors="null"` gives an empty value for one that can't be converted. `1d` isn't a number, and `12:30` without a day isn't a timestamp |
 | Lists and records | `list_length` `list_contains` `list_get(0)` `field(Address.city)` |
 | Totals | `count()`, and `sum` `avg` `min` `max` `count` `count_distinct` `percentile(0.5)` `stddev` `variance` `correlation` `any` `all` `min_by` `max_by` `to_list` |
 | Other rows, with `over` | `rank()` `dense_rank()` `row_number()` `buckets(4)` `previous` `next` `first` `last`, and any total |
@@ -384,6 +391,11 @@ up to this one when there is an order, and only the last days or rows with `last
 
 - Sums of decimals and ints are exact. One that doesn't fit is an error.
 - `/` of ints gives a float. `//` gives a whole number.
+- `round(2)` of a decimal has 2 digits after the point, also in the totals and comparisons that come after it.
+- Decimals are compared exactly, with every digit. PySpark first rounds them when both together need more than 38.
+- A row that `where` takes away gives no error, such as a division by zero in a column of `with_columns` before it.
+- `list_contains(x)` is empty when no item is `x` and one item is empty, because nobody knows.
+- `to_text()` of bytes reads them as UTF-8, with `\ufffd` for what isn't text.
 - A division by zero is an error. `a / b.null_if(0)` gives an empty value.
 - `sum`, `avg`, `min` and `max` of no rows are empty, and counts are 0. Without a group, an
   answer in a model needs `.fill_null(0)` or `.optional()` on them.

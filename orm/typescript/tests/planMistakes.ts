@@ -3,7 +3,7 @@
  * what each one says and that the error points at its line here. Where the types refuse a line before it runs, a
  * @ts-expect-error says so, and tsc fails if they stop doing it.
  */
-import { bool, concat, count, greatest, rank, shape, when, type Database } from "../dist/index.js"
+import { bool, concat, count, decimal, greatest, int, model, rank, shape, when, type Database } from "../dist/index.js"
 import { Customer, Order, Reading, Visit } from "./planQueries.js"
 
 export const mistakes: Record<string, (db: Database) => unknown> = {
@@ -71,6 +71,8 @@ export const mistakes: Record<string, (db: Database) => unknown> = {
   // @ts-expect-error
   "the hour as a date": db => db.table(Visit).select({ hour: Visit.started.trunc("hour") }),
   "a percentile out of a hundred": db => db.table(Order).select({ high: Order.price.percentile(95) }),
+
+  "a column with too many digits": db => db.createTable(model("prices", { id: int(), amount: decimal(39, 0) }, { key: "id" })),
   "digits and scale the wrong way round": db => db.table(Order).select({ price: Order.country.toDecimal(2, 12) }),
   "a slice from the end": db => db.table(Order).select({ last: Order.country.slice(-3) }),
   "a pattern with percent signs": db => db.table(Order).select({ day: Order.at.format("%Y-%m-%d") }),

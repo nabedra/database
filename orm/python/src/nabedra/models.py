@@ -6,7 +6,7 @@ import sys
 from typing import TYPE_CHECKING, ClassVar, Literal, Self, TypeVar, cast, dataclass_transform, overload
 
 from ._functions import suggest
-from ._types import PHRASES, Type, decimal_type, from_python, shown
+from ._types import PHRASES, Type, decimal_type, from_python, list_type, shown
 from ._where import _HERE, on_user_line, unknown_name
 from .columns import Column, Expression, Value, _digits, reference
 from .errors import QueryError, ValidationError
@@ -17,8 +17,10 @@ if TYPE_CHECKING:
 __all__ = ["Model", "Row", "column"]
 
 T = TypeVar("T")
-_D = TypeVar("_D", Decimal, Decimal | None)
-_N = TypeVar("_N", int, float, int | None, float | None)
+_D = TypeVar("_D", Decimal, Decimal | None, list[Decimal], list[Decimal] | None, list[Decimal | None],
+             list[Decimal | None] | None)
+_N = TypeVar("_N", int, float, int | None, float | None, list[int], list[float], list[int] | None, list[float] | None,
+             list[int | None], list[float | None], list[int | None] | None, list[float | None] | None)
 _MISSING = object()
 
 
@@ -45,11 +47,10 @@ def column(*, default: object = _MISSING, digits: int | None = None, scale: int 
 
     price: Column[Decimal] = column(digits=12, scale=2) has 12 digits, 2 of them after the point.
     year: Column[int] = column(bits=16) takes less room. An int has 64, 32, 16 or 8 bits, and a float 64 or 32.
+    On a list they are those of its items: scores: Column[list[int]] = column(bits=8).
     """
     made = _Options.__new__(_Options)
     made._fn, made._args, made._type, made._name, made._owner = "ref", (), None, None, None
-    if digits is not None or scale is not None:
-        _digits(digits, scale, "column")
     made.default, made.digits, made.scale, made.bits = default, digits, scale, bits
     return made
 
@@ -101,19 +102,7 @@ class Model(metaclass=_ModelType):
                 continue
             value = own.get(name, _MISSING)
             if isinstance(value, _Options):
-                if value.digits is not None and value.scale is not None:
-                    if kind[0].kind != "decimal":
-                        raise QueryError(f'digits= and scale= are for decimals, and "{name}" is {kind[0].wire}. '
-                                         f"Write {name}: Column[Decimal].")
-                    kind = decimal_type(value.digits, value.scale), kind[1]
-                if value.bits is not None:
-                    sized = kind[0].sized(value.bits)
-                    if sized is None:
-                        sizes = {"int": "64, 32, 16 or 8", "float": "64 or 32"}.get(kind[0].kind)
-                        raise QueryError(f'"{name}" can have {sizes} bits, not {shown(value.bits)}. '
-                                         f"Write {name}: Column[{kind[0].kind}] = column(bits=32)." if sizes else
-                                         f'bits= is for int and float, and "{name}" is {PHRASES[kind[0].kind]}. Leave it out.')
-                    kind = sized, kind[1]
+                kind = _sized(name, kind[0], value), kind[1]
                 if value.default is not _MISSING:
                     defaults[name] = value.default
             elif value is not _MISSING and not isinstance(value, Expression):
@@ -191,6 +180,38 @@ def _annotations(cls: type) -> dict[str, object]:
                                  "Import what it uses at the top of the file, outside TYPE_CHECKING.") from None
         result[name] = value
     return result
+
+
+def _sized(name: str, kind: Type, options: _Options) -> Type:
+    """The type with the digits or the bits of column(). Those of a list are for its items."""
+    if options.digits is None and options.scale is None and options.bits is None:
+        return kind
+    inner = kind
+    while inner.item is not None:
+        inner = inner.item[0]
+    made = inner
+    if options.digits is not None or options.scale is not None:
+        if inner.kind != "decimal":
+            raise QueryError(f'digits= and scale= are for decimals, and "{name}" is {kind.wire}. '
+                             f"Write {name}: Column[Decimal].")
+        try:
+            _digits(options.digits, options.scale, "column(digits=12, scale=2)")
+        except QueryError as error:
+            raise QueryError(f'The type of "{name}" isn\'t possible. {error}') from None
+        made = decimal_type(cast(int, options.digits), cast(int, options.scale))
+    if options.bits is not None:
+        sized = inner.sized(options.bits)
+        if sized is None:
+            sizes = {"int": "64, 32, 16 or 8", "float": "64 or 32"}.get(inner.kind)
+            raise QueryError(f'"{name}" can have {sizes} bits, not {shown(options.bits)}. '
+                             f"Write {name}: Column[{inner.kind}] = column(bits=32)." if sizes else
+                             f'bits= is for int and float, and "{name}" is {PHRASES[inner.kind]}. Leave it out.')
+        made = sized
+
+    def within(outer: Type) -> Type:
+        return made if outer.item is None else list_type(within(outer.item[0]), outer.item[1])
+
+    return within(kind)
 
 
 def _declared(cls: type, name: str, annotation: object) -> tuple[Type, bool] | None:

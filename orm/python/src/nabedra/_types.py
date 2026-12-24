@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+from collections.abc import Iterable
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 import json
@@ -165,10 +166,36 @@ def _as_decimal(kind: Type) -> Type:
     return kind if kind.kind == "decimal" else decimal_type(_INT_DIGITS[kind.bits], 0)
 
 
+def _bounded(whole: int, scale: int) -> Type:
+    """The decimal that holds several. Past 38 digits the ones before the point stay."""
+    scale = min(scale, MAX_DIGITS - whole)
+    return decimal_type(whole + scale, scale)
+
+
+def _either_empty(left: Type, right: Type) -> Type | None:
+    """Two lists or records of the same types, where an item can be empty if it can in one of them."""
+    if left.wire == right.wire:
+        return left
+    if left.item is not None and right.item is not None:
+        item = _either_empty(left.item[0], right.item[0])
+        return None if item is None else list_type(item, left.item[1] or right.item[1])
+    if not left.fields or [name for name, _, _ in left.fields] != [name for name, _, _ in right.fields]:
+        return None
+    fields = []
+    for (name, a, a_empty), (_, b, b_empty) in zip(left.fields, right.fields, strict=True):
+        kind = _either_empty(a, b)
+        if kind is None:
+            return None
+        fields.append((name, kind, a_empty or b_empty))
+    return record_type(tuple(fields), left.model or right.model)
+
+
 def widest(left: Type, right: Type) -> Type | None:
     """The type that holds both, or None. Whole numbers mix with decimals and floats, and those two don't mix."""
     if left.wire == right.wire:
         return left
+    if left.kind == right.kind and left.kind in ("list", "record"):
+        return _either_empty(left, right)
     kinds = {left.kind, right.kind}
     if kinds == {"int"}:
         return left if left.bits > right.bits else right
@@ -176,9 +203,19 @@ def widest(left: Type, right: Type) -> Type | None:
         return FLOAT
     if kinds == {"decimal"} or kinds == {"int", "decimal"}:
         a, b = _as_decimal(left), _as_decimal(right)
-        scale = max(a.scale, b.scale)
-        return fitted(max(a.digits - a.scale, b.digits - b.scale) + scale, scale)
+        return _bounded(max(a.digits - a.scale, b.digits - b.scale), max(a.scale, b.scale))
     return None
+
+
+def rounded(kind: Type, places: int) -> Type:
+    """What round() gives. A decimal keeps those digits after the point, and rounding up can add one before it."""
+    if kind.kind != "decimal":
+        return kind
+    whole = kind.digits - kind.scale + 1
+    if places < 0:
+        return decimal_type(min(max(whole, 1 - places), MAX_DIGITS), 0)
+    scale = min(places, kind.scale)
+    return decimal_type(min(whole + scale, MAX_DIGITS), scale)
 
 
 def arithmetic(fn: str, left: Type, right: Type) -> Type:
@@ -225,6 +262,18 @@ def timestamp_text(value: datetime) -> str:
     return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f").rjust(26, "0") + "Z"
 
 
+WHOLE_TEXT = 'Clean it first with value.encode("utf-8", "replace").decode().'
+
+
+def half_text(values: Iterable[str]) -> str | None:
+    """The first text with half of a pair of UTF-16 in it, which is no character and has no bytes in UTF-8."""
+    try:
+        "".join(values).encode()
+    except UnicodeEncodeError:
+        return next(value for value in values if any("\ud800" <= sign <= "\udfff" for sign in value))
+    return None
+
+
 def literal(value: object, near: Type | None) -> tuple[list[object], Type] | None:
     """A Python value as an expression, in the type of the column it meets. None when they don't go together."""
     wanted = None if near is None else near.kind
@@ -254,7 +303,11 @@ def literal(value: object, near: Type | None) -> tuple[list[object], Type] | Non
             raise QueryError(f"A decimal column can't hold {value}. Write a number.")
         return _decimal_literal(f"{value:f}")
     if isinstance(value, str):
-        return (["text", str(value)], TEXT) if wanted in (None, "text") else None
+        if wanted not in (None, "text"):
+            return None
+        if half_text((value,)) is not None:
+            raise QueryError(f"This text has half a character in it, which can't be sent. {WHOLE_TEXT}")
+        return ["text", str(value)], TEXT
     if isinstance(value, datetime):
         if value.tzinfo is None:
             raise QueryError(f"{value.isoformat()} has no time zone, so it could be several moments. "
