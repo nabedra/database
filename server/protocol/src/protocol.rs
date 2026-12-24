@@ -53,7 +53,9 @@ impl ErrorCode {
             Self::ValidationError | Self::UnsupportedOperation => 400,
             Self::Unauthorized => 401,
             Self::NotFound => 404,
-            Self::Conflict | Self::Interrupted => 409,
+            Self::Conflict => 409,
+            // Its own, as machines tell each other of an error by its status alone.
+            Self::Interrupted => 410,
             Self::LimitExceeded => 413,
             Self::Overloaded => 429,
             Self::StorageUnavailable | Self::SplitPublicationPending | Self::OutcomeUnknown => 503,

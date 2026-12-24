@@ -925,7 +925,9 @@ impl Machine {
         }
         let capture = match capture_request(&self.storage, fence, &body).await {
             Ok(capture) => capture,
-            Err(error) if error.code == ErrorCode::NotFound => return Ok(Answer::Refused),
+            Err(error) if matches!(error.code, ErrorCode::NotFound | ErrorCode::Interrupted) => {
+                return Ok(Answer::Refused);
+            }
             Err(error) => return Err(error),
         };
         match capture {

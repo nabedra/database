@@ -54,7 +54,7 @@ _MAX_TABLE_PAGE_SIZE = 1000
 _ERROR_STATUS = {
     'validation_error': 400, 'unsupported_operation': 400, 'unauthorized': 401,
     'not_found': 404, 'conflict': 409, 'limit_exceeded': 413, 'overloaded': 429,
-    'storage_unavailable': 503, 'outcome_unknown': 503, 'interrupted': 409,
+    'storage_unavailable': 503, 'outcome_unknown': 503, 'interrupted': 410,
 }
 _ERROR_TYPES = {
     'validation_error': ValidationError, 'unauthorized': AuthenticationError,

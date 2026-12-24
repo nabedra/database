@@ -107,7 +107,7 @@ export const errorMappings: ReadonlyMap<string, { status: number; type: typeof N
   ["overloaded", { status: 429, type: OverloadedError }],
   ["storage_unavailable", { status: 503, type: StorageError }],
   ["outcome_unknown", { status: 503, type: UnknownOutcomeError }],
-  ["interrupted", { status: 409, type: StorageError }],
+  ["interrupted", { status: 410, type: StorageError }],
 ])
 const lostRead = "The database stopped answering. Nothing was changed, so ask again"
 const lostChange = "The database stopped answering, so nobody knows whether this was done. A save() with the same job is "

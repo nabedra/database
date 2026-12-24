@@ -29,7 +29,7 @@ keeps no receipt; a change is submitted and its receipt observed. A read
 whose machine stops answering returns `storage_unavailable` with outcome `not_applied`. Persistent partition read
 failures settle with a storage error. A mutation whose result cannot be
 confirmed may return `outcome_unknown`. A mutation whose machine stopped before anything was
-changed returns `interrupted` with HTTP 409, and can be sent again with a new request ID. To follow
+changed returns `interrupted` with HTTP 410, and can be sent again with a new request ID. To follow
 work from another connection, submit through `POST /v1/requests` and retain the receipt identifiers.
 
 Requests and read snapshots live in replicated worker RAM. Individual failures

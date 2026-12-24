@@ -395,6 +395,27 @@ class World:
 
     # --- the journeys ----------------------------------------------------------------------------
 
+    def watched(self, name):
+        """Counts a table all the time on every machine while a job changes it, and ends with what was seen."""
+        stop, seen = threading.Event(), Counter()
+
+        def watch(machine):
+            db = machine.db()
+            while not stop.is_set():
+                try:
+                    seen[db.table(name).count()] += 1
+                except Exception as error:
+                    seen[type(error).__name__] += 1
+                    time.sleep(0.05)
+        watchers = [threading.Thread(target=watch, args=(machine,)) for machine in self.machines]
+        [one.start() for one in watchers]
+
+        def end():
+            stop.set()
+            [one.join() for one in watchers]
+            return seen
+        return end
+
     def jobs(self):
         rows = self.options.rows
         cases = [(size, mode) for size in (rows, rows // 10, rows // 100, rows // 10_000, 1) for mode in MODES]
@@ -415,10 +436,15 @@ class World:
                 self.proxy.after = die
                 threading.Thread(target=lambda: (began.wait(600), time.sleep(5), leader.serve()), daemon=True).start()
                 machine = next(one for one in self.machines if one is not leader)
-            if at % 2:
-                answer = self.typescript(machine, what='save', size=size, table=name, mode=mode, job='one')
-            else:
-                answer = said(lambda: question(machine.db(), rows, size).save(name, mode, job='one'))
+            held = None if mode == 'create' else self.machines[0].db().table(name).count()
+            seen = self.watched(name)
+            try:
+                if at % 2:
+                    answer = self.typescript(machine, what='save', size=size, table=name, mode=mode, job='one')
+                else:
+                    answer = said(lambda: question(machine.db(), rows, size).save(name, mode, job='one'))
+            finally:
+                seen = seen()
             self.proxy.after = None
             if dies:
                 wait_for('the machine is back', leader.ready, 180)
@@ -426,8 +452,13 @@ class World:
             written = duckdb_count(self.duck, expected(self.folder, rows, size, 'create'))
             again = said(lambda: question(self.machines[2].db(), rows, size).save(name, mode, job='one'))
             found = self.compare(name, expected(self.folder, rows, size, mode))
+            # A table that isn't there yet and a machine that is dead can't answer. Nothing else may go wrong.
+            fine = {held, found.get('rows_there')} | ({'NotFoundError'} if mode == 'create' else set())
+            fine |= {one for one in seen if isinstance(one, str)} if dies else set()
+            wrong = {str(one): times for one, times in seen.items() if one not in fine}
             self.record(f'{name}{" with a machine that dies" if dies else ""}',
-                        answer.get('rows') == again.get('rows') == written and found['equal'], **answer,
+                        answer.get('rows') == again.get('rows') == written and found['equal'] and not wrong, **answer,
+                        counted=sum(seen.values()), counted_wrong=wrong,
                         language='TypeScript' if at % 2 else 'Python', again=again, **{**found, 'rows_there': found.get('rows_there')})
 
     def long(self):
