@@ -9,6 +9,7 @@ use super::{
     },
     service::{ControlHandle, InventoryPage, OperatorPolicy},
 };
+use crate::oltp_replication::queue_access::AuthorityReader;
 use crate::{
     oltp::pool::{
         ApplyMeta, ByteClass, OltpPool, PoolIdentity, SharedResourceConfig, WorkerSharedResources,
@@ -24,7 +25,6 @@ use crate::{
 };
 use nabedra_oltp_types::queue::QueueScope;
 use nabedra_resources::config::WorkerResources;
-use crate::oltp_replication::queue_access::AuthorityReader;
 use std::{
     path::PathBuf,
     sync::{
@@ -105,7 +105,8 @@ pub struct Directory(PathBuf);
 impl Directory {
     #[doc(hidden)]
     pub fn new() -> Self {
-        let path = std::env::temp_dir().join(format!("nabedra-control-{}", nabedra_rt::ids::uuid_v4()));
+        let path =
+            std::env::temp_dir().join(format!("nabedra-control-{}", nabedra_rt::ids::uuid_v4()));
         std::fs::create_dir(&path).unwrap();
         Self(path)
     }
@@ -1203,7 +1204,13 @@ impl Consensus<ControlCommand, ControlReply> for NativeModelConsensus {
                     .resources()
                     .reserve_scratch(ByteClass::Progress, 4096)?,
             );
-            Ok(crate::oltp_replication::authority::consensus::owned_applied(position, decode(result.as_ref())?, owner))
+            Ok(
+                crate::oltp_replication::authority::consensus::owned_applied(
+                    position,
+                    decode(result.as_ref())?,
+                    owner,
+                ),
+            )
         })
     }
     fn ensure_linearizable(&self) -> ConsensusFuture<'_, ReadBarrier> {
@@ -1519,7 +1526,11 @@ async fn u02_control_administration_rejects_worker_lane_and_unpinned_certificate
     );
     assert!(
         handle
-            .initialize(&wrong_lane, nabedra_rt::ids::uuid_v4(), nabedra_rt::ids::uuid_v4())
+            .initialize(
+                &wrong_lane,
+                nabedra_rt::ids::uuid_v4(),
+                nabedra_rt::ids::uuid_v4()
+            )
             .await
             .is_err()
     );
@@ -1532,13 +1543,22 @@ async fn u02_control_administration_rejects_worker_lane_and_unpinned_certificate
     );
     assert!(
         handle
-            .initialize(&unknown, nabedra_rt::ids::uuid_v4(), nabedra_rt::ids::uuid_v4())
+            .initialize(
+                &unknown,
+                nabedra_rt::ids::uuid_v4(),
+                nabedra_rt::ids::uuid_v4()
+            )
             .await
             .is_err()
     );
     assert_eq!(model.next.load(Ordering::Acquire), 0);
-    let allowed =
-        AuthenticatedSession::for_test(local, remote, scope, Purpose::Authority, nabedra_rt::ids::uuid_v4());
+    let allowed = AuthenticatedSession::for_test(
+        local,
+        remote,
+        scope,
+        Purpose::Authority,
+        nabedra_rt::ids::uuid_v4(),
+    );
     let id = nabedra_rt::ids::uuid_v4();
     let run = nabedra_rt::ids::uuid_v4();
     let first = handle.initialize(&allowed, id, run).await.unwrap();
@@ -1736,7 +1756,10 @@ async fn o16_repeated_initial_proposals_replay_one_application() {
         authorization: authorization(),
     };
     let first = fixture.apply(initialize.clone()).await;
-    assert!(matches!(first, ControlReply::Initialized { .. }), "{first:?}");
+    assert!(
+        matches!(first, ControlReply::Initialized { .. }),
+        "{first:?}"
+    );
     let before = control_dump(&fixture.machine).await;
     assert_eq!(fixture.apply(initialize.clone()).await, first);
     let after = control_dump(&fixture.machine).await;
@@ -1746,7 +1769,11 @@ async fn o16_repeated_initial_proposals_replay_one_application() {
         .map(|(key, _)| String::from_utf8_lossy(key).into_owned())
         .collect();
     println!("keys changed by the duplicate Initialize: {changed:?}");
-    assert_eq!(before.len(), after.len(), "duplicate Initialize added keys: {changed:?}");
+    assert_eq!(
+        before.len(),
+        after.len(),
+        "duplicate Initialize added keys: {changed:?}"
+    );
 
     let next = worker(fixture.base + 1);
     let enroll = ControlCommand::Enroll {
@@ -1757,7 +1784,10 @@ async fn o16_repeated_initial_proposals_replay_one_application() {
         previous_process: None,
     };
     let enrolled = fixture.apply(enroll.clone()).await;
-    assert_eq!(enrolled, ControlReply::Enrolled(WorkerIdentity::from(&next)));
+    assert_eq!(
+        enrolled,
+        ControlReply::Enrolled(WorkerIdentity::from(&next))
+    );
     let revision = fixture.state().await.enrollment_revision;
     let before = control_dump(&fixture.machine).await;
     assert_eq!(fixture.apply(enroll.clone()).await, enrolled);
@@ -1765,7 +1795,9 @@ async fn o16_repeated_initial_proposals_replay_one_application() {
     let after = control_dump(&fixture.machine).await;
     assert_eq!(before.len(), after.len());
 
-    let ControlCommand::Enroll { operation_id, .. } = enroll else { unreachable!() };
+    let ControlCommand::Enroll { operation_id, .. } = enroll else {
+        unreachable!()
+    };
     let other = ControlCommand::Enroll {
         operation_id,
         expected: None,

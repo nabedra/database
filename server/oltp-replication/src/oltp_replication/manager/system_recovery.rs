@@ -60,7 +60,10 @@ enum Request {
         retained: bool,
     },
     Mount(ReplacementMountProof),
-    Reconcile { id: Uuid, group: Uuid },
+    Reconcile {
+        id: Uuid,
+        group: Uuid,
+    },
 }
 
 pub(super) type PositionFuture<'a> =
@@ -590,8 +593,14 @@ impl QuorumEndpoint {
                 database: control.identity().database.clone(),
             };
             let lost = record.intent.previous;
-            match (self.probe_queue_peer)(&self.manager, control.identity(), lost, scope, state.ready)
-                .await?
+            match (self.probe_queue_peer)(
+                &self.manager,
+                control.identity(),
+                lost,
+                scope,
+                state.ready,
+            )
+            .await?
             {
                 PeerReachability::Unreachable => {}
                 PeerReachability::Reachable => return Err(reachable()),

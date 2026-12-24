@@ -123,7 +123,14 @@ impl Run {
 
     /// Goes on with the removal for some hours.
     async fn hours(&mut self, hours: u64) {
-        remove(&self.bucket, self.engine.storage(), &mut self.unused, &mut self.ahead, hours).await;
+        remove(
+            &self.bucket,
+            self.engine.storage(),
+            &mut self.unused,
+            &mut self.ahead,
+            hours,
+        )
+        .await;
     }
 
     /// A write that takes hours to show what it wrote, while the removal goes on.
@@ -142,7 +149,14 @@ impl Run {
                 }
                 nabedra_rt::time::sleep(std::time::Duration::from_millis(1)).await;
             }
-            remove(&self.bucket, self.engine.storage(), &mut unused, &mut ahead, hours).await;
+            remove(
+                &self.bucket,
+                self.engine.storage(),
+                &mut unused,
+                &mut ahead,
+                hours,
+            )
+            .await;
             gate.add_permits(1_000);
         };
         let _ = tokio::join!(write, removal);
@@ -298,6 +312,20 @@ async fn run(seed: u64, kind: Kind, build: Build) -> (u64, usize) {
                     .release_reader_pin(id, pin.pin_id())
                     .await
                     .unwrap();
+            }
+            // An empty table wants the page again that it had when it was empty before, and that page is
+            // old enough to be removed.
+            15 if seed % 4 == 1 => {
+                run.bucket.clear_faults();
+                let empty = json!({"plan": nothing(), "name": "t", "mode": "replace", "job": null});
+                run.send("query.save", empty.clone()).await.unwrap();
+                run.hours(19).await;
+                let append = json!({"plan": plan(run.next), "name": "t", "mode": "append",
+                    "job": null});
+                run.next += 1;
+                run.send("query.save", append).await.unwrap();
+                new.clear();
+                run.slowly(id, "query.save", empty, 4).await;
             }
             16 if step % 3 == 0 => {
                 let empty = json!({"plan": nothing(), "name": "t", "mode": "replace", "job": null});

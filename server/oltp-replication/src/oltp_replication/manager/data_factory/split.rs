@@ -340,10 +340,7 @@ impl SplitClient {
         self.decode(reply).await.map(|(value, _owner)| value)
     }
     #[doc(hidden)]
-    pub async fn job(
-        &self,
-        split_id: Uuid,
-    ) -> Result<Option<OwnedSplitAttempt>, ProtocolError> {
+    pub async fn job(&self, split_id: Uuid) -> Result<Option<OwnedSplitAttempt>, ProtocolError> {
         let (reply, _) = self
             .route(&self.timestamps, Operation::Job, &split_id)
             .await?;
@@ -416,7 +413,10 @@ impl SplitClient {
                 .map(|voter| voter.member.clone())
                 .collect::<Vec<_>>()
         } else {
-            self.data.initial_voters(control, &self.control).await?.into_inner()
+            self.data
+                .initial_voters(control, &self.control)
+                .await?
+                .into_inner()
         };
         let exact_worker = |reply: &ReceivedReply, index: usize| {
             placement.is_none_or(|placement| {
@@ -514,10 +514,7 @@ impl SplitClient {
             .await
     }
     #[doc(hidden)]
-    pub async fn progress(
-        &self,
-        child: &SplitBinding,
-    ) -> Result<SplitCursor, ProtocolError> {
+    pub async fn progress(&self, child: &SplitBinding) -> Result<SplitCursor, ProtocolError> {
         self.typed(&child.target, Operation::Progress, &child_request(child))
             .await
     }

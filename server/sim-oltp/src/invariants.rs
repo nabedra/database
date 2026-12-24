@@ -295,7 +295,10 @@ impl Invariants {
         if let Some(ledgers) = ledgers {
             checks.ledger_baseline.insert(worker, ledgers);
         }
-        let incarnation = checks.probes.as_ref().map(|probes| probes.incarnation(worker));
+        let incarnation = checks
+            .probes
+            .as_ref()
+            .map(|probes| probes.incarnation(worker));
         if let Some(incarnation) = incarnation {
             checks.baseline_incarnation.insert(worker, incarnation);
         }
@@ -419,7 +422,10 @@ impl Invariants {
         // The public decode gauge counts cached routes too: compare it without them.
         let routes = (
             ledgers.as_ref().map_or(0, route_cache_bytes),
-            checks.ledger_baseline.get(&worker).map_or(0, route_cache_bytes),
+            checks
+                .ledger_baseline
+                .get(&worker)
+                .map_or(0, route_cache_bytes),
         );
         match (
             checks.resources.get(&worker),
@@ -455,7 +461,11 @@ impl Invariants {
     /// is charged [`POOL_OVERHEAD_BYTES`] to the scheduler, which ResourceBaseline then
     /// expects on top of the baseline, exactly.
     pub(crate) fn pools_added(&self, worker: u64, pools: u64) {
-        self.checks.lock().unwrap().added_pools.insert(worker, pools);
+        self.checks
+            .lock()
+            .unwrap()
+            .added_pools
+            .insert(worker, pools);
     }
 
     /// Declares that `worker` led a range whose replica a move removed, so that a scratch
@@ -628,7 +638,9 @@ pub(crate) fn without_route_cache(ledgers: &Ledgers) -> Result<Ledgers, String> 
     }
     for ledger in HOLD_ROUTES {
         let Some(held) = rest.get_mut(&(ledger, None)) else {
-            return Err(format!("the route cache holds {routes} B and no {ledger:?} is reported"));
+            return Err(format!(
+                "the route cache holds {routes} B and no {ledger:?} is reported"
+            ));
         };
         *held = held.checked_sub(routes).ok_or_else(|| {
             format!("the route cache holds {routes} B, more than all of {ledger:?} {held}")
@@ -695,7 +707,9 @@ impl Checks {
         if pools > 0 {
             let charge = pools * POOL_OVERHEAD_BYTES;
             let Some(held) = now.get_mut(&(Ledger::SchedulerBytes, None)) else {
-                return vec![format!("{pools} added pools and no SchedulerBytes reported")];
+                return vec![format!(
+                    "{pools} added pools and no SchedulerBytes reported"
+                )];
             };
             let Some(rest) = held.checked_sub(charge) else {
                 return vec![format!(

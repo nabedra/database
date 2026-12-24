@@ -268,7 +268,8 @@ impl Inner {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .is_some_and(|until| nabedra_rt::time::now_std() < until);
             if !skip {
-                match nabedra_rt::time::timeout(self.local_deadline, local.allocate_direct(count)).await
+                match nabedra_rt::time::timeout(self.local_deadline, local.allocate_direct(count))
+                    .await
                 {
                     Ok(Ok(range)) => {
                         nabedra_resources::perf_stage!("ts.client.local_answered")

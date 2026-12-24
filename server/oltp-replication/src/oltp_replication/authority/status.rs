@@ -11,26 +11,40 @@ use crate::{
 use nabedra_oltp_types::authority::{SettlementProof, StatusDecisionProof, metadata_digest};
 use serde::{Deserialize, Serialize};
 
-pub(crate) use nabedra_oltp_types::authority::{SealedSettlement, SealedStatusDecision, SettlementStatement};
 #[doc(hidden)]
 pub use nabedra_oltp_types::authority::MutationOutcome;
+pub(crate) use nabedra_oltp_types::authority::{
+    SealedSettlement, SealedStatusDecision, SettlementStatement,
+};
 #[doc(hidden)]
 pub mod identity;
 mod routing;
 mod service;
-pub(crate) use identity::{ArchiveCursor, CommittedArchivePage, IdentityArchiveCursor, IdentityArchivePage, StatusArchiveCutStatement, VerifiedStatusArchiveCut};
-#[doc(hidden)]
-pub use nabedra_oltp_types::authority::ArchivedDecision;
 #[allow(unused_imports)]
 pub(crate) use identity::ArchivedIdentity;
 #[doc(hidden)]
-pub use nabedra_oltp_types::authority::ArchivedIdentityDisposition;
-pub(crate) use identity::{ManifestDraft, ManifestInventoryPage, RetirementCertificate, ScopedTerminalReceipt, SealedAdmissionRejection};
-#[doc(hidden)]
-pub use identity::{IdentityLookup, IdentityReservation, RejectedIdentity, RequestKind, ScopedAdmission, StatusCommand, StatusFault, StatusHandle, StatusMachine, StatusReply, TerminalIdentity, TransactionInspection, VerifiedAdmissionRejection, VerifiedTerminalRetirement};
-pub(crate) use identity::transaction::timestamp_point::{TimestampDecisionLocator, TimestampPointManifest, projection::TimestampPointProjection};
-#[doc(hidden)]
 pub use identity::transaction::timestamp_point::{LocatedTimestampManifest, TimestampPointHome};
+pub(crate) use identity::transaction::timestamp_point::{
+    TimestampDecisionLocator, TimestampPointManifest, projection::TimestampPointProjection,
+};
+pub(crate) use identity::{
+    ArchiveCursor, CommittedArchivePage, IdentityArchiveCursor, IdentityArchivePage,
+    StatusArchiveCutStatement, VerifiedStatusArchiveCut,
+};
+#[doc(hidden)]
+pub use identity::{
+    IdentityLookup, IdentityReservation, RejectedIdentity, RequestKind, ScopedAdmission,
+    StatusCommand, StatusFault, StatusHandle, StatusMachine, StatusReply, TerminalIdentity,
+    TransactionInspection, VerifiedAdmissionRejection, VerifiedTerminalRetirement,
+};
+pub(crate) use identity::{
+    ManifestDraft, ManifestInventoryPage, RetirementCertificate, ScopedTerminalReceipt,
+    SealedAdmissionRejection,
+};
+#[doc(hidden)]
+pub use nabedra_oltp_types::authority::ArchivedDecision;
+#[doc(hidden)]
+pub use nabedra_oltp_types::authority::ArchivedIdentityDisposition;
 #[allow(unused_imports)]
 #[doc(hidden)]
 pub use nabedra_oltp_types::authority::TimestampPointBinding;

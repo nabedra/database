@@ -2,7 +2,6 @@
 //! and commit hints, and the purge/snapshot durability boundary. NS7: the Raft
 //! log on journal values at pool level (NS13, NS04 relocation crashes, write
 //! amplification).
-use nabedra_resources::config::WorkerResources;
 use super::*;
 use crate::{
     oltp::pool::{
@@ -18,6 +17,7 @@ use crate::{
     },
 };
 use nabedra_kv::fs::{FaultFs, Fs};
+use nabedra_resources::config::WorkerResources;
 use openraft::{
     RaftLogReader,
     entry::RaftEntry,

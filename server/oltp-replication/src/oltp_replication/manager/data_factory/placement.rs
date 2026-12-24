@@ -57,10 +57,7 @@ impl ReplicaPlacement {
     }
 
     #[doc(hidden)]
-    pub async fn route(
-        &self,
-        group: &GroupIdentity,
-    ) -> Result<ReplicaRoutes, ProtocolError> {
+    pub async fn route(&self, group: &GroupIdentity) -> Result<ReplicaRoutes, ProtocolError> {
         if !matches!(group.kind, GroupKind::Data { .. }) {
             return Err(invalid());
         }
@@ -259,7 +256,11 @@ impl ReplicaPlacement {
             phase: ReplicaMovePhase::Claimed,
         };
         if remote_source {
-            let (source, domains) = self.factory.control.replica_source_binding(plan.clone()).await?;
+            let (source, domains) = self
+                .factory
+                .control
+                .replica_source_binding(plan.clone())
+                .await?;
             plan.remote_source = Some(source);
             plan.failure_domains = Some(domains);
         }
@@ -412,7 +413,8 @@ impl ReplicaPlacement {
                 self.remote_retirement(&plan).await?
             };
             catalog.release(&plan).await?;
-            self.factory.control
+            self.factory
+                .control
                 .acknowledge_replica_retired_remote(permit, operation, &retired)
                 .await?
         } else {
@@ -420,7 +422,8 @@ impl ReplicaPlacement {
                 Some(observation) => observation,
                 None => self.quorum(&plan).await?,
             };
-            self.retire_local(permit, catalog, &plan, observation, operation).await?
+            self.retire_local(permit, catalog, &plan, observation, operation)
+                .await?
         };
         let (_, reply, _owner) = applied.into_parts()?;
         if !matches!(reply, ControlReply::GroupRetirement { generation, remaining: 0 } if generation == plan.id)
@@ -599,22 +602,22 @@ impl ReplicaPlacement {
         plan: &ReplicaMove,
         node: u64,
     ) -> Result<GroupMembershipObservation, ProtocolError> {
-        let target_applied = |minimum| -> Pin<
-            Box<dyn Future<Output = Result<(), ProtocolError>> + Send + '_>,
-        > {
-            Box::pin(async move {
-                self.remote_action::<()>(plan, remote::Action::LearnerApplied { minimum })
-                    .await?;
-                Ok(())
-            })
-        };
+        let target_applied =
+            |minimum| -> Pin<Box<dyn Future<Output = Result<(), ProtocolError>> + Send + '_>> {
+                Box::pin(async move {
+                    self.remote_action::<()>(plan, remote::Action::LearnerApplied { minimum })
+                        .await?;
+                    Ok(())
+                })
+            };
         let target_applied: &PlacementCatchUp<'_> = &target_applied;
         native_vote(
             &self.factory.manager,
             plan,
             node,
             plan.remote_target().then_some(target_applied),
-        ).await
+        )
+        .await
     }
 
     fn parse(
@@ -710,7 +713,10 @@ async fn native_vote(
     target_applied: Option<&PlacementCatchUp<'_>>,
 ) -> Result<GroupMembershipObservation, ProtocolError> {
     let local = manager.client().local_identity();
-    let member = plan.old.iter().chain(&plan.next)
+    let member = plan
+        .old
+        .iter()
+        .chain(&plan.next)
         .find(|member| member.node_id == node && member.worker_id == local.worker_id)
         .ok_or_else(unauthorized)?;
     let running = manager.hosted_data(&plan.request.group, node)?;
@@ -719,18 +725,24 @@ async fn native_vote(
     }
     match plan.phase {
         ReplicaMovePhase::Moving if member != &plan.request.target => {
-            running.reconcile_voter_replacement(
-                &plan.old, &plan.next, &plan.request.target, plan.request.remove_node, target_applied,
-                // The source replica retires after applying the final membership.
-                true,
-            ).await
+            running
+                .reconcile_voter_replacement(
+                    &plan.old,
+                    &plan.next,
+                    &plan.request.target,
+                    plan.request.remove_node,
+                    target_applied,
+                    // The source replica retires after applying the final membership.
+                    true,
+                )
+                .await
         }
         ReplicaMovePhase::Moving | ReplicaMovePhase::Published { .. } => {
             running.observe_stable_membership().await
         }
-        ReplicaMovePhase::Claimed | ReplicaMovePhase::Retired { .. } | ReplicaMovePhase::Cancelled => {
-            Err(conflict())
-        }
+        ReplicaMovePhase::Claimed
+        | ReplicaMovePhase::Retired { .. }
+        | ReplicaMovePhase::Cancelled => Err(conflict()),
     }
 }
 
@@ -780,7 +792,8 @@ fn conflict() -> ProtocolError {
 #[cfg(any(test, feature = "test-hooks"))]
 fn elect_move_source(request: uuid::Uuid) -> bool {
     std::env::var_os("NABEDRA_OLTP_TEST_BARRIER_DIR").is_some_and(|directory| {
-        let trigger = std::path::PathBuf::from(directory).join(format!("move-elect-source-{request}"));
+        let trigger =
+            std::path::PathBuf::from(directory).join(format!("move-elect-source-{request}"));
         std::fs::remove_file(trigger).is_ok()
     })
 }

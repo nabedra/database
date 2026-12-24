@@ -402,7 +402,9 @@ impl DamageScheduler {
         }
         let after = *self.after.lock().map_err(|_| unavailable())?;
         let (records, done) = self.control.group_damage_page(after, 64).await?;
-        let next = records.last().map(|record| (record.report.group.group_id, record.report.replica.node_id));
+        let next = records
+            .last()
+            .map(|record| (record.report.group.group_id, record.report.replica.node_id));
         for record in records {
             if record.pending() && matches!(record.report.group.kind, GroupKind::Data { .. }) {
                 self.start(record);
@@ -414,14 +416,11 @@ impl DamageScheduler {
 
     fn start(self: &Arc<Self>, record: GroupDamageRecord) {
         let key = (record.report.group.group_id, record.report.replica.node_id);
-        if !self
-            .running
-            .lock()
-            .is_ok_and(|mut running| {
-                running.len() < crate::oltp_replication::authority::control::MAX_ACTIVE_DAMAGE_REPLACEMENTS
-                    && running.insert(key)
-            })
-        {
+        if !self.running.lock().is_ok_and(|mut running| {
+            running.len()
+                < crate::oltp_replication::authority::control::MAX_ACTIVE_DAMAGE_REPLACEMENTS
+                && running.insert(key)
+        }) {
             return;
         }
         let scheduler = self.clone();

@@ -1,10 +1,7 @@
 use super::*;
 use crate::{
     oltp::{
-        mvcc::{
-            CanonicalJson,
-            store::ParticipantHandle,
-        },
+        mvcc::{CanonicalJson, store::ParticipantHandle},
         pool::{ChargedBytes, ScratchLease, WorkerSharedResources},
     },
     oltp_replication::{
@@ -164,7 +161,8 @@ impl StatusService for PartitionedStatus {
         request_id: Uuid,
         digest: Option<Digest>,
     ) -> ConsensusFuture<'a, Option<ScopedTerminalReceipt>> {
-        self.request(request_id).retired_scoped_receipt(run, request_id, digest)
+        self.request(request_id)
+            .retired_scoped_receipt(run, request_id, digest)
     }
     fn prior_scoped_receipt<'a>(
         &'a self,
@@ -172,7 +170,8 @@ impl StatusService for PartitionedStatus {
         request_id: Uuid,
         digest: Option<Digest>,
     ) -> ConsensusFuture<'a, Option<IdentityLookup>> {
-        self.request(request_id).prior_scoped_receipt(run, request_id, digest)
+        self.request(request_id)
+            .prior_scoped_receipt(run, request_id, digest)
     }
     fn scoped_terminal_receipt<'a>(
         &'a self,
@@ -180,7 +179,8 @@ impl StatusService for PartitionedStatus {
         request_id: Uuid,
         digest: Option<Digest>,
     ) -> ConsensusFuture<'a, Option<ScopedTerminalReceipt>> {
-        self.request(request_id).scoped_terminal_receipt(placement, request_id, digest)
+        self.request(request_id)
+            .scoped_terminal_receipt(placement, request_id, digest)
     }
     fn lookup_identity_for_scoped<'a>(
         &'a self,
@@ -300,7 +300,8 @@ impl StatusService for PartitionedStatus {
         authority: Authority,
         point: TimestampPointManifest,
     ) -> ConsensusFuture<'a, ManifestRef> {
-        self.request(point.binding.txn.request_id).install_timestamp_point(authority, point)
+        self.request(point.binding.txn.request_id)
+            .install_timestamp_point(authority, point)
     }
     fn timestamp_point_home<'a>(
         &'a self,
@@ -308,21 +309,24 @@ impl StatusService for PartitionedStatus {
         request_id: Uuid,
         digest: Digest,
     ) -> ConsensusFuture<'a, TimestampPointHome> {
-        self.request(request_id).timestamp_point_home(authority, request_id, digest)
+        self.request(request_id)
+            .timestamp_point_home(authority, request_id, digest)
     }
     fn timestamp_point_projection<'a>(
         &'a self,
         authority: Authority,
         locator: &'a TimestampDecisionLocator,
     ) -> ConsensusFuture<'a, Option<(TimestampPointProjection, Arc<ScratchLease>)>> {
-        self.request(locator.binding.txn.request_id).timestamp_point_projection(authority, locator)
+        self.request(locator.binding.txn.request_id)
+            .timestamp_point_projection(authority, locator)
     }
     fn project_timestamp_point<'a>(
         &'a self,
         authority: Authority,
         locator: &'a TimestampDecisionLocator,
     ) -> ConsensusFuture<'a, (TimestampPointProjection, Arc<ScratchLease>)> {
-        self.request(locator.binding.txn.request_id).project_timestamp_point(authority, locator)
+        self.request(locator.binding.txn.request_id)
+            .project_timestamp_point(authority, locator)
     }
     fn try_install_point_manifest<'a>(
         &'a self,

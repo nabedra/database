@@ -241,10 +241,7 @@ impl<B: ObjectStore> IndexStore<'_, B> {
         }
     }
 
-    async fn write_page(
-        &self,
-        page: Page,
-    ) -> Result<Child, StorageError> {
+    async fn write_page(&self, page: Page) -> Result<Child, StorageError> {
         let totals = page.summarize(self, true).await?;
         let lower = page.lower().clone();
         let bytes = page.encode()?;
@@ -280,10 +277,7 @@ impl<B: ObjectStore> IndexStore<'_, B> {
         }
     }
 
-    async fn write_branches(
-        &self,
-        children: Vec<Child>,
-    ) -> Result<Vec<Child>, StorageError> {
+    async fn write_branches(&self, children: Vec<Child>) -> Result<Vec<Child>, StorageError> {
         if children.is_empty() {
             return Ok(Vec::new());
         }
@@ -649,10 +643,7 @@ impl<B: ObjectStore> Rewrite<'_, '_, B> {
         Ok(true)
     }
 
-    async fn leaves(
-        &mut self,
-        entries: &[Leaf],
-    ) -> Result<Vec<Child>, StorageError> {
+    async fn leaves(&mut self, entries: &[Leaf]) -> Result<Vec<Child>, StorageError> {
         let mut first = None;
         let mut end = 0;
         for (index, entry) in entries.iter().enumerate() {

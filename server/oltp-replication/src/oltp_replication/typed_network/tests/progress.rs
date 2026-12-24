@@ -97,7 +97,9 @@ struct Worker {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn c07_m02_o05_o06_o11_o22_mtls_data_and_catalog_raft_progress_during_bulk_pressure() {
     timeout(Duration::from_secs(75), async {
-        let dir = Temporary(std::env::temp_dir().join(format!("raft-progress-{}", nabedra_rt::ids::uuid_v4())));
+        let dir = Temporary(
+            std::env::temp_dir().join(format!("raft-progress-{}", nabedra_rt::ids::uuid_v4())),
+        );
         std::fs::create_dir(&dir.0).unwrap();
         let tls = tls::certificates(&dir.0, 2);
         let cluster = nabedra_rt::ids::uuid_v4();

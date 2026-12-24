@@ -61,9 +61,7 @@ type Routes = std::sync::Weak<Mutex<BTreeMap<uuid::Uuid, GroupRoutes>>>;
 
 impl HostedGroupManager {
     #[doc(hidden)]
-    pub fn raft_health(
-        &self,
-    ) -> crate::oltp_replication::hosted::transient::RaftHealthSnapshot {
+    pub fn raft_health(&self) -> crate::oltp_replication::hosted::transient::RaftHealthSnapshot {
         self.health.snapshot()
     }
     pub(super) fn supervise<C, M>(&self, running: &Managed<C, M>, node: u64)

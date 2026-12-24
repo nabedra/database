@@ -1739,10 +1739,8 @@ async fn saturated_head_revision_preserves_commits_replay_and_fencing() {
     assert_eq!(base.decision_head(), base_decision);
     assert_ne!(base.head.publication_nonce, base_nonce);
     // Readers that came and went change nothing for a write. Another write does.
-    assert!(
-        matches!(pre_pin.publish(&store, budget()).await.unwrap(),
-        PublicationOutcome::Terminal(d) if d.parent == base_decision && d.revision == u64::MAX)
-    );
+    assert!(matches!(pre_pin.publish(&store, budget()).await.unwrap(),
+        PublicationOutcome::Terminal(d) if d.parent == base_decision && d.revision == u64::MAX));
     assert_eq!(
         too_late.publish(&store, budget()).await.unwrap(),
         PublicationOutcome::NeedsRecompute

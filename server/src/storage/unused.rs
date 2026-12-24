@@ -6,8 +6,7 @@
 //! It goes if no head and no reader names it, and still none does a while later, when readers that
 //! started before are done. No name is ever used again (`never_again`), so none comes back.
 use super::{
-    ObjectKey, ObjectStore, ObjectVersion, Storage, StorageError, TableHeadState,
-    VersionCursor,
+    ObjectKey, ObjectStore, ObjectVersion, Storage, StorageError, TableHeadState, VersionCursor,
     listing::{MAX_LIST_PAGE, TABLES_PREFIX, validate_version_page},
 };
 use std::collections::{BTreeMap, HashSet};
@@ -232,7 +231,11 @@ async fn named<B: ObjectStore>(storage: &Storage<B>, table: Uuid) -> Result<Name
     let passing = snapshots.len() > 1;
     for snapshot in snapshots {
         for list in &snapshot.loaded {
-            files.insert(ObjectKey::loaded_files(table, list.list.as_bytes()).as_str().into());
+            files.insert(
+                ObjectKey::loaded_files(table, list.list.as_bytes())
+                    .as_str()
+                    .into(),
+            );
         }
         storage
             .name_index_objects(table, &snapshot.index, &mut files)

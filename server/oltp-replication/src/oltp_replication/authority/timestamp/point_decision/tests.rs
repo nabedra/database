@@ -1,5 +1,4 @@
 use super::super::tests::{Fixture, ready, worker};
-use nabedra_oltp_types::queue::OriginalAuthorization;
 use super::*;
 use crate::{
     oltp::{
@@ -26,6 +25,7 @@ use crate::{
         owned::serialized_digest,
     },
 };
+use nabedra_oltp_types::queue::OriginalAuthorization;
 
 // Apply real log entries locally and model only the Raft read barrier.
 struct AppliedBarrier(AppliedPosition);
@@ -587,8 +587,5 @@ async fn o10_o15_r04_r05_native_point_cold_projection_keeps_first_positions() {
         .lookup_identity(request.request_id, Some(Digest::from_bytes([9; 32])))
         .await
         .unwrap_err();
-    assert_eq!(
-        conflict,
-        nabedra_protocol::QueueError::Conflict.protocol()
-    );
+    assert_eq!(conflict, nabedra_protocol::QueueError::Conflict.protocol());
 }

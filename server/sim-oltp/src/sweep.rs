@@ -590,10 +590,9 @@ pub fn run(command: Command) -> Result<bool, Box<dyn Error>> {
     // The seeded defects run on the first seed of the range. Their clean twin is that seed
     // unmodified, so they need it clean and replayed, not every other seed of the sweep: one
     // red seed elsewhere (an open record) must not leave the detectors unchecked (SIM-8).
-    let twin_clean = report
-        .seeds
-        .iter()
-        .any(|seed| seed.seed == config.first && seed.passed && seed.replayed && seed.deterministic);
+    let twin_clean = report.seeds.iter().any(|seed| {
+        seed.seed == config.first && seed.passed && seed.replayed && seed.deterministic
+    });
     if test_defects && twin_clean {
         for defect in [Defect::LostWrite, Defect::StaleRead] {
             let tested = test_defect(&config, defect)?;
@@ -1098,7 +1097,12 @@ fn claim_from(
             Some(needs) => needs
                 .iter()
                 .find(|need| !need.iter().any(|name| met(name)))
-                .map(|need| format!("not claimed: {} did not run in this range", need.join(" or "))),
+                .map(|need| {
+                    format!(
+                        "not claimed: {} did not run in this range",
+                        need.join(" or ")
+                    )
+                }),
         };
         match missing {
             None => claimed.push(guarantee),
@@ -1183,11 +1187,16 @@ mod tests {
         let ran = BTreeMap::from([(DEDUP_UNIQUE, 3), (NOT_APPLIED_NEVER_COMMITTED, 0)]);
         // A failed assertion executed: its guarantee was checked, and the record fails.
         let assertions = BTreeMap::from([("linearizability and keyed dedup", false)]);
-        let listed = ["OLTP-G02", "OLTP-G03", "OLTP-G99"].map(str::to_owned).to_vec();
+        let listed = ["OLTP-G02", "OLTP-G03", "OLTP-G99"]
+            .map(str::to_owned)
+            .to_vec();
         let (claimed, unclaimed) = claim_from(listed.clone(), &ran, &assertions);
         assert_eq!(claimed, ["OLTP-G02"]);
         let why: BTreeMap<_, _> = unclaimed.into_iter().collect();
-        assert!(why["OLTP-G03"].contains(NOT_APPLIED_NEVER_COMMITTED), "{why:?}");
+        assert!(
+            why["OLTP-G03"].contains(NOT_APPLIED_NEVER_COMMITTED),
+            "{why:?}"
+        );
         assert!(why["OLTP-G99"].contains("no rule"), "{why:?}");
         // Nothing ran: nothing is claimed.
         let (claimed, unclaimed) = claim_from(listed, &BTreeMap::new(), &BTreeMap::new());

@@ -222,7 +222,11 @@ impl Repository for S3Repository {
                         // the exact GET its own bounded deadline. Missing or
                         // unreadable objects leave this attempt uncertain.
                         let existing = repository
-                            .get_inner(name, limit, nabedra_rt::time::now() + Duration::from_secs(30))
+                            .get_inner(
+                                name,
+                                limit,
+                                nabedra_rt::time::now() + Duration::from_secs(30),
+                            )
                             .await?;
                         if existing.len() != length || hash(existing.as_ref()) != expected {
                             return Err(conflict());
@@ -257,7 +261,11 @@ impl Repository for S3Repository {
             nabedra_rt::task::spawn(async move {
                 let _slot = slot;
                 repository
-                    .get_inner(name, limit, nabedra_rt::time::now() + Duration::from_secs(30))
+                    .get_inner(
+                        name,
+                        limit,
+                        nabedra_rt::time::now() + Duration::from_secs(30),
+                    )
                     .await
             })
             .await

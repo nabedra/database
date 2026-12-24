@@ -941,5 +941,4 @@ mod tests {
             assert_eq!(cuts(&world).0, 3);
         });
     }
-
 }
