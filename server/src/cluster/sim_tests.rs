@@ -1813,10 +1813,11 @@ impl Client {
 
 /// A plan that gives all the rows of these tables.
 fn all_rows(tables: &[Uuid]) -> Value {
+    let from = |table: &Uuid| json!({"table": table, "columns": ["id"]});
     let more = tables[1..]
         .iter()
-        .map(|table| json!({"do": "union", "with": {"from": {"table": table}, "steps": []}}));
-    json!({"version": nabedra_protocol::plan::PLAN_VERSION, "from": {"table": tables[0]},
+        .map(|table| json!({"do": "union", "with": {"from": from(table), "steps": []}}));
+    json!({"version": nabedra_protocol::plan::PLAN_VERSION, "from": from(&tables[0]),
         "steps": more.collect::<Vec<_>>()})
 }
 
