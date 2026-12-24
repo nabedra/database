@@ -19,8 +19,8 @@ import queries
 # program for each. A failure that neither has is listed one by one.
 TOTAL_DOES_NOT_FIT = r"the result of (sum|avg|stddev|variance|correlation) does not fit its type"
 CAUSES = (
-    ("over-nan-panic", lambda f: 'float("nan")' in f["orm"] and "over" in f["orm"]
-     and any(said in f["why"] for said in ("request actor ended", "cluster exchange failed"))),
+    ("nan-literal", lambda f: 'float("nan")' in f["orm"] and any(said in f["why"] for said in (
+        "request actor ended", "cluster exchange failed", "is next to a total and is neither"))),
     ("round-keeps-decimal-type", lambda f: ".round(" in f["orm"] and "a decimal has more than" in f["why"]),
     ("list-nullability-refused", lambda f: "Compare columns of one type" in f["why"]
      or "a list, here and" in f["why"]),
@@ -36,11 +36,17 @@ CAUSES = (
 EXACT = "no difference: our float total is the exact one and a reference's is not"
 RANKS = "the check's mistake: PySpark numbers rows with 32 bits, fixed by a cast to 64"
 TRACED = {
-    **dict.fromkeys([(18, 140), (21, 236), (69, 196), (101, 147), (134, 25), (153, 124), (153, 229), (166, 168),
-                     (166, 220), (171, 95), (192, 73), (196, 142)], EXACT),
-    **dict.fromkeys([(134, 8), (151, 234)], RANKS),
+    **dict.fromkeys([(18, 140), (21, 236), (49, 247), (69, 196), (101, 147), (134, 25), (141, 118), (153, 124),
+                     (153, 229), (166, 168), (166, 220), (171, 95), (192, 73), (196, 142)], EXACT),
+    **dict.fromkeys([(134, 8), (151, 234), (168, 16)], RANKS),
+    **dict.fromkeys([(142, 55), (168, 238)], "no difference: an approximate count within the error it asks for"),
+    **dict.fromkeys([(141, 81), (188, 153)], "read as documented: inside a list too, empty values sort last"),
+    (119, 89): "the check's mistake: it cut a literal to float32 where atan2 keeps it a double, as PySpark does",
+    (168, 136): "PySpark's own bug: it works a condition out before the types of a union, and shows the value after",
+    (142, 174): "constant-correlation",
+    (66, 145): "time-without-date",
     (28, 108): "PySpark's own bug: its Parquet filter on NaN drops the rows that have it",
-    **dict.fromkeys([(21, 216), (162, 35)], "infinite-percentile"),
+    **dict.fromkeys([(21, 216), (162, 35), (168, 80)], "infinite-percentile"),
     (46, 173): "to-float-suffix",
     (177, 78): "round-keeps-decimal-type",
     (18, 180): "to-decimal-other-digits",

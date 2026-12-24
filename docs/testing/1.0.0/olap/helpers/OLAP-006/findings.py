@@ -20,7 +20,7 @@ import pyarrow.parquet as pq
 from pyspark.sql import functions as F
 
 import engines
-from nabedra import Column, Model, col, column, row_number, when
+from nabedra import Column, Model, col, column, count, row_number, when
 
 
 class T(Model, table="t", key="id"):
@@ -39,7 +39,7 @@ ROWS = [dict(id=1, h=0.1, g=1.0, e=100, n=Decimal("999.9999"), s="١٢", tags=No
              big=Decimal("-52.8914028108")),
         dict(id=2, h=2334.0, g=2.0, e=-128, n=Decimal("1.2345"), s="straße", tags=["x"], raw=b"\xff",
              big=Decimal("1.0000000001")),
-        dict(id=3, h=0.5, g=3.0, e=1, n=Decimal("2.0000"), s="a", tags=[], raw=b"a", big=Decimal("2"))]
+        dict(id=3, h=0.5, g=3.0, e=1, n=Decimal("2.0000"), s="a", tags=[None, "a"], raw=b"a", big=Decimal("2"))]
 SCHEMA = pa.schema([("id", pa.int64()), ("h", pa.float32()), ("g", pa.float64()), ("e", pa.int8()),
                     ("n", pa.decimal128(7, 4)), ("s", pa.string()), ("tags", pa.list_(pa.string())),
                     ("raw", pa.binary()), ("big", pa.decimal128(38, 10))])
@@ -52,7 +52,7 @@ def told(work):
         return f"{type(error).__name__}: {str(error).splitlines()[0][:200]}"
 
 
-def cases(t, df, con):
+def cases(t, df, con, spark_sql):
     """(finding, what ours does, DuckDB's SQL, what PySpark does)."""
     nan = float("nan")
 
@@ -88,6 +88,22 @@ def cases(t, df, con):
            ours(col.s.replace("a", "1d").to_float(errors="null")),
            "SELECT try_cast(replace(s, 'a', '1d') AS DOUBLE) FROM t ORDER BY id",
            spark(F.expr("try_cast(replace(s, 'a', '1d') AS DOUBLE)")))
+    yield ("nan-literal", "select(g=col.g.is_in([float('nan')]), n=count())",
+           lambda: t.select(g=col.g.is_in([nan]), n=count()).to_arrow().to_pylist(),
+           "SELECT g IN ('NaN'::DOUBLE) AS a, count(*) FROM t GROUP BY a",
+           lambda: [tuple(r) for r in spark_sql("SELECT g IN (double('NaN')) AS a, count(*) FROM t GROUP BY a")])
+    yield ("constant-correlation", "correlation of col.id - col.id with a column that has an infinity",
+           lambda: t.select(r=(col.id - col.id).correlation(when(col.id == 1, float("inf")).otherwise(col.g)))
+           .to_arrow().column("r").to_pylist(),
+           "SELECT corr(id - id, CASE WHEN id = 1 THEN 'inf'::DOUBLE ELSE g END) FROM t",
+           lambda: [r[0] for r in spark_sql("SELECT corr(id - id, CASE WHEN id = 1 THEN double('inf') ELSE g END) FROM t")])
+    yield ("list-order", "col.tags.max(), one list with an empty value in it",
+           lambda: t.select(r=col.tags.max()).to_arrow().column("r").to_pylist(), "SELECT max(tags) FROM t",
+           lambda: [r[0] for r in df.agg(F.max("tags")).collect()])
+    yield ("time-without-date", "col.s.replace('a', '12:30').to_timestamp(errors='null')",
+           ours(col.s.replace("a", "12:30").to_timestamp(errors="null")),
+           "SELECT try_cast(replace(s, 'a', '12:30') AS TIMESTAMP) FROM t ORDER BY id",
+           spark(F.expr("try_cast(replace(s, 'a', '12:30') AS TIMESTAMP)")))
     yield ("float32-literal", "t.where(col.h == 0.1)",
            lambda: [row.id for row in t.where(col.h == 0.1).collect()],
            "SELECT id FROM t WHERE h = 0.1::DOUBLE", lambda: [r[0] for r in df.where(F.col("h") == 0.1).select("id").collect()])
@@ -164,7 +180,7 @@ def main():
             table = server.db.create_table(T)
             table.insert_many([T(**row) for row in ROWS])
             print(f"== {where}")
-            for finding, program, ours, duck, sparks in cases(table, df, con):
+            for finding, program, ours, duck, sparks in cases(table, df, con, lambda sql: spark.spark.sql(sql).collect()):
                 print(f"{finding}: {program}")
                 print(f"  ours  {told(ours)}")
                 if where == "1 worker":
