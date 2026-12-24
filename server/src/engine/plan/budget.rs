@@ -244,7 +244,7 @@ impl Budget {
                 ))));
             }
             // Other queries write to the disk or end meanwhile, because nothing is left for them either.
-            super::meter::idle(|| std::thread::sleep(Duration::from_millis(5)));
+            super::meter::idle(|| nabedra_rt::time::thread_sleep(Duration::from_millis(5)));
         }
     }
 }

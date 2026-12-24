@@ -54,11 +54,12 @@ pub fn tidy(memory: u64) {
     const APART: u64 = 500;
     static LAST: AtomicU64 = AtomicU64::new(0);
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    let now = START
-        .get_or_init(std::time::Instant::now)
-        .elapsed()
-        .as_millis() as u64
-        + APART;
+    if held_bytes() == 0 {
+        // Another allocator is in use, as in tests.
+        return;
+    }
+    let start = *START.get_or_init(nabedra_rt::time::now_std);
+    let now = nabedra_rt::time::elapsed(start).as_millis() as u64 + APART;
     let last = LAST.load(Ordering::Relaxed);
     if now < last + APART
         || LAST
@@ -68,9 +69,6 @@ pub fn tidy(memory: u64) {
         return;
     }
     let held = held_bytes();
-    if held == 0 {
-        return;
-    }
     if resident_bytes().is_some_and(|resident| resident > held + memory / 16) {
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
         // SAFETY: it only gives back free memory of the allocator, which is safe for threads.
