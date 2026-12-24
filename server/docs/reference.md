@@ -405,6 +405,9 @@ doesn't fit. A question that needs more disk than there is fails with
 | `NABEDRA_TEMP_DIR` | Where temporary files go. The system's temporary directory by default |
 | `NABEDRA_TEMP_BYTES` | The most bytes that one query has there. By default nine tenths of what is free on that disk when it starts |
 | `NABEDRA_FILES` | The places whose files queries may read, and to which tables may be exported: `s3://bucket` or `s3://bucket/folder`, separated by commas. None by default |
+| `NABEDRA_DATA_DIR` | Where a machine of a cluster keeps accepted work and copies of files. By default next to its configuration, such as `nabedra-database.data` |
+| `NABEDRA_CACHE_BYTES` | The most bytes that copies of files take there, or `0` for none. By default three quarters of what is free. Copies make room when queries or other programs need the disk |
+| `NABEDRA_ZONE` | Where the machine is, such as its availability zone. Accepted work goes to machines in different zones first |
 
 The server reads and writes those files with its own credentials and in its own region, so **everybody who
 has the token can read what is in those places and add files to them**. A place can't hold the database

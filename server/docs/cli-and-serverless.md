@@ -96,6 +96,31 @@ so any of them may stop, and none is special. Each has a key of its own in
 each other only through TLS and check each other's key against the list in the
 bucket.
 
+**Each file of a table has a home**, the machine that reads it for all queries and
+keeps what it read on its disk, in `nabedra-database.data`. So the second query
+asks the bucket for little or nothing. A new machine takes over its share of the
+files, and the others keep theirs. The copies take up to three quarters of what is
+free on that disk, and make room when something else needs it. A machine that
+leaves deletes them. [The settings](reference.md) change the place and the size.
+
+**A change is accepted when three machines have it on their disks**, or all of
+them when there are fewer:
+
+| Machines | What was accepted survives |
+| --- | --- |
+| 1 | A crash of the program and a power cut. Not the loss of its disk before the change is in the bucket |
+| 2 | The loss of one machine |
+| 3 or more | The loss of two machines at once. After about ten seconds there are three copies again, and two more may go |
+
+A change is lost only when all the machines that have it are gone for good before
+it reached the bucket, which usually takes less than a second. Then
+the caller is told that the outcome is unknown. What is in the bucket needs no
+machine. When all machines stop at once and start again, changes that were
+accepted but not made yet are given up, and asking for them says so.
+
+Set `NABEDRA_ZONE` to the name of the availability zone on each machine, and
+the three are in different zones when there are such.
+
 ### Restart and recover
 
 On SIGINT or SIGTERM `serve` stops admission and attempts to drain. Start it

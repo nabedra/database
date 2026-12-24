@@ -444,6 +444,7 @@ async fn leave(config: &Config, other: Option<String>) -> Outcome<()> {
     }
     if machine.id == here.identity.id {
         let _ = std::fs::remove_file(&here.files.key);
+        crate::node::data_dir::forget(&here.files.config, here.identity.id);
         println!(
             "This machine is no longer part of the database. Its configuration and the tokens of \
              the database are still in {} and {}; delete them if you do not need them.",

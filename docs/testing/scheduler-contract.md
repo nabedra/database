@@ -4,9 +4,17 @@ Preserve applicable scenarios, cite their IDs in implementation plans and test e
 
 For eligible OLTP operations, apply the [OLTP direct-path plan](../../plans/oltp-direct-path.md) where it supersedes Q03, Q05, or O23. Apply the queued scenarios to operations that still use the queue.
 
-Approved by the owner on 2026-12-22, and valid from the release that has it: accepted OLAP work is copied to three workers, or to all when there are fewer, and no longer to every ready worker. In Q03, R02, R03 and the regressions below, "required replication" and "every ready replica" then mean those three. A joining worker doesn't copy waiting work before it is ready. See [the plan](../../plans/olap-replaces-pyspark.md#3-machines) and OLAP-042.
+Accepted OLAP work is on the disks of three machines before anybody is told that it is accepted: the coordinator that took it and two others. With two machines it is on both, and with one on that one. In Q03, R02, R03 and the regressions below, "required replication" and "every ready replica" mean those three. A joining machine doesn't copy waiting work before it is ready. See [the plan](../../plans/olap-replaces-pyspark.md#3-machines) and OLAP-042.
 
-The queue lives in replicated worker memory. Retain accepted work through individual failures while a request copy survives. A complete worker shutdown abandons outstanding work; it does not roll back committed data. Test assertions must distinguish those outcomes from silent loss.
+- **Who the two others are** follows from the identity of the work and of the machines, in other zones first when `NABEDRA_ZONE` is set. Everybody calculates the same order. A machine that doesn't answer in time is passed over.
+- **When a holder is lost**, the next machine in that order gets a copy. A holder that comes back is asked what it has.
+- **A new coordinator asks every machine** for its copies and goes on with that work. It says that work is unknown only after all have answered. The bucket decides whether work was done and who may do it, so an old copy or an old coordinator does no harm.
+- **When the bucket knows how the work ended**, the copies are deleted.
+- **What can be lost:** work that was accepted and is not in the bucket yet, when all its holders are gone for good before a new copy was made. That takes three machines, two in a cluster of two, and one in a cluster of one. The caller is told that the outcome is unknown, and can ask again.
+
+A read has no copy. When its coordinator is lost, the caller asks again.
+
+Retain accepted work through individual failures while a request copy survives. A complete worker shutdown abandons outstanding work, also when copies are still on disks; it does not roll back committed data. Test assertions must distinguish those outcomes from silent loss.
 
 ---
 
@@ -37,7 +45,7 @@ For a fixed run and observation point, every accepted request is in exactly one 
 | F03 | Cancel or time out at reservation, dispatch, receipt, reduction, and cleanup boundaries | All owned work settles once; compute and byte counters return to baseline; no dependency is abandoned while still active. |
 | R01 | Kill a coordinator or a compute worker while another worker retains request state | Same-run recovery completes/reconciles accepted requests without duplicate publication; old attempts cannot deliver authoritative results. |
 | R02 | Sequentially stop workers until only one queue holder remains, with queued and running requests | Outstanding requests remain on that holder; membership changes and capacity reductions do not lose them. Availability may wait for safe ownership. |
-| R03 | Rolling restart with a joiner receiving outstanding queue state | Keep the run; copy before readiness and transfer before the previous last holder exits. |
+| R03 | Rolling restart with joiners while accepted work is outstanding | Keep the run; a joiner is ready without copying the queue, and a holder that exits is replaced as a holder before it goes. |
 | R04 | Stop every worker with pending work; cold-start against the same object store | New run has no pending old work; old receipts report abandonment unless a durable commit decision proves success; committed rows remain. |
 | R05 | Network partition, delayed heartbeat, scheduler takeover, and a formerly paused owner resuming | Missed heartbeats alone do not imply cold shutdown; authoritative term/run fencing prevents conflicting publication; no unbounded replacement attempts. |
 | R06 | Abort/OS-kill the whole worker process; repeat with resource-limited executor processes if implemented | Other nodes retain accepted copies and committed data. Claim within-node abort/OOM isolation only when a tested process boundary provides it. |
@@ -57,7 +65,7 @@ For a fixed run and observation point, every accepted request is in exactly one 
 
 ---
 
-R03/Q03 regression: a joining worker must finish an empty queue snapshot, copy a single-record queue, and consume every page of a multi-record queue before readiness. Assert the completion flag on empty, intermediate, final and exhausted pages. Re-fetching an empty page indefinitely or treating a “more pages” flag as “complete” must fail the test. The process fixture must also join while accepted work remains outstanding, since helper-only snapshot tests do not establish worker bootstrap.
+R03/Q03 regression: a new coordinator must read every page of what each machine has, for none, one and many records, before it says that work is unknown. Re-fetching an empty page indefinitely or treating a “more pages” flag as “complete” must fail the test. The process fixture must also join while accepted work remains outstanding.
 
 C07/M02 regression: overlap a small receipt lookup or stats reply with request installation and terminal replication. Charge the actual bounded control message representation and keep control progress available; reserving a maximum-sized reply for each tiny message must not exhaust the control reserve and reject an otherwise valid first operation. Assert the resulting receipt and terminal value, not only installation HTTP statuses.
 
@@ -67,7 +75,7 @@ C07/B02 peer-control regression: overlap partition dependency opens with receipt
 
 Q06/T04 receipt-race regression: stop terminal replication after the local queue has stored its terminal result and the mutation decision is durable. Perform a fresh authorized receipt lookup before every ready replica acknowledges that terminal version. The lookup must reuse the matching immutable terminal record and finish replication without calling the nonterminal completion transition again. Assert the exact result, one durable decision, unchanged accepted credential snapshot and eventual replica agreement. A different body, storage identity or terminal value must still conflict. Release and join the original replication task at deterministic barriers; no accepted request or resource charge may be lost.
 
-Q04/Q06 receipt-observation regression: inject a transient lookup failure after acceptance, then return the original terminal receipt. The synchronous API may recover through a finite, deadline-bounded sequence of fresh-authority receipt observations, but must submit the operation exactly once. Assert unchanged run/request/context, bounded backoff and exhaustion, and no renewal of accepted work or retained-result expiry. Authorization, validation, identity conflict, expiration and malformed signed replies must retain their distinct failure behavior rather than enter an unconditional retry loop.
+Q04/Q06 receipt-observation regression: inject a transient lookup failure after acceptance, then return the original terminal receipt. The synchronous API may recover through a finite, deadline-bounded sequence of fresh-authority receipt observations, but must submit the operation exactly once. Before it knows that the work was accepted, it may repeat the submission with the same identity and body, which the queue takes as one. Assert unchanged run/request/context, bounded backoff and exhaustion, and no renewal of accepted work or retained-result expiry. Authorization, validation, identity conflict, expiration and malformed signed replies must retain their distinct failure behavior rather than enter an unconditional retry loop.
 
 For fairness fixtures with equal-sized jobs, release exactly one slot at a time. Every continuously eligible request must receive a dispatch within one fair round of peers; test the 32-round aging bound separately for unfit memory-heavy jobs. Assert no feasible slot is left unused after the scheduler processes the triggering event. Do not use sleep timing as proof of overlap or fairness.
 

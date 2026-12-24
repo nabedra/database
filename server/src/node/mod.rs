@@ -21,7 +21,7 @@ pub(crate) mod http;
 pub(crate) mod reading;
 pub mod runtime;
 
-mod data_dir;
+pub(crate) mod data_dir;
 pub(crate) mod queue_runtime;
 pub(crate) mod queue_transport;
 pub(crate) mod stream;
