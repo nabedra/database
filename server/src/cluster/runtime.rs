@@ -2051,15 +2051,18 @@ mod queue_response_tests {
         let mut receipt_submit = request(Body::from(read.clone()), read.len());
         *receipt_submit.uri_mut() = "/v1/requests".parse().unwrap();
         let lost_receipt = error(submit_request(State(api.clone()), receipt_submit).await).await;
-        let rejected_read = (
-            503,
-            json!(id),
-            json!("storage_unavailable"),
-            json!("not_applied"),
-        );
+        // A read is tried again for a while, so its answer has begun by then.
+        let rejected_read = |status: u16| {
+            (
+                status,
+                json!(id),
+                json!("storage_unavailable"),
+                json!("not_applied"),
+            )
+        };
         assert_eq!(
             (lost_read, lost_receipt),
-            (rejected_read.clone(), rejected_read)
+            (rejected_read(200), rejected_read(503))
         );
         let lost_reply = error(
             operations(
