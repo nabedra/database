@@ -102,7 +102,7 @@ function calculations(shape: unknown, step: Step, method: string, example: strin
 function project<S extends Shape>(state: State, items: readonly (readonly [string, Expression])[], owner: Owner | undefined, replaces: boolean): Query<S> {
   const { step } = state
   const totals = items.some(([, item]) => item.isTotal)
-  const grouped = !totals || items.some(([, item]) => !item.isTotal)
+  const grouped = !totals || items.some(([, item]) => !item.isTotal && item.isOfRow)
   const refs = new Map<Owner, Map<string, number>>()
   const refer = (to: Owner, name: string, index: number) => {
     const names = refs.get(to)

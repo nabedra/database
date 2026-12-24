@@ -347,6 +347,29 @@ def a_filter_after_what_fails(db: Database) -> Query[Row]:
         .explode(Visit.tags).where(Visit.id.to_float().ceil() > 1).select(col.share, col.place))
 
 
+def an_empty_condition_before_what_fails(db: Database) -> Query[Row]:
+    return (db.table(Order).where(Order.coupon != "X").where(Order.quantity / Order.coupon.fill_null("").length() > 1)
+            .select(Order.id))
+
+
+def a_filter_on_one_side_of_a_full_join(db: Database) -> Query[Row]:
+    return (db.table(Order).with_columns(share=Order.quantity / (Order.quantity - 1))
+            .join(db.table(Customer), on=Order.customer_id == Customer.id, how="full")
+            .where(Order.quantity.to_float() > 1, Order.quantity.fill_null(0) > 1).select(Order.id, col.share))
+
+
+def a_full_join_that_asks_one_side_only(db: Database) -> Query[Row]:
+    """A customer without an order has neither of the two columns, though the join wants them equal."""
+    return (db.table(Order).join(db.table(Customer), on=Order.coupon == Order.country, how="full")
+            .select(name=Customer.name, either=Order.coupon.fill_null(Order.country)))
+
+
+def a_value_next_to_a_total(db: Database) -> Query[Row]:
+    """The value is no group, so there is one row also without orders, and the total can be empty."""
+    return (db.table(Order).where(Order.quantity > 1000)
+            .select(label=concat("all ", "orders"), revenue=Order.price.sum().optional(), orders=count()))
+
+
 def windows_over_values(db: Database) -> Query[Row]:
     nan = float("nan")
     return db.table(Visit).select(

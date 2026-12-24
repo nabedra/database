@@ -5,7 +5,8 @@
 //! same, and so does the one that repeats a query after a failure.
 use super::{
     expression::{
-        all_columns, both, call, can_fail, early, moved, reads, reads_all, replace, weight,
+        all_columns, both, call, can_fail, early, moved, needs_a_value, reads, reads_all, replace,
+        weight,
     },
     tree::{Node, Tree, Wider, equal_sides},
 };
@@ -306,13 +307,21 @@ fn rejects_empty(one: &Expr, side: &dyn Fn(usize) -> bool) -> bool {
             } => {
                 matches!(
                     function.section(),
-                    Section::Math | Section::Dates | Section::Text
+                    Section::Math
+                        | Section::Dates
+                        | Section::Text
+                        | Section::Convert
+                        | Section::ListsRecords
                 ) && arguments.iter().any(|part| empty(part, side))
             }
             _ => false,
         }
     }
     use Function as F;
+    let mut read = reads(one).into_iter().peekable();
+    if read.peek().is_some() && read.all(side) && needs_a_value(one) {
+        return true;
+    }
     match &one.kind {
         Kind::Call {
             function: F::And,

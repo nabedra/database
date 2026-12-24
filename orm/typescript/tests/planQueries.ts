@@ -215,6 +215,17 @@ export const queries = {
   "a filter after what fails": (db: Database) => db.table(Visit)
     .withColumns({ share: Visit.id.div(Visit.id.sub(1)), place: rowNumber().over({ orderBy: Visit.id }) })
     .explode(s => s.tags).where(Visit.id.toFloat().ceil().gt(1)).select(s => ({ share: s.share, place: s.place })),
+  "an empty condition before what fails": (db: Database) => db.table(Order).where(Order.coupon.ne("X"))
+    .where(Order.quantity.div(Order.coupon.fillNull("").length()).gt(1)).select({ id: Order.id }),
+  "a filter on one side of a full join": (db: Database) => db.table(Order)
+    .withColumns({ share: Order.quantity.div(Order.quantity.sub(1)) })
+    .join(db.table(Customer), Order.customer_id.eq(Customer.id), "full")
+    .where(Order.quantity.toFloat().gt(1), Order.quantity.fillNull(0).gt(1)).select(s => ({ id: Order.id.optional(), share: s.share.optional() })),
+  "a full join that asks one side only": (db: Database) => db.table(Order)
+    .join(db.table(Customer), Order.coupon.eq(Order.country), "full")
+    .select({ name: Customer.name.optional(), either: Order.coupon.fillNull(Order.country).optional() }),
+  "a value next to a total": (db: Database) => db.table(Order).where(Order.quantity.gt(1000))
+    .select({ label: concat("all ", "orders"), revenue: Order.price.sum().optional(), orders: count() }),
   "windows over values": (db: Database) => db.table(Visit).select({
     id: Visit.id, place: rowNumber().over({ orderBy: [Visit.seconds.eq(NaN), Visit.id] }),
     total: Visit.weight.fillNull(NaN).sum().over({ per: Visit.page }),

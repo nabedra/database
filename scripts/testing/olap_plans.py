@@ -91,9 +91,8 @@ class SQL:
         columns = [each[1] for each in step["columns"]]
         made = [f"{self.value(each)} AS c{at}" for at, each in enumerate(columns)]
         if any(self.has_total(each) for each in columns):
-            groups = [self.value(each) for each in columns if not self.has_total(each)]
+            groups = [self.value(each) for each in columns if not self.has_total(each) and '"col"' in json.dumps(each)]
             by = f" GROUP BY {', '.join(f'({each})' for each in groups)}" if groups else ""
-            # A group that is only a value has one group also when there are no rows, unless it is named.
             return Rows(f"SELECT {', '.join(made)} FROM ({rows.sql}){by}", len(columns))
         place = [*made, "place"] if rows.placed else made
         return Rows(f"SELECT {', '.join(place)} FROM ({rows.sql})", len(columns), rows.placed)
@@ -216,8 +215,11 @@ class SQL:
             return f"({a[0]} {signs[name]} {a[1]})"
         same = {"lower", "upper", "trim", "length", "contains", "starts_with", "ends_with", "abs", "sqrt", "pow", "exp", "sin",
                 "cos", "tan", "atan2", "greatest", "least", "replace", "concat", "repeat", "reverse", "sha256", "year", "quarter",
-                "month", "week", "day", "hour", "minute", "last_day", "list_contains", "count", "sum", "avg", "min", "max",
+                "month", "week", "day", "hour", "minute", "last_day", "count", "sum", "avg", "min", "max",
                 "row_number", "rank", "dense_rank"}
+        if name == "list_contains":
+            # Nobody knows when no item is the value and one is empty, as in PySpark. DuckDB says that it isn't there.
+            return f"CASE WHEN {a[1]} IS NULL THEN NULL WHEN list_contains({a[0]}, {a[1]}) THEN true WHEN list_count({a[0]}) = len({a[0]}) THEN false END"
         if name in same:
             called = {"concat": "concat"}.get(name, name)
             if name == "concat":
@@ -325,14 +327,16 @@ class SQL:
                 whole = " AND ".join(f"{each} IS NOT NULL" for each in several)
                 return f"count(DISTINCT CASE WHEN {whole} THEN row({', '.join(several)}) END)"
             case "percentile", [x, part]:
-                # Between an infinity and another number is what PySpark works out, low + (high - low) * part. The list
-                # holds the two around the place, and DuckDB's own answer is right when both are finite.
-                at = f"((count({x}) - 1) * {part})"
-                around = [f"quantile_disc(CAST({x} AS DOUBLE), least(1, ({which}({at}) + 0.5) / greatest(count({x}), 1)))"
-                          for which in ("floor", "ceil")]
-                return f"quantile_cont(CAST({x} AS DOUBLE), {part})" if self.windowed else (
-                    f"list_transform([[{', '.join(around)}, {at} - floor({at}), quantile_cont(CAST({x} AS DOUBLE), {part})]], lambda l: "
-                    f"CASE WHEN isfinite(l[1]) AND isfinite(l[2]) OR l[1] = l[2] OR l[3] = 0 THEN l[4] ELSE l[1] + (l[2] - l[1]) * l[3] END)[1]")
+                # Between an infinity and another number is what PySpark works out, low + (high - low) * part. DuckDB's own
+                # answer is right when both are finite.
+                usual = f"quantile_cont(CAST({x} AS DOUBLE), {part})"
+                if self.windowed:
+                    return usual
+                at = f"((len(l.all) - 1) * {part})"
+                low, high = (f"l.all[CAST({which}({at}) AS BIGINT) + 1]" for which in ("floor", "ceil"))
+                return (f"list_transform([{{'all': list(CAST({x} AS DOUBLE) ORDER BY {x}) FILTER ({x} IS NOT NULL), 'usual': {usual}}}], "
+                        f"lambda l: CASE WHEN isfinite({low}) AND isfinite({high}) OR {low} = {high} OR {at} = floor({at}) "
+                        f"THEN l.usual ELSE {low} + ({high} - {low}) * ({at} - floor({at})) END)[1]")
             case "stddev", [x]:
                 return f"stddev_samp({x})"
             case "variance", [x]:

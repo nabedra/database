@@ -57,6 +57,11 @@ _OTHER_NAMES = {
 }
 
 
+def _of_row(value: Expression[object]) -> bool:
+    """Whether it can differ from row to row, which a calculation with values alone can't."""
+    return value._fn == "ref" or any(isinstance(arg, Expression) and _of_row(arg) for arg in value._args)
+
+
 class Query(Generic[R]):
     """A question about one or more tables."""
 
@@ -195,7 +200,7 @@ class Query(Generic[R]):
                 if value._window:
                     raise QueryError(f'"{name}" looks at other rows with over(), and other columns are totals. '
                                      "Put the totals in this select(), and over() in the next one.")
-        grouped = not totals or any(not value._total for value in items.values())
+        grouped = not totals or any(not value._total and _of_row(value) for value in items.values())
         columns: list[Wire] = []
         slots: list[Slot] = []
         typed: dict[tuple[type, str], int] = {}

@@ -646,6 +646,61 @@
       "result": [["share", "float"], ["place", "int"]]
     },
     {
+      "name": "an empty condition before what fails",
+      "python": "return (db.table(Order).where(Order.coupon != \"X\").where(Order.quantity / Order.coupon.fill_null(\"\").length() > 1)\n        .select(Order.id))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
+        "steps": [
+          {"do": "where", "all": [["ne", ["col", 6], ["text", "X"]]]},
+          {"do": "where", "all": [["gt", ["div", ["col", 4], ["length", ["fill_null", ["col", 6], ["text", ""]]]], ["float", 1]]]},
+          {"do": "select", "columns": [["id", ["col", 0]]]}
+        ]
+      },
+      "result": [["id", "text"]]
+    },
+    {
+      "name": "a filter on one side of a full join",
+      "python": "return (db.table(Order).with_columns(share=Order.quantity / (Order.quantity - 1))\n        .join(db.table(Customer), on=Order.customer_id == Customer.id, how=\"full\")\n        .where(Order.quantity.to_float() > 1, Order.quantity.fill_null(0) > 1).select(Order.id, col.share))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
+        "steps": [
+          {"do": "select", "columns": [["id", ["col", 0]], ["customer_id", ["col", 1]], ["country", ["col", 2]], ["price", ["col", 3]], ["quantity", ["col", 4]], ["at", ["col", 5]], ["coupon", ["col", 6]], ["share", ["div", ["col", 4], ["sub", ["col", 4], ["int", "1"]]]]]},
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000002", "columns": ["id", "name", "country"]}, "steps": []}, "on": ["eq", ["col", 1], ["col", 8]], "how": "full"},
+          {"do": "where", "all": [["gt", ["to_float", ["col", 4]], ["float", 1]], ["gt", ["fill_null", ["col", 4], ["int", "0"]], ["int", "1"]]]},
+          {"do": "select", "columns": [["id", ["col", 0]], ["share", ["col", 7]]]}
+        ]
+      },
+      "result": [["id", "text?"], ["share", "float?"]]
+    },
+    {
+      "name": "a full join that asks one side only",
+      "python": "\"\"\"A customer without an order has neither of the two columns, though the join wants them equal.\"\"\"\nreturn (db.table(Order).join(db.table(Customer), on=Order.coupon == Order.country, how=\"full\")\n        .select(name=Customer.name, either=Order.coupon.fill_null(Order.country)))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
+        "steps": [
+          {"do": "join", "with": {"from": {"table": "00000000-0000-0000-0000-000000000002", "columns": ["id", "name", "country"]}, "steps": []}, "on": ["eq", ["col", 6], ["col", 2]], "how": "full"},
+          {"do": "select", "columns": [["name", ["col", 8]], ["either", ["fill_null", ["col", 6], ["col", 2]]]]}
+        ]
+      },
+      "result": [["name", "text?"], ["either", "text?"]]
+    },
+    {
+      "name": "a value next to a total",
+      "python": "\"\"\"The value is no group, so there is one row also without orders, and the total can be empty.\"\"\"\nreturn (db.table(Order).where(Order.quantity > 1000)\n        .select(label=concat(\"all \", \"orders\"), revenue=Order.price.sum().optional(), orders=count()))",
+      "plan": {
+        "version": 2,
+        "from": {"table": "00000000-0000-0000-0000-000000000001", "columns": ["id", "customer_id", "country", "price", "quantity", "at", "coupon"]},
+        "steps": [
+          {"do": "where", "all": [["gt", ["col", 4], ["int", "1000"]]]},
+          {"do": "select", "columns": [["label", ["concat", ["text", "all "], ["text", "orders"]]], ["revenue", ["sum", ["col", 3]]], ["orders", ["count_rows"]]]}
+        ]
+      },
+      "result": [["label", "text"], ["revenue", "decimal(38,2)?"], ["orders", "int"]]
+    },
+    {
       "name": "windows over values",
       "python": "nan = float(\"nan\")\nreturn db.table(Visit).select(\n    Visit.id, place=row_number().over(order_by=[Visit.seconds == nan, Visit.id]),\n    total=Visit.weight.fill_null(nan).sum().over(Visit.page))",
       "plan": {

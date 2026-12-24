@@ -530,7 +530,7 @@ class Column(Expression[T], Generic[T]):
     @overload
     def round(self: Expression[Decimal | None], digits: int = 0) -> Column[Decimal | None]: ...
     def round(self, digits: int = 0) -> object:
-        """To this many decimals. A half goes away from zero."""
+        """To this many decimals. A half goes away from zero. A decimal keeps that many digits after the point."""
         _whole("round", digits, -38)
         return _make("round", (self,), (), {"digits": digits} if digits else None)
 
@@ -973,7 +973,7 @@ class Column(Expression[T], Generic[T]):
     @overload
     def to_text(self: Expression[object]) -> Column[str | None]: ...
     def to_text(self) -> object:
-        """As text."""
+        """As text. Bytes are read as UTF-8, with U+FFFD for what isn't text."""
         return self._call("to_text")
 
     @overload

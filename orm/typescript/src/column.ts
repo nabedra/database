@@ -161,6 +161,7 @@ interface EveryKind<K extends Kind | null> extends Typed<K> {
   /** The value of the last row so far in the order of over(). */
   last(): Ordered<K>
 
+  /** As text. Bytes are read as UTF-8, with U+FFFD for what isn't text. */
   toText(): Column<"text" | Null<K>>
   /** A text that isn't a number is an error. With `{ errors: "null" }` it is empty instead. */
   toInt(): Column<"int" | Null<K>>
@@ -187,7 +188,7 @@ interface NumberKind<K extends Kind | null> {
   mod: Calculation<K>
   neg(): Column<K>
   abs(): Column<K>
-  /** To this many decimals, 0 without it. A half goes away from zero. */
+  /** To this many decimals, 0 without it. A half goes away from zero. A decimal keeps that many digits after the point. */
   round(digits?: number): Column<K>
   floor(): Column<"int" | Null<K>>
   ceil(): Column<"int" | Null<K>>

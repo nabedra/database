@@ -3,7 +3,7 @@
 use super::{
     budget::{FileSpace, Files},
     crew::Task,
-    expression::{both, describe},
+    expression::{describe, in_turn},
     internal,
     meter::Step,
     skip::{self, Skip},
@@ -306,7 +306,7 @@ pub(super) struct Condition {
 
 impl Condition {
     pub fn new(all: &[Expr], columns: &[Column]) -> Result<Option<Self>> {
-        let Some(together) = both(all.to_vec()) else {
+        let Some(together) = in_turn(all) else {
             return Ok(None);
         };
         let each = bind(all, columns)?;

@@ -228,6 +228,7 @@ fn settle_kept_keys(before: &TypedPlan, step: &mut TypedStep) {
             ..
         } = &expression.kind
             && let Some(pair) = column_pair(arguments)
+            && (pair.0 < left.len()) != (pair.1 < left.len())
             && equal.contains(&pair)
         {
             let could = |index: usize| match index.checked_sub(left.len()) {
@@ -439,6 +440,15 @@ fn holds_total(expression: &Expression) -> bool {
     }
 }
 
+/// Whether it can differ from row to row.
+fn reads_rows(expression: &Expression) -> bool {
+    match expression {
+        Expression::Column(_) | Expression::Over(_) => true,
+        Expression::Value(_) => false,
+        Expression::Call { arguments, .. } => arguments.iter().any(reads_rows),
+    }
+}
+
 fn holds_over(expression: &Expression) -> bool {
     match expression {
         Expression::Over(_) => true,
@@ -475,7 +485,7 @@ fn select(selected: &[(String, Expression)], input: &[Column]) -> Result<TypedSt
             columns,
         });
     }
-    // What isn't a total is a group.
+    // What isn't a total is a group, unless it is the same for every row, as in SQL.
     let mut groups = Vec::new();
     for (name, expression) in selected {
         if holds_over(expression) {
@@ -485,7 +495,7 @@ fn select(selected: &[(String, Expression)], input: &[Column]) -> Result<TypedSt
                 shorten(name)
             ));
         }
-        if !holds_total(expression) && !matches!(expression, Expression::Value(_)) {
+        if !holds_total(expression) && reads_rows(expression) {
             let expr = row
                 .expression(expression)
                 .map_err(|error| in_column(name, error))?;

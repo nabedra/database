@@ -148,6 +148,15 @@ pub(super) fn both(all: Vec<Expr>) -> Option<Expr> {
         .reduce(|a, b| call(Function::And, vec![a, b], ColumnType::Bool))
 }
 
+/// Conditions that a row must meet, as one that is calculated in their order. A row for which one is false
+/// or empty isn't asked the next ones, so it can't fail in them. `and` asks on after an empty one.
+pub(super) fn in_turn(all: &[Expr]) -> Option<Expr> {
+    all.iter().rev().cloned().reduce(|next, first| Expr {
+        nullable: true,
+        ..call(Function::When, vec![first, next], ColumnType::Bool)
+    })
+}
+
 /// Whether some row can make this fail. Such a condition stays where it was written, because earlier
 /// steps can take that row away. Only [`early`] of it goes further.
 pub(super) fn can_fail(expr: &Expr) -> bool {
@@ -208,12 +217,30 @@ pub(super) fn can_fail(expr: &Expr) -> bool {
 
 /// Whether a calculation without columns is an error.
 fn fails(expr: &Expr) -> bool {
+    alone(expr).is_none()
+}
+
+/// What a calculation without columns gives, in one row, or nothing when it is an error.
+fn alone(expr: &Expr) -> Option<arrow_array::ArrayRef> {
     let nothing = std::sync::Arc::new(arrow_schema::Schema::empty());
     let options = arrow_array::RecordBatchOptions::new().with_row_count(Some(1));
     let row = arrow_array::RecordBatch::try_new_with_options(nothing.clone(), Vec::new(), &options);
-    row.is_ok_and(|row| {
-        let value = engine(expr).bind(&nothing);
-        value.and_then(|value| value.evaluate(&row)).is_err()
+    let bound = engine(expr).bind(&nothing).ok()?;
+    bound.evaluate(&row.ok()?).ok()
+}
+
+/// Whether a condition is not true in a row where every column that it reads is empty.
+pub(super) fn needs_a_value(condition: &Expr) -> bool {
+    let empty = change(condition, &|part| {
+        matches!(part.kind, Kind::Column(_)).then(|| Expr {
+            kind: Kind::Value(Value::Null(part.ty.clone())),
+            nullable: true,
+            ..part.clone()
+        })
+    });
+    alone(&empty).is_some_and(|value| {
+        let value = value.as_any().downcast_ref::<arrow_array::BooleanArray>();
+        value.is_some_and(|value| value.iter().next() != Some(Some(true)))
     })
 }
 

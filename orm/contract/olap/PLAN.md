@@ -63,6 +63,11 @@ it was read is an error that says to run the query again.
   or none.
 - **Columns** go by name, in any order. One that a file lacks is empty when its type ends with `?`, and an error
   otherwise. Others that the file has are left out. `files.describe` puts the columns of all files together.
+- **Old dates in Parquet** files of Spark 2 follow another calendar before October 15, 1582, and the end of the file says
+  so. They are read as the day that Spark wrote. A timestamp in such a file that can't be known exactly, one before 1900 in
+  a zone whose clock changed, is an error with the name of its column.
+- **Parquet columns without a type here**, such as a duration, a period or an interval, are an error with their name and
+  not the number that the file keeps. Leave the column out of `columns`, or write it as an `int` in what makes the file.
 - **CSV and JSON** follow DuckDB in what a value is. A row that doesn't fit the types of `columns` is a bad row.
 
 ## Steps
@@ -73,7 +78,7 @@ in the result and in messages, so two tables can have the same names.
 | Step | Leaves |
 | --- | --- |
 | `{"do": "where", "all": [condition…]}` | The same columns, the rows for which every condition is true |
-| `{"do": "select", "columns": [[name, expression]…]}` | These columns. If one holds a total, those without a total are the groups |
+| `{"do": "select", "columns": [[name, expression]…]}` | These columns. If one holds a total, those without a total are the groups. What reads no column is the same for all rows and is no group |
 | `{"do": "join", "with": {"from", "steps"}, "on": condition, "how": "inner", "left", "right", "full", "semi" or "anti"}` | The left columns, then the right ones. `semi` and `anti` leave the left ones. In `on`, the right columns come after the left ones |
 | `{"do": "sort", "by": [["asc" or "desc", expression, "first"?]…]}` | The same, in order. Empty values are last unless `"first"` |
 | `{"do": "limit", "rows": n, "skip": n?, "per": [expression…]?}` | The first rows, or the first for each value of `per` |

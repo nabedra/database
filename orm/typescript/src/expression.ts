@@ -50,6 +50,8 @@ export class Expression {
   constructor(readonly node: Node, readonly type: Type, readonly parts: number) {}
 
   get isTotal(): boolean { return (this.parts & hasTotal) !== 0 }
+  /** Whether it can differ from row to row, which a calculation with values alone can't. */
+  get isOfRow(): boolean { return (this.parts & hasRow) !== 0 }
   get isWindow(): boolean { return (this.parts & hasWindow) !== 0 }
 
   asc(options?: OrderOptions): SortKey { return new SortKey("asc", this, options) }
